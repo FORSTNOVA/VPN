@@ -413,14 +413,12 @@ fn is_web_source(source: &str) -> bool {
         scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
     })
 }
-fn download(url: &str) -> Result<(Catalog, Option<Value>)> {
+fn download(url: &str, port: Option<u16>) -> Result<(Catalog, Option<Value>)> {
     if !is_web_source(url) {
         return Ok((parse(url)?, None));
     }
-    let resp = http::download_agent()
-        .get(url)
-        .call()
-        .map_err(http::error)?;
+    let agent = http::subscription_agent(url, port)?;
+    let resp = http::subscription_get(&agent, url)?;
     let quota = userinfo(resp.header("Subscription-Userinfo"));
     let bytes = http::body(resp)?;
     let text = std::str::from_utf8(&bytes)?;
@@ -438,10 +436,7 @@ fn download(url: &str) -> Result<(Catalog, Option<Value>)> {
                 .clear()
                 .extend_pairs(pairs)
                 .append_pair("cla", "1");
-            let retry = http::download_agent()
-                .get(alternate.as_str())
-                .call()
-                .map_err(http::error)?;
+            let retry = http::subscription_get(&agent, alternate.as_str())?;
             let quota = userinfo(retry.header("Subscription-Userinfo"));
             let mut doc = parse(std::str::from_utf8(&http::body(retry)?)?)?;
             doc.applied_format = "cla=1".into();
@@ -451,7 +446,7 @@ fn download(url: &str) -> Result<(Catalog, Option<Value>)> {
     primary.map(|doc| (doc, quota))
 }
 
-pub(crate) fn start_refresh(dir: std::path::PathBuf) -> std::thread::JoinHandle<Result<()>> {
+pub(crate) fn start_refresh(dir: std::path::PathBuf, port: Option<u16>) -> std::thread::JoinHandle<Result<()>> {
     std::thread::spawn(move || {
         let mut store = Store::background(&dir)?;
         let sources = store.subscriptions()?;
@@ -466,7 +461,7 @@ pub(crate) fn start_refresh(dir: std::path::PathBuf) -> std::thread::JoinHandle<
         }
         let mut downloads = Vec::new();
         for source in sources.iter().filter(|source| source["enabled"] == true) {
-            let (doc, quota) = download(source["url"].as_str().unwrap())?;
+            let (doc, quota) = download(source["url"].as_str().unwrap(), port)?;
             downloads.push((source["id"].as_str().unwrap(), doc, quota));
         }
         if downloads.is_empty() {
@@ -483,7 +478,7 @@ pub(crate) fn start_refresh(dir: std::path::PathBuf) -> std::thread::JoinHandle<
         for (id, doc, quota) in downloads {
             store.save_download(id, &doc, quota)?;
         }
-        store.merge_sources(false)?;
+        store.merge_sources(false, None)?;
         store.db.execute_batch("COMMIT")?;
         Ok(())
     })
@@ -551,8 +546,8 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    fn fetch_one(&mut self, id: &str) -> Result<(Catalog, Option<String>)> {
-        let fresh = download(&self.sub_url(id)?);
+    fn fetch_one(&mut self, id: &str, port: Option<u16>) -> Result<(Catalog, Option<String>)> {
+        let fresh = download(&self.sub_url(id)?, port);
         match fresh {
             Ok((doc, quota)) => {
                 self.save_download(id, &doc, quota)?;
@@ -593,13 +588,13 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn fetch(&mut self, id: &str, activate: bool) -> Result<Value> {
+    pub fn fetch(&mut self, id: &str, activate: bool, port: Option<u16>) -> Result<Value> {
         if id == "__merged__" {
             let mut doc = self.cached(id)?.context("no merged catalog")?;
             self.publish(id, &mut doc)?;
             return Ok(json!({"nodes":doc.proxies.len(),"skipped":doc.skipped,"fromCache":true}));
         }
-        let (mut doc, warning) = self.fetch_one(id)?;
+        let (mut doc, warning) = self.fetch_one(id, port)?;
         if warning.is_none() {
             self.set_pref("mergeAt", &json!(chrono::Utc::now().timestamp()))?;
         }
@@ -608,13 +603,13 @@ impl Store {
         if activate || active == url || active == "" {
             self.publish(&url, &mut doc)?;
         } else if active == "__merged__" {
-            self.merge_sources(false)?;
+            self.merge_sources(false, None)?;
         }
         Ok(
             json!({"nodes":doc.proxies.len(),"skipped":doc.skipped,"fromCache":warning.is_some(),"warning":warning,"appliedFormat":doc.applied_format}),
         )
     }
-    pub fn merge_sources(&mut self, download: bool) -> Result<Value> {
+    pub fn merge_sources(&mut self, download: bool, port: Option<u16>) -> Result<Value> {
         let mut doc = Catalog::default();
         let mut names = HashSet::new();
         let mut warnings = Vec::new();
@@ -624,7 +619,7 @@ impl Store {
             }
             let id = sub["id"].as_str().unwrap();
             let fetched = if download {
-                self.fetch_one(id)
+                self.fetch_one(id, port)
                     .with_context(|| format!("subscription {id} has no usable cache"))
             } else {
                 self.cached(id)?
@@ -674,13 +669,11 @@ impl Store {
         self.set_pref("mergeAt", &json!(chrono::Utc::now().timestamp()))?;
         Ok(json!({"nodes":doc.proxies.len(),"warnings":warnings}))
     }
-    pub fn quota(&self, id: &str) -> Result<Value> {
+    pub fn quota(&self, id: &str, port: Option<u16>) -> Result<Value> {
         let url = self.sub_url(id)?;
         ensure!(is_web_source(&url), "inline node has no subscription quota");
-        let resp = http::download_agent()
-            .get(&url)
-            .call()
-            .map_err(http::error)?;
+        let agent = http::subscription_agent(&url, port)?;
+        let resp = http::subscription_get(&agent, &url)?;
         let quota = userinfo(resp.header("Subscription-Userinfo"))
             .context("missing or invalid quota header")?;
         self.db.execute(
@@ -718,7 +711,7 @@ mod tests {
                 "url":"hysteria2://fixture@sample.invalid:443?security=tls&fastopen=0#sample"
             }))
             .unwrap();
-        let result = store.fetch(sub["id"].as_str().unwrap(), true).unwrap();
+        let result = store.fetch(sub["id"].as_str().unwrap(), true, None).unwrap();
         assert_eq!(result["nodes"], 1);
         assert_eq!(result["skipped"], 0);
         assert_eq!(result["appliedFormat"], "uri");
@@ -1010,7 +1003,7 @@ mod download_tests {
         let sub = store
             .add_sub(&json!({"label":"fixture","url":format!("http://{addr}/entry?cla=0")}))
             .unwrap();
-        let result = store.fetch(sub["id"].as_str().unwrap(), true).unwrap();
+        let result = store.fetch(sub["id"].as_str().unwrap(), true, None).unwrap();
         assert_eq!(result["appliedFormat"], "cla=1");
         assert_eq!(result["nodes"], 1);
         mock.join().unwrap();
@@ -1026,7 +1019,7 @@ mod download_tests {
         store
             .add_sub(&json!({"label":"bad","url":"http://127.0.0.1:1/unreachable","enabled":true}))
             .unwrap();
-        let merged = store.merge_sources(true).unwrap();
+        let merged = store.merge_sources(true, None).unwrap();
         assert_eq!(merged["nodes"], 1);
         assert_eq!(merged["warnings"].as_array().unwrap().len(), 1);
         assert_eq!(store.active_catalog().unwrap().proxies.len(), 1);

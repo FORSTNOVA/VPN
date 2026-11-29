@@ -4,7 +4,8 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, Request};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use smartvpn_engine::{dialer::{BoxedStream, TargetAddr}, router::RouteResult};
+use std::{net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
 use tokio::time::timeout;
 use tokio_rustls::{
     rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
@@ -43,7 +44,7 @@ pub fn parse_userinfo_header(header: &str) -> Option<QuotaInfo> {
 
 pub async fn fetch_subscription_text(
     url: &str,
-    protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
+    tunnel: Option<i64>,
 ) -> Result<(String, Option<QuotaInfo>), String> {
     let url = url.trim();
     let scheme = url.split_once("://").ok_or("missing source URI scheme")?.0;
@@ -51,7 +52,7 @@ pub async fn fetch_subscription_text(
         // Node URIs carry their own configuration and have no remote quota header.
         return Ok((url.to_owned(), None));
     }
-    let (bytes, quota) = fetch_bytes(url, protect, 16 << 20, false).await?;
+    let (bytes, quota) = fetch_bytes(url, None, tunnel, 16 << 20, false).await?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), quota))
 }
 
@@ -60,13 +61,14 @@ pub(super) async fn fetch_https_list(
     protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
     limit: usize,
 ) -> Result<String, String> {
-    let (bytes, _) = fetch_bytes(url, protect, limit, true).await?;
+    let (bytes, _) = fetch_bytes(url, protect, None, limit, true).await?;
     String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
 }
 
 async fn fetch_bytes(
     url: &str,
     protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
+    tunnel: Option<i64>,
     limit: usize,
     https_only: bool,
 ) -> Result<(Bytes, Option<QuotaInfo>), String> {
@@ -77,7 +79,7 @@ async fn fetch_bytes(
             return Err("list download requires HTTPS".into());
         }
         let (status, location, user_info, body_bytes) =
-            fetch_once(&current, protect, limit).await?;
+            fetch_once(&current, protect, tunnel, limit).await?;
         if user_info.is_some() {
             last_user_info = user_info;
         }
@@ -114,36 +116,49 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
 async fn fetch_once(
     url: &str,
     protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
+    tunnel: Option<i64>,
     limit: usize,
 ) -> Result<(u16, Option<String>, Option<QuotaInfo>, Bytes), String> {
-    let trimmed = url.trim();
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| "invalid subscription URL".to_owned())?;
-    if scheme != "http" && scheme != "https" {
-        return Err("invalid subscription URL".to_owned());
+    let uri: hyper::Uri = url.trim().parse().map_err(|_| "invalid subscription URL")?;
+    let tls = match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => false,
+        _ => return Err("invalid subscription URL scheme".into()),
+    };
+    let authority = uri.authority().ok_or("missing subscription host")?;
+    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+    let port = authority.port_u16().unwrap_or(if tls {443} else {80});
+    let ip = host.parse::<IpAddr>().ok();
+    let req = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+        .header("Host", authority.as_str())
+        .header("User-Agent", "clash-verge/v2.0.0")
+        .header("Connection", "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| e.to_string())?;
+    let wrap_stream = |stream: BoxedStream| async move {
+        if !tls { return Ok::<BoxedStream,String>(stream); }
+        smartvpn_engine::transport::tls::ensure_crypto_provider();
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server = ServerName::try_from(host.to_owned()).map_err(|_| "invalid TLS server name")?;
+        let tls = timeout(Duration::from_secs(6), TlsConnector::from(Arc::new(cfg)).connect(server, stream))
+            .await.map_err(|_| "TLS handshake timeout")?.map_err(|e| format!("TLS handshake failed: {e}"))?;
+        Ok(Box::new(tls))
+    };
+    if let Some(handle) = tunnel.filter(|_| !host.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|addr| addr.is_loopback())) {
+        let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| format!("active tunnel: {e}"))?;
+        let target = match ip {
+            Some(ip) => TargetAddr::Ip(SocketAddr::new(ip,port)),
+            None => TargetAddr::domain(host,port),
+        };
+        let route = timeout(Duration::from_secs(12), router.dial_tcp(([127,0,0,1],0).into(), &target,None))
+            .await.map_err(|_| "subscription tunnel connection timeout")?.map_err(|e| format!("subscription tunnel connection: {e}"))?;
+        let RouteResult::Connected {stream,..} = route else {return Err("subscription rejected by routing policy".into());};
+        return send_http1(wrap_stream(stream).await?,req,limit).await;
     }
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(port_num) = p.parse::<u16>() {
-            (h.to_owned(), port_num)
-        } else {
-            (
-                authority.to_owned(),
-                if scheme == "https" { 443 } else { 80 },
-            )
-        }
-    } else {
-        (
-            authority.to_owned(),
-            if scheme == "https" { 443 } else { 80 },
-        )
-    };
 
-    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("DNS lookup failed: {e}"))?
         .collect();
@@ -153,17 +168,6 @@ async fn fetch_once(
     addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
 
     let mut last_err = String::from("connect failed");
-    if scheme == "https" {
-        smartvpn_engine::transport::tls::ensure_crypto_provider();
-    }
-
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let tls_cfg = Arc::new(cfg);
     for addr in addrs.into_iter().take(8) {
         let tcp_res = timeout(Duration::from_secs(3), async {
             let sock = if addr.is_ipv4() {
@@ -197,36 +201,9 @@ async fn fetch_once(
             }
         };
 
-        let req = Request::get(path_and_query)
-            .header("Host", authority)
-            .header("User-Agent", "clash-verge/v2.0.0")
-            .header("Connection", "close")
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| e.to_string())?;
-
-        if scheme == "https" {
-            let connector = TlsConnector::from(Arc::clone(&tls_cfg));
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| "invalid TLS server name".to_owned())?;
-            let tls = match timeout(
-                Duration::from_secs(6),
-                connector.connect(server_name, std_stream),
-            )
-            .await
-            {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => {
-                    last_err = format!("TLS handshake failed: {e}");
-                    continue;
-                }
-                Err(_) => {
-                    last_err = "TLS handshake timeout".to_owned();
-                    continue;
-                }
-            };
-            return send_http1(tls, req, limit).await;
-        } else {
-            return send_http1(std_stream, req, limit).await;
+        match wrap_stream(Box::new(std_stream)).await {
+            Ok(stream) => return send_http1(stream, req, limit).await,
+            Err(err) => last_err = err,
         }
     }
     Err(last_err)

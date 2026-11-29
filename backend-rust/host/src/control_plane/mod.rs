@@ -617,14 +617,14 @@ impl ControlPlane {
     }
 
     async fn handle_nodes_fetch(&self) -> Response<Full<Bytes>> {
-        let (url, protect) = {
+        let (url, tunnel) = {
             let st = self.state.lock().await;
-            (st.persisted.subscription_url.clone(), st.active_protect_hook())
+            (st.persisted.subscription_url.clone(), st.tun_handle)
         };
         if url.trim().is_empty() || url == "__merged__" {
             return self.handle_sub_merge(false).await;
         }
-        match subs::fetch_subscription_text(&url, protect).await {
+        match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, _)) => match subs::parse_catalog(&text) {
                 Ok((proxies, rules)) => {
                     let mut st = self.state.lock().await;
@@ -994,8 +994,8 @@ impl ControlPlane {
             .and_then(|n| n.as_str())
             .filter(|s| !s.trim().is_empty())
             .map(str::trim);
-        let protect = self.state.lock().await.active_protect_hook();
-        let ((proxies, rules), user_info) = match subs::fetch_subscription_text(&url, protect).await
+        let tunnel = self.state.lock().await.tun_handle;
+        let ((proxies, rules), user_info) = match subs::fetch_subscription_text(&url, tunnel).await
         {
             Ok((text, uinfo)) => {
                 let proxies = subs::parse_catalog(&text)
@@ -1107,7 +1107,7 @@ impl ControlPlane {
 
     async fn handle_sub_merge(&self, scheduled: bool) -> Response<Full<Bytes>> {
         let _merge = self.merge_lock.lock().await;
-        let (targets, protect) = {
+        let (targets, tunnel) = {
             let st = self.state.lock().await;
             let targets: Vec<(String, String)> = st
                 .persisted
@@ -1116,7 +1116,7 @@ impl ControlPlane {
                 .filter(|s| s.enabled && !s.url.trim().is_empty())
                 .map(|s| (s.id.clone(), s.url.clone()))
                 .collect();
-            (targets, st.active_protect_hook())
+            (targets, st.tun_handle)
         };
 
         if targets.is_empty() {
@@ -1127,7 +1127,7 @@ impl ControlPlane {
             tasks.spawn(async move {
                 let res = match tokio::time::timeout(
                     std::time::Duration::from_secs(25),
-                    subs::fetch_subscription_text(&url, protect),
+                    subs::fetch_subscription_text(&url, tunnel),
                 )
                 .await
                 {
@@ -1265,14 +1265,14 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let (url, protect) = {
+        let (url, tunnel) = {
             let st = self.state.lock().await;
             let Some(sub) = st.persisted.subscriptions.iter().find(|s| s.id == id) else {
                 return text_resp(StatusCode::NOT_FOUND, "subscription not found\n");
             };
-            (sub.url.clone(), st.active_protect_hook())
+            (sub.url.clone(), st.tun_handle)
         };
-        match subs::fetch_subscription_text(&url, protect).await {
+        match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, uinfo)) => match subs::parse_catalog(&text) {
                 Ok((proxies, rules)) => {
                     let now = chrono::Utc::now().timestamp();
@@ -1309,14 +1309,14 @@ impl ControlPlane {
     }
 
     async fn handle_sub_diagnostics(&self) -> Response<Full<Bytes>> {
-        let (url, protect) = {
+        let (url, tunnel) = {
             let st = self.state.lock().await;
-            (st.persisted.subscription_url.clone(), st.active_protect_hook())
+            (st.persisted.subscription_url.clone(), st.tun_handle)
         };
         if url.trim().is_empty() {
             return text_resp(StatusCode::BAD_REQUEST, "invalid subscription URL\n");
         }
-        match subs::fetch_subscription_text(&url, protect).await {
+        match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, uinfo)) => {
                 let count = subs::parse_proxies_from_payload(&text)
                     .map(|p| p.len())

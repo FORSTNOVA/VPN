@@ -408,7 +408,7 @@ impl Store {
         Ok(())
     }
     pub fn subscriptions(&self) -> Result<Vec<Value>> {
-        self.values("SELECT json_object('id',id,'name',name,'label',name,'prefix',prefix,'url',url,'userInfo',json((SELECT doc FROM quotas WHERE quotas.id=subscriptions.id)),'quotaUpdatedAt',(SELECT updated FROM quotas WHERE quotas.id=subscriptions.id),'nodeCount',(SELECT json_array_length(doc,'$.proxies') FROM catalogs WHERE catalogs.id=subscriptions.id),'enabled',json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)) FROM subscriptions ORDER BY rowid")
+        self.values("SELECT json_object('id',id,'name',name,'label',name,'prefix',prefix,'url',url,'userInfo',json((SELECT doc FROM quotas WHERE quotas.id=subscriptions.id)),'quotaUpdatedAt',(SELECT updated FROM quotas WHERE quotas.id=subscriptions.id),'updatedAt',(SELECT updated FROM catalogs WHERE catalogs.id=subscriptions.id),'nodeCount',(SELECT json_array_length(doc,'$.proxies') FROM catalogs WHERE catalogs.id=subscriptions.id),'enabled',json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)) FROM subscriptions ORDER BY rowid")
     }
     pub fn add_sub(&self, data: &Value) -> Result<Value> {
         #[derive(serde::Deserialize)]

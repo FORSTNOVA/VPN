@@ -273,7 +273,8 @@ impl Runtime {
                         )
                     {
                         last_attempt = Some(std::time::Instant::now());
-                        refresh = Some(subscriptions::start_refresh(store.dir.clone()));
+                        let status = plane.lock().unwrap().status()?;
+                        refresh = Some(subscriptions::start_refresh(store.dir.clone(), status.connected.then_some(status.mixed_port)));
                     }
                     let paths = store.pref("paths")?;
                     if paths["enabled"] == true {
@@ -1034,25 +1035,17 @@ fn route<P: TunnelDataPlane>(
             | "/api/nodes/refresh"
             | "/api/subscriptions/merge",
         ) => {
-            let connected = plane.status()?.connected;
+            let status = plane.status()?;
+            let port = status.connected.then_some(status.mixed_port);
             drop(plane);
-            if connected
-                && !matches!(
-                    path.as_str(),
-                    "/api/subscriptions/quota"
-                        | "/api/subscriptions/refresh"
-                        | "/api/subscriptions/fetch"
-                        | "/api/nodes/fetch"
-                        | "/api/nodes/refresh"
-                )
-            {
+            if status.connected && path == "/api/subscriptions/activate" {
                 return json_reply(
                     409,
                     json!({"error":"disconnect before changing active subscription"}),
                 );
             }
             if path.ends_with("/merge") {
-                return json_reply(200, store.merge_sources(true)?);
+                return json_reply(200, store.merge_sources(true, port)?);
             }
             let args = if body.is_empty() { json!({}) } else { data()? };
             let id = store.source_id(
@@ -1061,12 +1054,12 @@ fn route<P: TunnelDataPlane>(
                     .transpose()?,
             )?;
             if path.ends_with("/quota") {
-                json_reply(200, store.quota(&id)?)
+                json_reply(200, store.quota(&id, port)?)
             } else {
                 let mut result = if id == "__merged__" && path != "/api/subscriptions/activate" {
-                    store.merge_sources(true)?
+                    store.merge_sources(true, port)?
                 } else {
-                    store.fetch(&id, path != "/api/subscriptions/refresh")?
+                    store.fetch(&id, path != "/api/subscriptions/refresh", port)?
                 };
                 if path.starts_with("/api/nodes/") {
                     result["nodes"] = store.nodes()?["nodes"].take()
@@ -1598,6 +1591,32 @@ mod tests {
         }
         mock.join().unwrap();
         runtime.stop()
+    }
+
+    #[test]
+    fn merge_button_updates_catalog_while_connected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        for i in 1..=7 {
+            store.add_sub(&json!({"label":format!("source-{i}"),"prefix":"","enabled":true,
+                "url":format!("socks5://127.0.0.1:1000{i}#node-{i}")}))?;
+        }
+        let plane = OnlinePlane(Controller { port: 0, secret: String::new() });
+        let service = Runtime::with_store(Arc::new(Mutex::new(plane)), store)?;
+        let post = |path: &str| http::agent()
+            .post(&format!("http://{}/api/subscriptions/{path}",service.bootstrap.address))
+            .set("Authorization",&format!("Bearer {}",service.bootstrap.token));
+        for _ in 0..2 {
+            let merged: Value = post("merge").send_json(json!({}))?.into_json()?;
+            assert_eq!(merged["nodes"],7);
+            assert_eq!(merged["warnings"],json!([]));
+        }
+        assert!(matches!(post("activate").send_json(json!({"id":"__merged__"})),Err(ureq::Error::Status(409,_))));
+        service.stop()?;
+        let saved = Store::open(dir.path())?;
+        assert_eq!(saved.settings()?["subscriptionUrl"], "__merged__");
+        assert_eq!(saved.active_catalog()?.proxies.len(),7);
+        Ok(())
     }
 
     #[test]

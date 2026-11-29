@@ -1753,13 +1753,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final value = await _request('POST', '/api/subscriptions/merge');
       final nodes = (value['nodes'] as num?)?.toInt() ?? 0;
+      final warnings = value['warnings'] as List? ?? const [];
       _savedSubscriptionUrl = '__merged__';
       _subscription.clear();
       await _loadState();
       await _loadSubscriptions();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('已合并更新所有启用订阅并激活为主源，共获取 $nodes 个可用节点'),
+        content: Text(warnings.isNotEmpty
+            ? '已合并 $nodes 个节点，有 ${warnings.length} 个订阅未取得最新数据'
+            : '已合并更新启用订阅，共 $nodes 个可用节点'),
       ));
     } catch (e) {
       if (mounted) {
@@ -1829,7 +1832,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           : null;
       final count = sub?.nodeCount ?? 0;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('「${entry.label}」刷新完成，可用节点：$count'),
+        content: Text(res['fromCache'] == true
+            ? '「${entry.label}」刷新失败，使用缓存：${res["warning"]}'
+            : '「${entry.label}」刷新完成，可用节点：$count'),
       ));
     } catch (e) {
       if (mounted) {
