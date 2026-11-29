@@ -7,7 +7,9 @@ pub use config::install_chain_members;
 #[cfg(any(target_os = "android", test))]
 mod android_dns;
 mod checks;
-pub use checks::download_speed;
+#[path = "../../../../shared/node_ip.rs"]
+mod node_ip;
+pub use checks::{download_speed, node_ip_report};
 #[path = "../../../../shared/game_migration.rs"]
 mod game_migration;
 #[path = "../../../../shared/site_routes.rs"]
@@ -72,6 +74,9 @@ pub trait TunnelDataPlane: Send {
         anyhow::bail!("region probe unavailable")
     }
 
+    fn ip_job(&self, _nodes: Vec<Value>) -> Result<SpeedJob> {
+        anyhow::bail!("node IP query unavailable")
+    }
     fn speed_job(&self, _nodes: Vec<Value>, _mb: u64) -> Result<SpeedJob> {
         anyhow::bail!("speed test unavailable")
     }
@@ -308,7 +313,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/chain/probe" | "/api/nodes/chain/speed")
+                        Some("/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
                     )
                     && req
                         .headers()
@@ -455,6 +460,11 @@ fn prepare_probe<P: TunnelDataPlane>(
     } else {
         config::compile_chain(&catalog, &hops, &backups, config::ROUTE_PREFIX)?
     };
+    if req.url().split('?').next() == Some("/api/nodes/ip") {
+        ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
+        let job = plane.lock().unwrap().ip_job(chain)?;
+        return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
+    }
     let measured = chrono::Utc::now().timestamp_millis();
     if req.url().split('?').next() == Some("/api/nodes/chain/speed") {
         let mb = match args.get("megaBytes") {

@@ -451,6 +451,10 @@ impl TunnelDataPlane for Windows {
             Ok(pair)
         }))
     }
+    fn ip_job(&self, nodes: Vec<Value>) -> Result<smartvpn_runtime::SpeedJob> {
+        let entry = nodes.last().and_then(|n|n["server"].as_str()).context("missing server")?.to_owned();
+        Ok(Box::new(move || with_mixed(&nodes, |port| smartvpn_runtime::node_ip_report(port, &entry))))
+    }
     fn speed_job(&self, nodes: Vec<Value>, mb: u64) -> Result<smartvpn_runtime::SpeedJob> {
         let dir = self.dir.clone();
         Ok(Box::new(move || {

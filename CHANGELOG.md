@@ -1,5 +1,9 @@
 # 更新记录
 
+## v0.5.4-dev.13 · Windows x64 / Android ARM64
+
+- 恢复「节点」列表中每个节点的「IP 检测」。查询经过所选节点，展示 IPPure 返回的出口 IP、归属地、ASN、运营商、住宅属性及欺诈风险分，并显示 Cloudflare 独立观测的出口 IP。来源查询失败时分别展示错误。
+
 ## v0.5.4-dev.12 · Windows x64 / Android ARM64
 
 - 修复连接 SmartVPN 后仍需另开 VPN 才能刷新远程订阅的问题。Android 使用当前 TUN 的路由，Windows 使用当前内核的本地混合代理端口。用量刷新、单源刷新和合并更新使用同一连接策略。

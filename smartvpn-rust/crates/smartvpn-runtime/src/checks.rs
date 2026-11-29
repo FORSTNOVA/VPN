@@ -69,6 +69,19 @@ pub fn through_mixed(port: u16) -> Result<ureq::Agent> {
         .timeout(Duration::from_secs(6))
         .build())
 }
+pub fn node_ip_report(port: u16, entry: &str) -> Result<Value> {
+    use crate::node_ip;
+    use std::io::Read;
+    let agent = through_mixed(port)?;
+    let fetch = |url: &str| -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        agent.get(url).call()?.into_reader().take(16385).read_to_end(&mut data)?;
+        ensure!(data.len() <= 16384, "IP 查询响应过大");
+        Ok(data)
+    };
+    Ok(node_ip::report(entry, fetch(node_ip::IPPURE).map_err(|e|e.to_string()), fetch(node_ip::TRACE).map_err(|e|e.to_string())))
+}
+
 pub fn site(agent: &ureq::Agent, name: &str, url: &str) -> Value {
     let start = Instant::now();
     match agent.get(url).call() {

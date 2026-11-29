@@ -15,6 +15,10 @@ def verify(apk, mode, abis):
         if {path.split("/")[1] for path in actual} != set(abis):
             raise ValueError("APK ABI set does not match requested platforms")
         for abi in abis:
+            if mode == "Rust":
+                for name in ("libapp.so", "libsmartvpn_host.so"):
+                    if b"/api/nodes/ip" not in source.read(f"lib/{abi}/{name}"):
+                        raise ValueError(f"missing node IP query in packaged {abi}/{name}")
             libs = {Path(path).name for path in actual if path.startswith(f"lib/{abi}/")}
             if {name for name in libs if name.startswith("libsmartvpn")} != required:
                 raise ValueError(f"wrong SmartVPN libraries for {mode} {abi}")

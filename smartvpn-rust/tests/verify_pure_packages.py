@@ -53,6 +53,8 @@ def verify(path, abi, service=None, kernel="smartvpn-engine"):
         else:
             required = {"smartvpn_windows.exe", "flutter_windows.dll", "data/app.so","data/icudtl.dat","portable.txt","LICENSES/Apache-2.0-clash-rs.txt","README-rust-pure.txt","smartvpn-service-current.exe"}
             assert required <= set(names), required - set(names)
+            for name in ("data/app.so", "smartvpn-service-current.exe"):
+                assert b"/api/nodes/ip" in z.read(members[name]), f"missing node IP query in packaged {name}"
             assert set(native) == {"smartvpn_windows.exe", "flutter_windows.dll", "smartvpn-service-current.exe", "wintun.dll", "data/app.so"}
             wintun_hash = hashlib.sha256(z.read(members["wintun.dll"])).hexdigest()
             assert wintun_hash == "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce", wintun_hash

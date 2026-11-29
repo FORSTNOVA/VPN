@@ -323,6 +323,51 @@ extension _NodesPage on _HomePageState {
         ]),
       );
 
+  Future<void> _showNodeIp(String name) async {
+    final query = _request('POST', '/api/nodes/ip', body: {
+      'hops': [name]
+    });
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('IP 检测 · $name'),
+        content: SingleChildScrollView(
+          child: FutureBuilder<Map<String, dynamic>>(
+            future: query,
+            builder: (context, result) {
+              if (result.hasError) return SelectableText('查询失败：${result.error}');
+              if (!result.hasData) return const Text('正在通过该节点查询出口…');
+              final row = result.data!;
+              final profile = row['profile'] as Map<String, dynamic>?;
+              final traceIp = row['traceIp'] as String?;
+              final lines = [
+                '配置入口　${row["entry"]}',
+                '',
+                'IPPure',
+                if (profile == null) '查询失败：${row["profileError"]}',
+                if (profile != null) ...[
+                  '出口 IP　${profile["ip"]}',
+                  '位置　${[profile["country"], profile["region"], profile["city"]].whereType<String>().join(" · ")}',
+                  'ASN　${profile["asn"] ?? "未提供"}',
+                  '运营商　${profile["asOrganization"] ?? "未提供"}',
+                  '住宅 IP　${switch (profile["isResidential"]) {true => "是", false => "否", _ => "未提供"}}',
+                  '欺诈风险分　${profile["fraudScore"] ?? "未提供"}',
+                ],
+                '',
+                'Cloudflare',
+                if (traceIp != null) '出口 IP　$traceIp' else '查询失败：${row["traceError"]}',
+                if (profile != null && traceIp != null)
+                  profile['ip'] == traceIp ? '两个来源观测到相同出口' : '两个来源观测到不同出口',
+              ];
+              return SelectableText(lines.join('\n'));
+            },
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      ),
+    );
+  }
+
   Widget _nodeRow(ProxyNode node) {
     final health = _nodeHealth[node.name];
     final region = _regionByName[node.name];
@@ -335,6 +380,7 @@ extension _NodesPage on _HomePageState {
     final measurements = Wrap(children: [
       PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
       PathSpeedButton(book: _speeds, hops: [node.name]),
+      TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
     ]);
 
     final updated = health?.updatedAt;

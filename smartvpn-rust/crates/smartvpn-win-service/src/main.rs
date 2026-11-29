@@ -218,6 +218,12 @@ impl TunnelDataPlane for Windows {
         }
         Ok(())
     }
+    fn ip_job(&self, nodes: Vec<Value>) -> Result<smartvpn_runtime::SpeedJob> {
+        let dir = std::path::PathBuf::from(&self.dir);
+        let protected_dns = self.kernel.as_ref().is_some_and(|k| k.dns_guard.is_some());
+        let entry = nodes.last().and_then(|n|n["server"].as_str()).context("missing server")?.to_owned();
+        Ok(Box::new(move || smartvpn_runtime::probe::with_probe_dns(&dir, nodes, protected_dns, |_, _, port| smartvpn_runtime::node_ip_report(port, &entry))))
+    }
     fn speed_job(&self, nodes: Vec<Value>, mb: u64) -> Result<smartvpn_runtime::SpeedJob> {
         let candidate = self
             .kernel

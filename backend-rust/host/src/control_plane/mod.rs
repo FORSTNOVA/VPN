@@ -1,4 +1,6 @@
 mod checks;
+#[path = "../../../../shared/node_ip.rs"]
+mod node_ip;
 #[path = "../../../../shared/node_uri.rs"]
 mod node_uri;
 mod china;
@@ -310,6 +312,7 @@ impl ControlPlane {
                 self.handle_delete_chain_profile(&query, &body).await
             }
             (Method::POST, "/api/nodes/chain/probe") => self.handle_probe_chain(&body, false).await,
+            (Method::POST, "/api/nodes/ip") => self.handle_node_ip(&body).await,
             (Method::POST, "/api/nodes/chain/speed") => self.handle_probe_chain(&body, true).await,
             (Method::GET, "/api/nodes/probes") => {
                 let st = self.state.lock().await;
@@ -851,6 +854,36 @@ impl ControlPlane {
         }
         let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_node_ip(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct Query { hops: [String; 1] }
+        let Ok(Query { hops }) = serde_json::from_slice(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "请选择一个节点");
+        };
+        let (router, entry) = {
+            let state = self.state.lock().await;
+            let Some(proxy) = state.all_proxy_values().into_iter().find(|p| p["name"] == hops[0]) else {
+                return text_resp(StatusCode::NOT_FOUND, "节点不存在");
+            };
+            let Some(entry) = proxy["server"].as_str() else {
+                return text_resp(StatusCode::BAD_REQUEST, "节点缺少服务器地址");
+            };
+            match nodes::path_router(&state, &hops, &Default::default()) {
+                Ok(router) => (router, entry.to_owned()),
+                Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        };
+        let fetch = |url| {
+            let router = &router;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(15), checks::request(router,url,None,16384,true))
+                    .await.map_err(|e| e.to_string())?.map(|(_,body)|body).map_err(|e|e.to_string())
+            }
+        };
+        let (pure, trace) = tokio::join!(fetch(node_ip::IPPURE), fetch(node_ip::TRACE));
+        json_resp(StatusCode::OK, node_ip::report(&entry, pure, trace))
     }
 
     async fn handle_probe_chain(&self, body: &[u8], bandwidth: bool) -> Response<Full<Bytes>> {
@@ -1553,6 +1586,27 @@ mod tests {
         assert!(next.persisted.app_groups.is_empty());
         drop(next);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SMARTVPN_TEST_NODE_JSON and live provider connectivity"]
+    async fn node_ip_live() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-ip-test-{}",rand::random::<u64>()));
+        let cp = ControlPlane::start(dir.clone(),Arc::new(NoopBridge)).await.unwrap();
+        let mut proxy: Value = serde_json::from_str(&std::env::var("SMARTVPN_TEST_NODE_JSON").unwrap()).unwrap();
+        proxy["name"] = json!("test-node");
+        cp.state.lock().await.persisted.merged_proxies.push(proxy);
+        let response = cp.handle_node_ip(br#"{"hops":["test-node"]}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        cp.state.lock().await.persisted.merged_proxies.clear();
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(row["profile"]["ip"].is_string(), "IPPure: {}",row["profileError"]);
+        assert!(row["traceIp"].is_string(),"Cloudflare: {}",row["traceError"]);
+        println!("IPPure IP: {}, Cloudflare IP: {}, ASN: {}, risk score: {}", row["profile"]["ip"], row["traceIp"], row["profile"]["asn"], row["profile"]["fraudScore"]);
     }
 
     #[tokio::test]
