@@ -86,9 +86,10 @@ fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer
         NodeSpec::Socks5(server, credentials) => Arc::new(crate::socks5::SocksOutbound {
             first_hop: underlay.is_none(), server: server.clone(), credentials: credentials.clone(), underlay: under_tcp(),
         }),
-        NodeSpec::Shadowsocks(c) => {
-            Arc::new(ShadowsocksDialer::with_underlay(c.clone(), under_tcp()))
-        }
+        NodeSpec::Shadowsocks(c) => match underlay {
+            Some(previous) => Arc::new(ShadowsocksDialer::with_underlay(c.clone(), previous)),
+            None => Arc::new(ShadowsocksDialer::new(c.clone())),
+        },
         NodeSpec::Trojan(c) => Arc::new(TrojanDialer::with_underlay(c.clone(), under_tcp())),
         NodeSpec::AnyTls(c) => Arc::new(AnyTlsDialer::with_underlay(c.clone(), under_tcp())),
         NodeSpec::Vmess(c) => Arc::new(crate::protocol::vmess::Dialer::new(c.clone(), under_tcp())),
@@ -129,6 +130,11 @@ fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer
 /// For IP targets dst is the original IP endpoint (including Fake-IP). For a
 /// domain request on Mixed it is the local endpoint of the accepted socket.
 pub trait ProcessResolver: Send + Sync {
+    #[cfg(windows)]
+    fn try_resolve_path(&self, src: SocketAddr, is_udp: bool) -> io::Result<Option<String>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported,
+            format!("process path lookup unavailable for {src} (UDP={is_udp})")))
+    }
     fn resolve(&self, src: SocketAddr, dst: SocketAddr, is_udp: bool) -> Option<String>;
     fn try_resolve(
         &self,
@@ -324,7 +330,7 @@ impl Router {
         }
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            tokio::net::lookup_host((name, port)),
+            crate::dialer::resolve_endpoint((name, port)),
         )
         .await
         .map_err(io::Error::other)??
@@ -352,7 +358,14 @@ impl Router {
         };
         let process_name = match (&self.process_resolver, dst) {
             (Some(resolver), Some(dst)) if self.rules.needs_process_name() => {
-                resolver.try_resolve(src, dst, is_udp)?
+                #[cfg(windows)]
+                if self.rules.needs_process_path() {
+                    resolver.try_resolve_path(src, is_udp)?
+                } else {
+                    resolver.try_resolve(src, dst, is_udp)?
+                }
+                #[cfg(not(windows))]
+                { resolver.try_resolve(src, dst, is_udp)? }
             }
             _ => None,
         };

@@ -3,6 +3,11 @@ name = "smartvpn-runtime"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["clash-kernel"]
+clash-kernel = ["dep:clash-lib"]
+smartvpn-engine = ["dep:smartvpn-engine-core"]
+
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
@@ -22,13 +27,13 @@ http_uri = { package = "http", version = "1" }
 sha2 = "0.10"
 tempfile = "3"
 
-clash-lib = { path = "../../vendor/clash-rs/clash-lib", default-features = false, features = ["ring", "shadowsocks", "tuic", "wireguard", "ssh"] }
+smartvpn-engine-core = { package = "smartvpn-engine", path = "../../../backend-rust/engine", optional = true }
+clash-lib = { path = "../../vendor/clash-rs/clash-lib", optional = true, default-features = false, features = ["ring", "shadowsocks", "tuic", "wireguard", "ssh"] }
 [target.'cfg(windows)'.dependencies]
-clash-lib = { path = "../../vendor/clash-rs/clash-lib", default-features = false, features = ["tun"] }
+clash-lib = { path = "../../vendor/clash-rs/clash-lib", optional = true, default-features = false, features = ["tun"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 hickory-proto = "0.26"
 
 [dev-dependencies]
-clash-lib = { path = "../../vendor/clash-rs/clash-lib", default-features = false, features = ["ring"] }
 hickory-proto = "0.26"

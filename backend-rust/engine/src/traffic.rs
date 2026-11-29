@@ -17,6 +17,8 @@ pub struct FlowCounters {
     pub id: u64,
     pub app: Option<String>,
     pub target: String,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
     pub network: &'static str,
     pub route: String,
     pub started: Instant,
@@ -68,6 +70,8 @@ impl Meter {
             id,
             app,
             target,
+            source: src,
+            destination: dst,
             network: if udp { "udp" } else { "tcp" },
             route: match action {
                 RuleAction::Direct => "DIRECT".into(),

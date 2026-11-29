@@ -131,6 +131,34 @@ fn write_vless_target(target: &TargetAddr, out: &mut Vec<u8>) -> io::Result<()> 
     Ok(())
 }
 
+fn request_header(uuid: &[u8; 16], cmd: u8, target: &TargetAddr, is_vision: bool) -> io::Result<Vec<u8>> {
+    let mut addons = Vec::new();
+    if is_vision {
+        let flow_bytes = b"xtls-rprx-vision";
+        addons.push(0x0a); // protobuf field 1 (Flow)
+        addons.push(flow_bytes.len() as u8);
+        addons.extend_from_slice(flow_bytes);
+    }
+
+    let mut hdr = Vec::with_capacity(1 + 16 + 1 + addons.len() + 1 + 2 + 64);
+    hdr.push(VLESS_VERSION);
+    hdr.extend_from_slice(uuid);
+    hdr.push(addons.len() as u8);
+    hdr.extend_from_slice(&addons);
+    hdr.push(cmd);
+    write_vless_target(target, &mut hdr)?;
+    Ok(hdr)
+}
+
+pub async fn open_transport<S: AsyncWrite + Unpin>(
+    mut stream: S, uuid: &[u8; 16], target: &TargetAddr, udp: bool, vision: bool,
+) -> io::Result<VlessStream<S>> {
+    let header = request_header(uuid, if udp { CMD_UDP } else { CMD_TCP }, target, vision)?;
+    stream.write_all(&header).await?;
+    stream.flush().await?;
+    Ok(VlessStream::new(stream))
+}
+
 impl VlessDialer {
     async fn open_cmd(
         cfg: &VlessConfig,
@@ -163,21 +191,7 @@ impl VlessDialer {
             }
         };
 
-        let mut addons = Vec::new();
-        if is_vision {
-            let flow_bytes = b"xtls-rprx-vision";
-            addons.push(0x0a); // protobuf field 1 (Flow)
-            addons.push(flow_bytes.len() as u8);
-            addons.extend_from_slice(flow_bytes);
-        }
-
-        let mut hdr = Vec::with_capacity(1 + 16 + 1 + addons.len() + 1 + 2 + 64);
-        hdr.push(VLESS_VERSION);
-        hdr.extend_from_slice(&cfg.uuid);
-        hdr.push(addons.len() as u8);
-        hdr.extend_from_slice(&addons);
-        hdr.push(cmd);
-        write_vless_target(target, &mut hdr)?;
+        let hdr = request_header(&cfg.uuid, cmd, target, is_vision)?;
 
         let transport = cfg.network.wrap_with_header(sec_stream, &host, &hdr).await?;
 
@@ -302,13 +316,13 @@ enum RespState {
     Ready,
 }
 
-struct VlessStream {
-    inner: BoxedStream,
+pub struct VlessStream<S> {
+    inner: S,
     resp: RespState,
 }
 
-impl VlessStream {
-    fn new(inner: BoxedStream) -> Self {
+impl<S> VlessStream<S> {
+    fn new(inner: S) -> Self {
         Self {
             inner,
             resp: RespState::Header {
@@ -319,7 +333,7 @@ impl VlessStream {
     }
 }
 
-impl AsyncRead for VlessStream {
+impl<S: AsyncRead + Unpin> AsyncRead for VlessStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -388,7 +402,7 @@ impl AsyncRead for VlessStream {
     }
 }
 
-impl AsyncWrite for VlessStream {
+impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

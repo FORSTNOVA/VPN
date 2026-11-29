@@ -88,6 +88,19 @@ pub(crate) async fn encrypted_address(
     dialer: &dyn crate::dialer::OutboundDialer,
     name: &str,
 ) -> io::Result<(IpAddr, u32)> {
+    if domestic_dns(name) {
+        bootstrap_address(name).await
+    } else {
+        doh_address(dialer, name, "1.1.1.1:443", "cloudflare-dns.com", "/dns-query").await
+    }
+}
+
+pub(crate) async fn bootstrap_address(name: &str) -> io::Result<(IpAddr, u32)> {
+    doh_address(&crate::dialer::DirectDialer, name, "223.5.5.5:443", "dns.alidns.com", "/resolve").await
+}
+
+async fn doh_address(resolver: &dyn crate::dialer::OutboundDialer, name: &str,
+    address: &str, server_name: &str, path: &str) -> io::Result<(IpAddr, u32)> {
     use crate::{
         dialer::TargetAddr,
         transport::tls::{connect_tls, TlsConfig},
@@ -104,17 +117,6 @@ pub(crate) async fn encrypted_address(
             }
         })
         .collect();
-    let (resolver, address, server_name, path): (&dyn crate::dialer::OutboundDialer, _, _, _) =
-        if domestic_dns(name) {
-            (
-                &crate::dialer::DirectDialer,
-                "223.5.5.5:443",
-                "dns.alidns.com",
-                "/resolve",
-            )
-        } else {
-            (dialer, "1.1.1.1:443", "cloudflare-dns.com", "/dns-query")
-        };
     for kind in [1, 28] {
         let raw = resolver
             .dial_tcp(&TargetAddr::Ip(address.parse().unwrap()))

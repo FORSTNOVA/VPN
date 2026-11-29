@@ -94,16 +94,48 @@ fn decode(packet: Vec<u8>) -> smoltcp::wire::Result<Option<Incoming>> {
         data,
     }))
 }
-pub struct TunStack {
+/// Accepts flows after the IP stack has decoded UDP or accepted a TCP stream.
+pub trait FlowHandler: Send + Sync {
+    fn tcp(&self, src: SocketAddr, dst: SocketAddr, stream: DuplexStream)
+        -> crate::dialer::BoxFuture<'_, io::Result<()>>;
+    fn udp(&self, src: SocketAddr, dst: SocketAddr, packets: mpsc::Receiver<Vec<u8>>,
+        replies: UdpReplies) -> crate::dialer::BoxFuture<'_, io::Result<()>>;
+}
+
+pub struct UdpReplies {
+    flow: Flow,
+    output: mpsc::Sender<Vec<u8>>,
+}
+impl UdpReplies {
+    pub async fn send(&self, payload: &[u8]) -> io::Result<()> {
+        udp::reply(self.flow, payload, &self.output).await
+    }
+}
+
+struct RoutedFlows {
     router: Arc<Router>,
     dns_upstream: Option<SocketAddr>,
 }
+impl FlowHandler for RoutedFlows {
+    fn tcp(&self, src: SocketAddr, dst: SocketAddr, stream: DuplexStream)
+        -> crate::dialer::BoxFuture<'_, io::Result<()>> {
+        Box::pin(relay(Flow { src, dst, tcp: true }, &self.router, stream))
+    }
+    fn udp(&self, _: SocketAddr, _: SocketAddr, packets: mpsc::Receiver<Vec<u8>>,
+        replies: UdpReplies) -> crate::dialer::BoxFuture<'_, io::Result<()>> {
+        Box::pin(udp::run(replies.flow, &self.router, self.dns_upstream, packets, replies.output))
+    }
+}
+
+pub struct TunStack {
+    handler: Arc<dyn FlowHandler>,
+}
 impl TunStack {
     pub fn new(router: Arc<Router>, dns_upstream: Option<SocketAddr>) -> Self {
-        Self {
-            router,
-            dns_upstream,
-        }
+        Self::with_handler(Arc::new(RoutedFlows { router, dns_upstream }))
+    }
+    pub fn with_handler(handler: Arc<dyn FlowHandler>) -> Self {
+        Self { handler }
     }
     /// Dropping the run future drops the device and cancels all flow workers.
     pub async fn run(self, mut device: impl TunDevice) -> io::Result<()> {
@@ -156,13 +188,12 @@ impl TunStack {
                     let (sender, input) = mpsc::channel(32);
                     sender.try_send(msg.data).expect("empty flow queue");
                     let output = tx.clone();
-                    let router = self.router.clone();
-                    let dns = self.dns_upstream;
+                    let handler = self.handler.clone();
                     let worker = workers.spawn(async move {
                         let result = if flow.tcp {
-                            tcp_flow(flow, &router, input, output).await
+                            tcp_flow(flow, handler.as_ref(), input, output).await
                         } else {
-                            udp::run(flow, &router, dns, input, output).await
+                            handler.udp(flow.src, flow.dst, input, UdpReplies { flow, output }).await
                         };
                         (flow, result)
                     });
@@ -212,7 +243,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
             remote.write_all(&prefix).await?;
             // The client may wait for a reply before writing another byte.
             remote.flush().await?;
-            tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+            crate::relay::copy(&mut stream, &mut remote).await?;
             Ok(())
         }
     }
@@ -220,7 +251,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
 
 async fn tcp_flow(
     flow: Flow,
-    router: &Router,
+    handler: &dyn FlowHandler,
     mut input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
@@ -239,7 +270,7 @@ async fn tcp_flow(
     let handle = sockets.add(sock);
     let (bridge, client) = tokio::io::duplex(32768);
     let (mut reader, mut writer) = tokio::io::split(bridge);
-    let relay = relay(flow, router, client);
+    let relay = handler.tcp(flow.src, flow.dst, client);
     tokio::pin!(relay);
     let (mut started, mut finished, mut sent_fin, mut received_fin) = (false, false, false, false);
     let mut downstream = [0; 8192];

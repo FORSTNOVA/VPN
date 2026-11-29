@@ -70,7 +70,7 @@ impl OutboundUdpDialer for SocksOutbound {
                 TargetAddr::Ip(ip) if ip.ip().is_unspecified() => self.server.host(),
                 _ => bound.host(),
             };
-            let peer = tokio::net::lookup_host((host, bound.port()))
+            let peer = crate::dialer::resolve_endpoint((host.as_str(), bound.port()))
                 .await?
                 .next()
                 .ok_or_else(|| io::Error::other("SOCKS5 UDP relay address unresolved"))?;
@@ -82,6 +82,8 @@ impl OutboundUdpDialer for SocksOutbound {
             let relay = tokio::net::UdpSocket::bind(bind).await?;
             #[cfg(unix)]
             crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&relay))?;
+            #[cfg(windows)]
+            if !peer.ip().is_loopback(){crate::dialer::bind_windows_egress(&relay,peer.is_ipv4())?;}
             relay.connect(peer).await?;
             Ok(Box::new(Association {
                 _control: tokio::sync::Mutex::new(control),

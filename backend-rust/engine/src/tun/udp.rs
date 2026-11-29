@@ -50,7 +50,7 @@ impl Session {
         }
     }
 }
-async fn reply(flow: Flow, data: &[u8], tx: &mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+pub(super) async fn reply(flow: Flow, data: &[u8], tx: &mpsc::Sender<Vec<u8>>) -> io::Result<()> {
     let ip = IpRepr::new(
         flow.dst.ip().into(),
         flow.src.ip().into(),
@@ -120,7 +120,7 @@ pub(super) async fn run(
         RuleAction::Direct => {
             let addr = match &target {
                 TargetAddr::Ip(a) => *a,
-                TargetAddr::Domain(h, p) => tokio::net::lookup_host((h.as_str(), *p))
+                TargetAddr::Domain(h, p) => crate::dialer::resolve_endpoint((h.as_str(), *p))
                     .await?
                     .next()
                     .ok_or_else(|| {
@@ -135,6 +135,8 @@ pub(super) async fn run(
             .await?;
             #[cfg(unix)]
             crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
+            #[cfg(windows)]
+            if !addr.ip().is_loopback() { crate::dialer::bind_windows_egress(&socket, addr.is_ipv4())?; }
             socket.connect(addr).await?;
             Session::Direct(socket)
         }

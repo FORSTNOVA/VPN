@@ -295,6 +295,7 @@ async fn spawn_reality_vless_vision_server(
     server_priv: StaticSecret,
     expected_sid: [u8; 4],
     proof_case: ServerProof,
+    hybrid: bool,
     uuid: [u8; 16],
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -322,12 +323,22 @@ async fn spawn_reality_vless_vision_server(
                 let ext_start = comp_pos + 1 + comp_len + 2;
                 let mut pos = ext_start;
                 let mut client_pub = None;
+                let mut pq = None;
                 while pos + 4 <= body.len() {
                     let k = u16::from_be_bytes([body[pos], body[pos + 1]]);
                     let l = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
                     pos += 4;
                     if k == 0x0033 {
-                        let key: [u8; 32] = body[pos + 6..pos + 38].try_into().unwrap();
+                        let mut start = pos + 6;
+                        if hybrid {
+                            assert_eq!(&body[pos+2..pos+6], &[0x11,0xec,0x04,0xc0]);
+                            let public = ml_kem::EncapsulationKey::<ml_kem::MlKem768>::new(
+                                (&body[start..start+1184]).try_into().unwrap()
+                            ).unwrap();
+                            pq = Some(public.encapsulate_deterministic(&[7;32].into()));
+                            start += 1184;
+                        }
+                        let key: [u8; 32] = body[start..start+32].try_into().unwrap();
                         client_pub = Some(PublicKey::from(key));
                     }
                     pos += l;
@@ -369,7 +380,12 @@ async fn spawn_reality_vless_vision_server(
                 sh_body.extend_from_slice(&[0x13, 0x01, 0x00]); // TLS_AES_128_GCM_SHA256
                 let mut sh_exts = Vec::new();
                 sh_exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
-                sh_exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+                if let Some((ct,_)) = &pq {
+                    sh_exts.extend_from_slice(&[0,0x33,0x04,0x64,0x11,0xec,0x04,0x60]);
+                    sh_exts.extend_from_slice(ct);
+                } else {
+                    sh_exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+                }
                 sh_exts.extend_from_slice(srv_pub.as_bytes());
                 sh_body.extend_from_slice(&(sh_exts.len() as u16).to_be_bytes());
                 sh_body.extend_from_slice(&sh_exts);
@@ -389,7 +405,10 @@ async fn spawn_reality_vless_vision_server(
                 let zeros = [0u8; 32];
                 let (early, _) = Hkdf::<Sha256>::extract(Some(&zeros), &zeros);
                 let derived = derive_secret(&early, b"derived", &Sha256::digest([]));
-                let (hs_sec, _) = Hkdf::<Sha256>::extract(Some(&derived), tls_shared.as_bytes());
+                let mut combined=Vec::new();
+                if let Some((_,secret)) = pq {combined.extend_from_slice(&secret);}
+                combined.extend_from_slice(tls_shared.as_bytes());
+                let (hs_sec, _) = Hkdf::<Sha256>::extract(Some(&derived), &combined);
                 let c_hs_sec = derive_secret(&hs_sec, b"c hs traffic", &hello_hash);
                 let s_hs_sec = derive_secret(&hs_sec, b"s hs traffic", &hello_hash);
 
@@ -569,15 +588,16 @@ async fn vless_tls_grpc_round_trip() {
     assert_eq!(&got, msg);
 }
 
-async fn reality_dialer(proof_case: ServerProof) -> VlessDialer {
+async fn reality_dialer(proof_case: ServerProof, hybrid: bool) -> VlessDialer {
     let uuid = VlessConfig::parse_uuid("99999999-8888-7777-6666-555555555555").unwrap();
     let srv_priv = StaticSecret::random_from_rng(rand::thread_rng());
     let srv_pub = PublicKey::from(&srv_priv);
     let pbk_b64 = URL_SAFE_NO_PAD.encode(srv_pub.as_bytes());
     let sid = [0xab, 0xcd, 0xef, 0x01];
-    let srv_addr = spawn_reality_vless_vision_server(srv_priv, sid, proof_case, uuid).await;
+    let srv_addr = spawn_reality_vless_vision_server(srv_priv, sid, proof_case, hybrid, uuid).await;
 
-    let reality_cfg = RealityConfig::from_strings("www.example.com", &pbk_b64, "abcdef01").unwrap();
+    let mut reality_cfg = RealityConfig::from_strings("www.example.com", &pbk_b64, "abcdef01").unwrap();
+    reality_cfg.hybrid_key_share = hybrid;
     VlessDialer::new(VlessConfig {
         server: TargetAddr::Ip(srv_addr),
         uuid,
@@ -594,21 +614,25 @@ async fn reality_rejects_unauthenticated_server() {
         (ServerProof::BadCertificateMac, "invalid REALITY server certificate"),
         (ServerProof::BadTranscriptSignature, "invalid REALITY CertificateVerify"),
     ] {
-        let dialer = reality_dialer(case).await;
-        let err = dialer.dial_tcp(&target).await.err().expect("invalid proof accepted");
-        assert_eq!(err.to_string(), error);
+        for hybrid in [false, true] {
+            let dialer = reality_dialer(case, hybrid).await;
+            let err = dialer.dial_tcp(&target).await.err().expect("invalid proof accepted");
+            assert_eq!(err.to_string(), error);
+        }
     }
 }
 
 #[tokio::test]
 async fn vless_reality_vision_round_trip() {
     let echo = spawn_echo_target().await;
-    let dialer = reality_dialer(ServerProof::Valid).await;
-    let mut stream = dialer.dial_tcp(&TargetAddr::Ip(echo)).await.unwrap();
-    let msg = b"hello vless reality vision!";
-    stream.write_all(msg).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut got = vec![0u8; msg.len()];
-    stream.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got, msg);
+    for hybrid in [false, true] {
+        let dialer = reality_dialer(ServerProof::Valid, hybrid).await;
+        let mut stream = dialer.dial_tcp(&TargetAddr::Ip(echo)).await.unwrap();
+        let msg = b"hello vless reality vision!";
+        stream.write_all(msg).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut got = vec![0u8; msg.len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, msg);
+    }
 }

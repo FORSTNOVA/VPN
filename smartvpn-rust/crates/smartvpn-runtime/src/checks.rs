@@ -18,7 +18,7 @@ pub(crate) fn endpoint(dir: &std::path::Path, file: &str, default: &str) -> Resu
     }
 }
 pub(crate) const DEFAULT_PROBE_TIMEOUT_MS: u32 = 5000;
-pub const TARGET: &str = "https://www.youtube.com/generate_204";
+pub const TARGET: &str = "https://cp.cloudflare.com/generate_204";
 impl Controller {
     pub fn active_leaf(&self) -> Result<String> {
         let mut name = String::from("SmartVPN");

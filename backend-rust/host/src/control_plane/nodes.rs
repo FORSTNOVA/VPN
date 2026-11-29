@@ -4,13 +4,11 @@ use smartvpn_engine::config_bridge::build_router_from_clash_yaml;
 
 async fn dial_and_measure_yaml(
     yaml: &str,
-    protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
     timeout_ms: u64,
 ) -> Result<(i64, i64), String> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err("no tokio handle in nodes.rs".to_owned());
     }
-    smartvpn_engine::dialer::set_socket_protect_hook(protect);
     let bundle =
         build_router_from_clash_yaml(yaml, None).map_err(|e| format!("proxy config error: {e}"))?;
     measure(&bundle.router, timeout_ms).await
@@ -20,21 +18,15 @@ pub async fn measure(
     router: &smartvpn_engine::router::Router,
     timeout_ms: u64,
 ) -> Result<(i64, i64), String> {
-    let budget = std::time::Duration::from_millis(timeout_ms.clamp(1000, 15000));
-    let first_ms = router
-        .probe_http_204("www.gstatic.com", 80, budget)
-        .await
-        .map_err(|e| format!("probe failed: {e}"))?;
-    let steady_ms = router
-        .probe_http_204("www.gstatic.com", 80, budget)
-        .await
-        .map_err(|e| format!("repeat probe failed: {e}"))?;
-    Ok((first_ms, steady_ms))
+    let dialer = router.outbounds.get("SmartVPN").ok_or("missing SmartVPN probe outbound")?;
+    let (first, unified) = smartvpn_engine::probe_latency_pair(
+        dialer, smartvpn_engine::DEFAULT_LATENCY_URL, timeout_ms,
+    ).await.map_err(|e| format!("probe failed: {e}"))?;
+    Ok((first as i64, unified as i64))
 }
 
 pub async fn probe_proxy_latency(
     proxy: &Value,
-    protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
     timeout_ms: u64,
 ) -> Result<(i64, i64), String> {
     let name = proxy
@@ -52,7 +44,7 @@ pub async fn probe_proxy_latency(
         "rules": ["MATCH,SmartVPN"]
     });
     let yaml = serde_yaml_ng::to_string(&yaml_doc).map_err(|e| e.to_string())?;
-    dial_and_measure_yaml(&yaml, protect, timeout_ms).await
+    dial_and_measure_yaml(&yaml, timeout_ms).await
 }
 
 pub fn path_router(
@@ -82,10 +74,10 @@ pub fn path_router(
                 .outbounds
                 .get(target)
                 .ok_or("probe outbound unavailable")?;
-            let rules = RuleSet::from_lines(&["MATCH,Probe"]).map_err(|e| e.to_string())?;
+            let rules = RuleSet::from_lines(&["MATCH,SmartVPN"]).map_err(|e| e.to_string())?;
             return Ok(Arc::new(Router::new(
                 rules,
-                [("Probe".into(), dialer.clone())].into(),
+                [("SmartVPN".into(), dialer.clone())].into(),
             )));
         }
     }
@@ -180,7 +172,7 @@ mod tests {
             }),
         ];
         for p in samples {
-            let res = probe_proxy_latency(&p, None, 1500).await;
+            let res = probe_proxy_latency(&p, 1500).await;
             assert!(
                 res.is_err(),
                 "closed local port should fail cleanly: {:?}",

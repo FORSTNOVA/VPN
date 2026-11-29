@@ -72,7 +72,52 @@ impl TestedGroup {
         Ok(index)
     }
 }
-async fn probe(node: &Dialer, url: &http::Uri) -> io::Result<()> {
+pub async fn probe_delay(node: &Arc<dyn OutboundDialer>, endpoint: &str, timeout_ms: u64) -> io::Result<u64> {
+    let url = endpoint.parse::<http::Uri>().map_err(io::Error::other)?;
+    if !matches!(url.scheme_str(), Some("http" | "https")) || url.host().is_none() { return Err(io::Error::other("invalid probe URL")); }
+    let start = Instant::now();
+    timeout(Duration::from_millis(timeout_ms), probe(node, &url)).await.map_err(io::Error::other)??;
+    Ok(start.elapsed().as_millis() as u64)
+}
+
+pub const DEFAULT_LATENCY_URL: &str = "https://cp.cloudflare.com/generate_204";
+
+/// The first sample includes dialing and TLS. The second starts on the same HTTP connection.
+pub async fn probe_latency_pair(node: &Dialer, endpoint: &str, timeout_ms: u64) -> io::Result<(u64, u64)> {
+    let url = endpoint.parse::<http::Uri>().map_err(io::Error::other)?;
+    if !matches!(url.scheme_str(), Some("http" | "https")) || url.host().is_none() {
+        return Err(io::Error::other("invalid probe URL"));
+    }
+    timeout(Duration::from_millis(timeout_ms), async {
+        let start = Instant::now();
+        let stream = open_probe_stream(node, &url).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(
+            hyper_util::rt::TokioIo::new(stream)
+        ).await.map_err(io::Error::other)?;
+        let requests = async move {
+            let mut elapsed = [0; 2];
+            for (i, label) in ["first", "unified"].iter().enumerate() {
+                let request = http::Request::head(url.path_and_query().map_or("/", |p| p.as_str()))
+                    .header(http::header::HOST, url.authority().unwrap().as_str())
+                    .body(http_body_util::Empty::<bytes::Bytes>::new()).map_err(io::Error::other)?;
+                let since = if i == 0 { start } else { Instant::now() };
+                let response = sender.send_request(request).await
+                    .map_err(|e| io::Error::other(format!("{label} latency request: {e}")))?;
+                if !response.status().is_success() {
+                    return Err(io::Error::other(format!("{label} latency HTTP {}", response.status())));
+                }
+                elapsed[i] = since.elapsed().as_millis().max(1) as u64;
+            }
+            Ok((elapsed[0], elapsed[1]))
+        };
+        let (sample, driver) = tokio::join!(requests, connection);
+        let pair = sample?;
+        driver.map_err(io::Error::other)?;
+        Ok(pair)
+    }).await.map_err(io::Error::other)?
+}
+
+async fn open_probe_stream(node: &Dialer, url: &http::Uri) -> io::Result<BoxedStream> {
     let host = url
         .host()
         .expect("validated probe URI")
@@ -83,6 +128,11 @@ async fn probe(node: &Dialer, url: &http::Uri) -> io::Result<()> {
     if tls {
         stream = connect_tls(stream, host, &TlsConfig::default()).await?;
     }
+    Ok(stream)
+}
+
+async fn probe(node: &Dialer, url: &http::Uri) -> io::Result<()> {
+    let mut stream = open_probe_stream(node, url).await?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -253,6 +303,28 @@ mod failover_test {
     use super::*;
     use crate::dialer::DirectDialer;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn latency_pair_uses_two_heads_on_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/check?id=1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for delay in [100, 5] {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(b"HEAD /check?id=1 HTTP/1.1\r\n"));
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            }
+        });
+        let node: Dialer = Arc::new(DirectDialer);
+        let (first, unified) = probe_latency_pair(&node, &url, 2000).await.unwrap();
+        assert!(first >= 100 && unified >= 5 && unified < first);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn refused_destination_does_not_disable_the_member_for_other_targets() {

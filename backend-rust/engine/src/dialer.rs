@@ -165,6 +165,41 @@ pub fn protect_socket_fd(fd: i32) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+static WINDOWS_EGRESS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(windows)]
+pub fn set_windows_egress(index: u32) {
+    WINDOWS_EGRESS.store(index, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+pub(crate) fn bind_windows_egress(socket: &impl std::os::windows::io::AsRawSocket, ipv4: bool) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IP_UNICAST_IF, IPV6_UNICAST_IF};
+    let index = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire);
+    if index == 0 { return Ok(()); }
+    let (level, option, value) = if ipv4 { (IPPROTO_IP, IP_UNICAST_IF, index.to_be()) } else { (IPPROTO_IPV6, IPV6_UNICAST_IF, index) };
+    let result = unsafe { setsockopt(socket.as_raw_socket() as usize, level, option, (&value as *const u32).cast(), 4) };
+    if result != 0 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
+pub(crate) async fn resolve_endpoint((host, port): (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+    #[cfg(windows)]
+    let protected = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire) != 0;
+    #[cfg(target_os = "android")]
+    let protected = PROTECT.read().unwrap().is_some();
+    #[cfg(any(windows, target_os = "android"))]
+    if protected {
+        let address = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => crate::domestic::bootstrap_address(host).await?.0,
+        };
+        return Ok(vec![SocketAddr::new(address,port)].into_iter());
+    }
+    Ok(tokio::net::lookup_host((host,port)).await?.collect::<Vec<_>>().into_iter())
+}
+
 // Like TcpStream::connect, try the resolved addresses in order. Protection
 // and socket creation errors are fatal before any connect attempt.
 async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<TcpStream> {
@@ -177,6 +212,14 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
         )?;
         #[cfg(unix)]
         protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
+        #[cfg(windows)]
+        if !addr.ip().is_loopback() { bind_windows_egress(&socket, addr.is_ipv4())?; }
+        #[cfg(windows)]
+        if !addr.ip().is_loopback() && socket.recv_buffer_size()? < 1024 * 1024 {
+            // Provision the receive buffer before SYN so Windows can advertise
+            // a scaled receive window on higher bandwidth-delay paths.
+            socket.set_recv_buffer_size(1024 * 1024)?;
+        }
         socket.set_nonblocking(true)?;
         match TcpSocket::from_std_stream(socket.into())
             .connect(addr)
@@ -199,7 +242,7 @@ impl OutboundDialer for DirectDialer {
             let stream = match target {
                 TargetAddr::Ip(addr) => connect_addresses(std::iter::once(*addr)).await?,
                 TargetAddr::Domain(host, port) => {
-                    connect_addresses(tokio::net::lookup_host((host.as_str(), *port)).await?)
+                    connect_addresses(crate::dialer::resolve_endpoint((host.as_str(), *port)).await?)
                         .await?
                 }
             };

@@ -136,6 +136,7 @@ async fn tun_dns_hijack_fake_ip_and_tcp_proxy() {
         })
         .await;
         let spec = NodeSpec::Trojan(TrojanConfig {
+            network: smartvpn_engine::protocol::vless::VlessNetwork::Tcp,
             server: TargetAddr::Ip(proxy),
             password: "pass".into(),
             tls: tls(),
@@ -293,6 +294,7 @@ async fn tun_sniffs_segmented_http_host() {
         let echo = support::spawn_echo_target().await;
         let proxy = support::spawn_trojan_server("pass").await;
         let spec = NodeSpec::Trojan(TrojanConfig {
+            network: smartvpn_engine::protocol::vless::VlessNetwork::Tcp,
             server: TargetAddr::Ip(proxy),
             password: "pass".into(),
             tls: tls(),

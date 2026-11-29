@@ -18,6 +18,7 @@ pub struct TrojanConfig {
     pub server: TargetAddr,
     pub password: String,
     pub tls: TlsConfig,
+    pub network: super::vless::VlessNetwork,
 }
 
 pub struct TrojanDialer {
@@ -43,19 +44,26 @@ impl TrojanDialer {
 
     async fn open_cmd(&self, cmd: u8, target: &TargetAddr) -> io::Result<BoxedStream> {
         let raw = self.underlay.dial_tcp(&self.cfg.server).await?;
-        let mut tls = connect_tls(raw, &self.cfg.server.host(), &self.cfg.tls).await?;
-
-        let mut header = Vec::with_capacity(56 + 2 + 1 + 64 + 2);
-        header.extend_from_slice(self.password_hex.as_bytes());
-        header.extend_from_slice(b"\r\n");
-        header.push(cmd);
-        target.write_socks_addr(&mut header)?;
-        header.extend_from_slice(b"\r\n");
-
-        tls.write_all(&header).await?;
-        tls.flush().await?;
-        Ok(tls)
+        let host = self.cfg.server.host();
+        let tls = connect_tls(raw, &host, &self.cfg.tls).await?;
+        let mut stream = self.cfg.network.wrap(tls, &host).await?;
+        write_request(&mut stream, &self.password_hex, cmd, target).await?;
+        Ok(stream)
     }
+}
+
+pub async fn write_request<S: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut S, password_hex: &str, cmd: u8, target: &TargetAddr,
+) -> io::Result<()> {
+    let mut header = Vec::with_capacity(56 + 2 + 1 + 64 + 2);
+    header.extend_from_slice(password_hex.as_bytes());
+    header.extend_from_slice(b"\r\n");
+    header.push(cmd);
+    target.write_socks_addr(&mut header)?;
+    header.extend_from_slice(b"\r\n");
+
+    stream.write_all(&header).await?;
+    stream.flush().await
 }
 
 impl OutboundDialer for TrojanDialer {

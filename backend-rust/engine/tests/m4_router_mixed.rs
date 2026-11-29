@@ -69,6 +69,7 @@ async fn trojan() -> (NodeSpec, Arc<AtomicUsize>) {
     let (a, count) = counted(spawn_trojan_server("trojan").await).await;
     (
         NodeSpec::Trojan(TrojanConfig {
+            network: smartvpn_engine::protocol::vless::VlessNetwork::Tcp,
             server: TargetAddr::Ip(a),
             password: "trojan".into(),
             tls: tls(),

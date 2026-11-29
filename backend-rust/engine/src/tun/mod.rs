@@ -12,7 +12,7 @@ mod stack;
 mod udp;
 #[cfg(windows)]
 pub mod wintun_win;
-pub use stack::TunStack;
+pub use stack::{FlowHandler, TunStack, UdpReplies};
 
 /// Receive must be cancellation safe. Each operation transfers one raw IP packet.
 pub trait TunDevice: Send + Sync {

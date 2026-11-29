@@ -355,11 +355,10 @@ impl ControlPlane {
             (Method::POST, "/api/regions/verify") => self.handle_regions_verify(&body).await,
             (Method::POST, "/api/region/lock") => self.handle_region_lock(&body).await,
             (Method::POST, "/api/health/patrol") => {
-                let (proxies, protect, timeout) = {
+                let (proxies, timeout) = {
                     let st = self.state.lock().await;
                     (
                         st.all_proxy_values(),
-                        st.active_protect_hook(),
                         st.persisted.health_params.connect_timeout_ms,
                     )
                 };
@@ -369,7 +368,7 @@ impl ControlPlane {
                     while jobs.len() < 4 {
                         let Some(proxy) = pending.next() else { break };
                         jobs.spawn(async move {
-                            let result = nodes::probe_proxy_latency(&proxy, protect, timeout).await;
+                            let result = nodes::probe_proxy_latency(&proxy, timeout).await;
                             (proxy, result)
                         });
                     }
@@ -903,6 +902,7 @@ impl ControlPlane {
                     "backups": backups,
                     "delay": first_ms,
                     "warmDelay": steady_ms,
+                    "target": smartvpn_engine::DEFAULT_LATENCY_URL,
                     "measured": measured,
                     "entryIP": "",
                     "entryFamily": ""

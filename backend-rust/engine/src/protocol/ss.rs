@@ -66,15 +66,19 @@ pub struct ShadowsocksConfig {
 pub struct ShadowsocksDialer {
     cfg: ShadowsocksConfig,
     master_key: Vec<u8>,
-    underlay: Arc<dyn OutboundDialer>,
+    underlay: Option<Arc<dyn OutboundDialer>>,
 }
 
 impl ShadowsocksDialer {
     pub fn new(cfg: ShadowsocksConfig) -> Self {
-        Self::with_underlay(cfg, Arc::new(DirectDialer))
+        Self::build(cfg, None)
     }
 
     pub fn with_underlay(cfg: ShadowsocksConfig, underlay: Arc<dyn OutboundDialer>) -> Self {
+        Self::build(cfg, Some(underlay))
+    }
+
+    fn build(cfg: ShadowsocksConfig, underlay: Option<Arc<dyn OutboundDialer>>) -> Self {
         let master_key = evp_bytes_to_key(cfg.password.as_bytes(), cfg.cipher.key_len());
         Self {
             cfg,
@@ -86,12 +90,15 @@ impl ShadowsocksDialer {
 
 impl OutboundDialer for ShadowsocksDialer {
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
-        Some(self)
+        match &self.underlay {
+            None => Some(self),
+            Some(previous) => previous.udp().map(|_| self as &dyn OutboundUdpDialer),
+        }
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut raw = self.underlay.dial_tcp(&self.cfg.server).await?;
+            let mut raw = self.underlay.as_deref().unwrap_or(&DirectDialer).dial_tcp(&self.cfg.server).await?;
 
             let key_len = self.cfg.cipher.key_len();
             let mut salt = vec![0u8; key_len];
@@ -483,13 +490,16 @@ struct ShadowsocksUdpSocket {
 impl OutboundUdpDialer for ShadowsocksDialer {
     fn dial_udp(&self) -> BoxFuture<'_, io::Result<Box<dyn UdpPacketSocket>>> {
         Box::pin(async move {
-            let carrier = if let Some(u) = self.underlay.udp() {
+            let carrier = if let Some(previous) = &self.underlay {
+                let u = previous.udp().ok_or_else(|| io::Error::new(
+                    io::ErrorKind::Unsupported, "Shadowsocks previous hop does not support UDP relay",
+                ))?;
                 SsUdpCarrier::Relay(u.dial_udp().await?)
             } else {
                 let server_ip = match &self.cfg.server {
                     TargetAddr::Ip(addr) => *addr,
                     TargetAddr::Domain(host, port) => {
-                        tokio::net::lookup_host((host.as_str(), *port))
+                        crate::dialer::resolve_endpoint((host.as_str(), *port))
                             .await?
                             .next()
                             .ok_or_else(|| {
@@ -512,6 +522,8 @@ impl OutboundUdpDialer for ShadowsocksDialer {
                 )?;
                 #[cfg(unix)]
                 protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&sock))?;
+                #[cfg(windows)]
+                if !server_ip.ip().is_loopback() { crate::dialer::bind_windows_egress(&sock, server_ip.is_ipv4())?; }
                 sock.set_nonblocking(true)?;
                 sock.bind(&bind_addr.into())?;
                 let std_sock: std::net::UdpSocket = sock.into();
@@ -602,5 +614,54 @@ impl UdpPacketSocket for ShadowsocksUdpSocket {
             buf[..data.len()].copy_from_slice(data);
             Ok((data.len(), addr))
         })
+    }
+}
+
+#[cfg(test)]
+mod udp_path_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ss_chain_udp_uses_the_entry_server() {
+        use crate::router::{build_dialer, NodeSpec};
+
+        let entry = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let exit = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ss = |server| NodeSpec::Shadowsocks(ShadowsocksConfig {
+            server: TargetAddr::Ip(server), cipher: ShadowsocksCipher::Aes128Gcm, password: "test".into(),
+        });
+        let entry_addr = entry.local_addr().unwrap();
+        let exit_addr = exit.local_addr().unwrap();
+        let chained = build_dialer(&NodeSpec::Chain(vec![ss(entry_addr), ss(exit_addr)])).unwrap();
+        let socket = chained.udp().unwrap().dial_udp().await.unwrap();
+        socket.send_to(b"relayed", &TargetAddr::domain("example.org", 443)).await.unwrap();
+        let mut buf = [0; 256];
+        tokio::time::timeout(std::time::Duration::from_secs(2), entry.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(exit.try_recv(&mut buf).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let socks = NodeSpec::Socks5(TargetAddr::Ip(entry_addr), None);
+        let blocked = build_dialer(&NodeSpec::Chain(vec![ss(entry_addr), socks, ss(exit_addr)])).unwrap();
+        assert!(blocked.udp().is_none());
+    }
+
+    #[tokio::test]
+    async fn ss_udp_direct_only_without_a_previous_hop() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(server.local_addr().unwrap());
+        let cfg = ShadowsocksConfig {
+            server: target.clone(), cipher: ShadowsocksCipher::Aes128Gcm, password: "test".into(),
+        };
+        // DirectDialer supplies TCP only, just like a chained SOCKS5 hop.
+        let chained = ShadowsocksDialer::with_underlay(cfg.clone(), Arc::new(DirectDialer));
+        assert!(chained.udp().is_none());
+        assert!(matches!(chained.dial_udp().await, Err(e) if e.kind() == io::ErrorKind::Unsupported));
+
+        let direct = ShadowsocksDialer::new(cfg);
+        let socket = direct.udp().unwrap().dial_udp().await.unwrap();
+        socket.send_to(b"single-hop", &target).await.unwrap();
+        let mut buf = [0; 128];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), server.recv(&mut buf))
+            .await.unwrap().unwrap();
+        assert!(n > b"single-hop".len());
     }
 }

@@ -110,6 +110,13 @@ enum Protocol {
     },
     Trojan {
         password: String,
+        network: Option<String>,
+        #[serde(default)]
+        ws_opts: Ws,
+        #[serde(default)]
+        grpc_opts: Grpc,
+        #[serde(default)]
+        alpn: Vec<String>,
     },
     Anytls {
         password: String,
@@ -138,6 +145,8 @@ enum Protocol {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Reality {
+    #[serde(default, rename = "support-x25519mlkem768")]
+    hybrid_key_share: bool,
     public_key: String,
     #[serde(default)]
     short_id: String,
@@ -268,6 +277,12 @@ fn stream_transport(
     })
 }
 
+/// Validate a catalog entry before accepting it into a native-engine profile.
+pub fn validate_node(node: &serde_json::Value) -> io::Result<()> {
+    let proxy: Proxy = serde_json::from_value(node.clone()).map_err(|error| invalid(error.to_string()))?;
+    proxy.into_spec().map(|_| ())
+}
+
 impl Proxy {
     fn into_spec(self) -> io::Result<NodeSpec> {
         if self.server.is_empty() || self.port == 0 {
@@ -371,11 +386,15 @@ impl Proxy {
                 cipher: ShadowsocksCipher::from_str(&cipher)?,
                 password,
             }),
-            Protocol::Trojan { password } => NodeSpec::Trojan(TrojanConfig {
-                server,
-                tls,
-                password,
-            }),
+            Protocol::Trojan { password, network, ws_opts, grpc_opts, alpn } => {
+                tls.alpn = alpn.into_iter().map(String::into_bytes).collect();
+                if tls.alpn.is_empty() && network.as_deref() == Some("grpc") {
+                    tls.alpn.push(b"h2".to_vec());
+                }
+                NodeSpec::Trojan(TrojanConfig {
+                    server, tls, password, network: stream_transport(network, ws_opts, grpc_opts)?,
+                })
+            }
             Protocol::Anytls { password } => NodeSpec::AnyTls(AnyTlsConfig {
                 server,
                 tls,
@@ -430,6 +449,7 @@ impl Proxy {
                             &r.short_id,
                         )?;
                         reality.alpn = tls.alpn;
+                        reality.hybrid_key_share = r.hybrid_key_share;
                         VlessSecurity::Reality(reality)
                     }
                     None if enabled => VlessSecurity::Tls(tls),
@@ -603,6 +623,8 @@ pub fn build_router_from_clash_yaml(
         crate::domestic::Ranges::new(&config.smartvpn_china_ranges)?,
     )?;
     rules.resolve_actions(|name| match specs.get(name) {
+        #[cfg(windows)]
+        Some(Some(_)) if name == "SmartVPN" => Ok(RuleAction::Proxy(name.into())),
         Some(Some(NodeSpec::Direct)) => Ok(RuleAction::Direct),
         Some(Some(NodeSpec::Reject)) => Ok(RuleAction::Reject),
         Some(None) => Err(invalid(format!("no available outbound for {name}"))),

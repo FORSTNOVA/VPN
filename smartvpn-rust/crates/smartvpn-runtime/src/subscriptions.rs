@@ -191,8 +191,11 @@ pub(crate) fn validate_node(mut n: Value) -> Result<Value> {
             "invalid Reality short id"
         );
     }
+    #[cfg(feature = "clash-kernel")]
     serde_json::from_value::<clash_lib::config::internal::proxy::OutboundProxyProtocol>(n.clone())
         .map_err(|_| anyhow!("invalid kernel proxy schema"))?;
+    #[cfg(all(feature = "smartvpn-engine", not(feature = "clash-kernel")))]
+    smartvpn_engine_core::config_bridge::validate_node(&n)?;
     Ok(n)
 }
 
@@ -844,6 +847,7 @@ mod tests {
                     "ruleProviders":{"SmartVPNChina":"china.txt"},"domesticDirect":domestic,"preventDnsLeaks":true,"webRtcProtection":true,
                     "importPolicy":true,"subscriptionRules":doc.rules,"subscriptionRuleProviders":doc.rule_providers})).unwrap();
                 let cfg = profile.generate_for("fixture", android).unwrap();
+                #[cfg(feature = "clash-kernel")]
                 clash_lib::Config::Str(cfg.to_string())
                     .try_parse_strict()
                     .unwrap();
@@ -945,8 +949,8 @@ mod tests {
     #[test]
     fn mixed_uri_formats() {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let vm = STANDARD.encode(r#"{"ps":"vm","port":"443","add":"localhost","id":"fixture"}"#);
-        let text=format!("hy2://pw@host:443?upmbps=9&x=1#hy\nvless://id@host:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ff&fp=chrome#vl\ntuic://00000000-0000-4000-8000-000000000001:pw@host:443?alpn=h3#tu\ntrojan://pw@host:443?future=1#tr\nvmess://{vm}\nss://YWVzLTEyOC1nY206cA@host:443#ss\nsocks://host:1080#sk\nmalformed\nssr://bad");
+        let vm = STANDARD.encode(r#"{"ps":"vm","port":"443","add":"localhost","id":"00000000-0000-4000-8000-000000000002"}"#);
+        let text=format!("hy2://pw@host:443?upmbps=9&x=1#hy\nvless://00000000-0000-4000-8000-000000000003@host:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ff&fp=chrome#vl\ntuic://00000000-0000-4000-8000-000000000001:pw@host:443?alpn=h3#tu\ntrojan://pw@host:443?future=1#tr\nvmess://{vm}\nss://YWVzLTEyOC1nY206cA@host:443#ss\nsocks://host:1080#sk\nmalformed\nssr://bad");
         for encoded in [&text, &STANDARD.encode(&text)] {
             let d = parse(encoded).unwrap();
             assert_eq!(d.proxies.len(), 7);

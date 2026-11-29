@@ -1,3 +1,4 @@
+import 'dart:developer' as developer;
 import 'ui/app_groups_dialog.dart';
 import 'ui/site_routes_dialog.dart';
 import 'ui/startup_tile.dart';
@@ -576,6 +577,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // so this handle is only used to read the bootstrap line.
       final process =
           await Process.start(serviceExe.path, const [], runInShell: false);
+      process.stderr.transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter()).listen((line) => developer.log(line, name: 'SmartVPN.service'));
       // A service that has nothing to do fails on the spot and closes the pipe,
       // which the stream reports at once. The timeout only covers a launch that
       // is waiting: for another launch to finish starting, or for the service it

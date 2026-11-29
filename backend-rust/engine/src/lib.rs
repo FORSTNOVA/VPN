@@ -16,6 +16,7 @@ pub mod dns_server;
 #[cfg(windows)]
 pub mod process_win;
 mod proxy_group;
+pub use proxy_group::{probe_delay, probe_latency_pair, DEFAULT_LATENCY_URL};
 pub mod traffic;
 pub mod tun;
 
@@ -29,3 +30,5 @@ fn android_network_log(detail: &str) {
     let message = CString::new(detail.replace('\0', " ")).unwrap();
     unsafe { __android_log_write(4, c"SmartVPN-Hop".as_ptr(), message.as_ptr()); }
 }
+
+mod relay;

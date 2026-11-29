@@ -36,7 +36,7 @@ try {
     $file=if($android){"libsmartvpn_$lib.so"}elseif($lib -eq 'host'){'smartvpn-host.exe'}else{"smartvpn_$lib.dll"}
     # The engine is both a host dependency and a standalone JNI library. Its
     # independent lockfile/linker flags must not overwrite the host's rlib.
-    $libTarget=if($lib -eq 'engine'){Join-Path $targetDir 'standalone-engine'}else{$targetDir}
+    $libTarget=if($lib -eq 'engine'){Join-Path $targetDir 'standalone-engine'}elseif($android -and $lib -eq 'host'){Join-Path $targetDir 'android-host'}else{$targetDir}
     $libOutput=Join-Path $libTarget ($output.Substring($targetDir.Length).TrimStart('\','/'))
     $libOptions=$options+@('--target-dir',$libTarget)
     $cargoCache=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $env:USERPROFILE '.cargo'}

@@ -40,6 +40,7 @@ async fn trojan_tls_round_trip() {
     let echo = spawn_echo_target().await;
     let trojan_addr = spawn_trojan_server("trojan-pass").await;
     let dialer = TrojanDialer::new(TrojanConfig {
+        network: smartvpn_engine::protocol::vless::VlessNetwork::Tcp,
         server: TargetAddr::Ip(trojan_addr),
         password: "trojan-pass".into(),
         tls: TlsConfig {
@@ -96,6 +97,7 @@ async fn multi_hop_ss_trojan_anytls_chain() {
     }));
     let hop2 = Arc::new(TrojanDialer::with_underlay(
         TrojanConfig {
+            network: smartvpn_engine::protocol::vless::VlessNetwork::Tcp,
             server: TargetAddr::Ip(trojan_addr),
             password: "hop2-trojan".into(),
             tls: TlsConfig {

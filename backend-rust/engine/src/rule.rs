@@ -7,6 +7,8 @@ pub enum Rule {
     DomainKeyword(String),
     IpCidr { addr: IpAddr, prefix: u8 },
     ProcessName(String),
+    #[cfg(windows)]
+    ProcessPath(String),
     China,
     Match,
 }
@@ -76,6 +78,8 @@ impl RuleSet {
                     }
                     ["GEOIP", "CN", _] if !china.is_empty() => {}
                     ["GEOIP", "LAN", ..] => return Err(invalid()),
+                    #[cfg(windows)]
+                    ["PROCESS-PATH", ..] => {}
                     ["MATCH" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME"
                     | "IP-CIDR" | "IP-CIDR6", ..] => {}
                     _ => continue,
@@ -90,6 +94,8 @@ impl RuleSet {
                 ["DOMAIN", v, tag] => (Rule::Domain(v.to_ascii_lowercase()), tag),
                 ["DOMAIN-SUFFIX", v, tag] => (Rule::DomainSuffix(v.to_ascii_lowercase()), tag),
                 ["DOMAIN-KEYWORD", v, tag] => (Rule::DomainKeyword(v.to_ascii_lowercase()), tag),
+                #[cfg(windows)]
+                ["PROCESS-PATH", v, tag] => (Rule::ProcessPath(v.replace('/', "\\")), tag),
                 ["PROCESS-NAME", v, tag] => (Rule::ProcessName(v.to_string()), tag),
                 ["IP-CIDR" | "IP-CIDR6", v, tag]
                 | ["IP-CIDR" | "IP-CIDR6", v, tag, "no-resolve"] => {
@@ -120,10 +126,20 @@ impl RuleSet {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn needs_process_path(&self) -> bool {
+        self.rules.iter().any(|(r, _)| matches!(r, Rule::ProcessPath(_)))
+    }
+
     pub(crate) fn needs_process_name(&self) -> bool {
         self.rules
             .iter()
-            .any(|(rule, _)| matches!(rule, Rule::ProcessName(_)))
+            .any(|(rule, _)| match rule {
+                Rule::ProcessName(_) => true,
+                #[cfg(windows)]
+                Rule::ProcessPath(_) => true,
+                _ => false,
+            })
     }
 
     pub(crate) fn resolve_actions(
@@ -165,6 +181,8 @@ impl RuleSet {
                 }
                 _ => false,
             },
+            #[cfg(windows)]
+            Rule::ProcessPath(v) => ctx.process_name.is_some_and(|p| p.eq_ignore_ascii_case(v)),
             Rule::ProcessName(v) => ctx.process_name.is_some_and(|p| process_matches(p, v)),
             Rule::China => china_matches,
             Rule::Match => true,
@@ -174,7 +192,7 @@ impl RuleSet {
 
 fn process_matches(actual: &str, expected: &str) -> bool {
     if cfg!(windows) {
-        let a = actual.to_ascii_lowercase();
+        let a = actual.rsplit(['/', '\\']).next().unwrap().to_ascii_lowercase();
         let b = expected.to_ascii_lowercase();
         a.strip_suffix(".exe").unwrap_or(&a) == b.strip_suffix(".exe").unwrap_or(&b)
     } else {

@@ -186,7 +186,7 @@ impl Hysteria2Dialer {
                     TargetAddr::Ip(addr) => *addr,
                     TargetAddr::Domain(host, port) => {
                         let addrs: Vec<SocketAddr> =
-                            tokio::net::lookup_host((host.as_str(), *port))
+                            crate::dialer::resolve_endpoint((host.as_str(), *port))
                                 .await?
                                 .collect();
                         if addrs.is_empty() {

@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
@@ -298,6 +298,6 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
     }
     upstream.write_all(&req.prefix).await?;
     upstream.flush().await?;
-    copy_bidirectional(&mut client, &mut upstream).await?;
+    crate::relay::copy(&mut client, &mut upstream).await?;
     Ok(())
 }

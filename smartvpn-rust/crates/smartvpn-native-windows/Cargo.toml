@@ -1,0 +1,16 @@
+[package]
+name = "smartvpn-native-windows"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+smartvpn-runtime = { path = "../smartvpn-runtime", default-features = false, features = ["smartvpn-engine"] }
+smartvpn-engine = { path = "../../../backend-rust/engine" }
+tokio = { version = "1", features = ["rt-multi-thread","net","time","sync","macros"] }
+tiny_http = "0.12"
+url = "2"
+percent-encoding = "2"
+serde_yaml_ng = "0.10"
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WindowsFilteringPlatform","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Security","Win32_System_Rpc"] }

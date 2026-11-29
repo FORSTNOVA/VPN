@@ -222,6 +222,8 @@ pub(crate) fn apply_sessions(catalog: &mut [Value], sessions: &Sessions) -> Resu
             }
             _ => anyhow::bail!("unsupported session option {mode} for {name}"),
         }
+        #[cfg(feature = "smartvpn-engine")]
+        { proxy["smartvpn-session"] = json!(mode); }
     }
     Ok(())
 }
@@ -282,6 +284,9 @@ pub(crate) fn compile_chain(
                 !catalog.iter().any(|p| p["name"] == alias),
                 "chain group collision"
             );
+            #[cfg(feature = "smartvpn-engine")]
+            generated.push(json!({"name":alias,"type":"ordered-failover","proxies":members,"url":"https://www.gstatic.com/generate_204","hop-timeout":timeout}));
+            #[cfg(feature = "clash-kernel")]
             generated.push(json!({"name":alias,"type":"fallback","proxies":members,"url":"https://www.gstatic.com/generate_204","interval":0,"lazy":true,"hop-attempt-seconds":timeout}));
             alias
         });
@@ -292,7 +297,7 @@ pub(crate) fn compile_chain(
 
 pub fn install_chain_members(config: &mut Value, nodes: &[Value]) {
     for node in nodes {
-        let key = if node["type"] == "fallback" {
+        let key = if matches!(node["type"].as_str(), Some("fallback" | "ordered-failover")) {
             "proxy-groups"
         } else {
             "proxies"
@@ -705,6 +710,7 @@ mod tests {
         for key in ["default-nameserver", "proxy-server-nameserver", "nameserver"] {
             assert_eq!(cfg["dns"][key], json!(["https://223.5.5.5/dns-query"]));
         }
+        #[cfg(feature = "clash-kernel")]
         clash_lib::Config::Str(cfg.to_string()).try_parse_strict().unwrap();
     }
 
@@ -727,6 +733,7 @@ mod tests {
         }));
         assert_eq!(dns["default-nameserver"], json!(["https://223.5.5.5/dns-query"]));
         assert_eq!(dns["proxy-server-nameserver"], dns["default-nameserver"]);
+        #[cfg(feature = "clash-kernel")]
         clash_lib::Config::Str(cfg.to_string()).try_parse_strict().unwrap();
     }
 
@@ -778,6 +785,7 @@ mod tests {
                 .iter()
                 .map(|name| json!({"type":"socks5","name":name,"server":"localhost","port":1080}))
                 .collect::<Vec<_>>());
+            #[cfg(feature = "clash-kernel")]
             clash_lib::Config::Str(cfg.to_string())
                 .try_parse_strict()
                 .unwrap();

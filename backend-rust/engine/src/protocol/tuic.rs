@@ -78,7 +78,7 @@ fn to_wind(addr: &TargetAddr) -> WindAddr {
 async fn resolve(server: &TargetAddr) -> io::Result<SocketAddr> {
     match server {
         TargetAddr::Ip(addr) => Ok(*addr),
-        TargetAddr::Domain(host, port) => tokio::net::lookup_host((host.as_str(), *port))
+        TargetAddr::Domain(host, port) => crate::dialer::resolve_endpoint((host.as_str(), *port))
             .await?
             .next()
             .ok_or_else(|| io::Error::other("TUIC server has no address")),
@@ -125,6 +125,8 @@ impl Dialer {
                             crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(
                                 &sock,
                             ))?;
+                            #[cfg(windows)]
+                            crate::dialer::bind_windows_egress(&sock, peer.is_ipv4())?;
                             Ok(sock)
                         }),
                     ),

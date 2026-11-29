@@ -8,6 +8,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+ml-kem = { version = "0.3.2", default-features = false, features = ["zeroize"] }
 marmo-proto = "0.0.4"
 marmo-net = "0.0.4"
 smartvpn-sing-mux = { path = "../../shared/sing-mux" }

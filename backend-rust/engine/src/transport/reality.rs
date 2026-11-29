@@ -18,6 +18,7 @@ use hkdf::{
     hmac::{Hmac, Mac},
     Hkdf,
 };
+use ml_kem::{Decapsulate, KeyExport, MlKem768};
 use rand::RngCore;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -32,6 +33,7 @@ pub struct RealityConfig {
     pub public_key: [u8; 32],
     pub short_id: Vec<u8>,
     pub alpn: Vec<Vec<u8>>,
+    pub hybrid_key_share: bool,
 }
 
 impl RealityConfig {
@@ -60,6 +62,7 @@ impl RealityConfig {
             public_key,
             short_id,
             alpn: Vec::new(),
+            hybrid_key_share: false,
         })
     }
 }
@@ -131,6 +134,7 @@ pub fn seal_reality_session_id(
 fn build_client_hello(
     client_random: &[u8; 32],
     eph_pub: &[u8; 32],
+    kem_public: Option<&[u8]>,
     cfg: &RealityConfig,
     auth_key: &[u8; 32],
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
@@ -149,14 +153,29 @@ fn build_client_hello(
     // supported_versions (0x002b): TLS 1.3 (0x0304)
     exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]);
     // supported_groups (0x000a): X25519 (0x001d)
-    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
+    if kem_public.is_some() {
+        exts.extend_from_slice(&[0, 10, 0, 6, 0, 4, 0x11, 0xec, 0, 0x1d]);
+    } else {
+        exts.extend_from_slice(&[0, 10, 0, 4, 0, 2, 0, 0x1d]);
+    }
     // signature_algorithms (0x000d)
     exts.extend_from_slice(&[
         0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x08, 0x07, 0x04, 0x01,
     ]);
     // key_share (0x0033): X25519
-    exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
-    exts.extend_from_slice(eph_pub);
+    let mut shares = Vec::new();
+    if let Some(kem) = kem_public {
+        shares.extend_from_slice(&0x11ecu16.to_be_bytes());
+        shares.extend_from_slice(&((kem.len() + 32) as u16).to_be_bytes());
+        shares.extend_from_slice(kem);
+        shares.extend_from_slice(eph_pub);
+    }
+    shares.extend_from_slice(&[0, 0x1d, 0, 32]);
+    shares.extend_from_slice(eph_pub);
+    exts.extend_from_slice(&0x33u16.to_be_bytes());
+    exts.extend_from_slice(&((shares.len() + 2) as u16).to_be_bytes());
+    exts.extend_from_slice(&(shares.len() as u16).to_be_bytes());
+    exts.extend_from_slice(&shares);
     // psk_key_exchange_modes (0x002d): psk_dhe_ke (1)
     exts.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
     // ALPN (0x0010)
@@ -432,8 +451,8 @@ impl TrafficKeys {
     }
 }
 
-fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, [u8; 32])> {
-    if hs.len() < 4 + 34 || hs[0] != 0x02 {
+fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, Option<&[u8]>, [u8; 32])> {
+    if hs.len() < 4 + 35 || hs[0] != 0x02 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected ServerHello",
@@ -471,11 +490,16 @@ fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, [u8; 32])> {
         if kind == 0x0033 && len >= 4 + 32 {
             let group = u16::from_be_bytes([body[pos], body[pos + 1]]);
             let klen = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
-            if group == 0x001d && klen == 32 && pos + 4 + 32 <= ext_end {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&body[pos + 4..pos + 36]);
-                server_pub = Some(key);
+            if klen != len - 4 {
+                return Err(io::Error::other("invalid ServerHello key_share length"));
             }
+            let share = &body[pos + 4..pos + len];
+            let kem_ct = match (group, klen) {
+                (0x001d, 32) => None,
+                (0x11ec, 1120) => Some(&share[..1088]),
+                _ => return Err(io::Error::other("unsupported ServerHello key_share")),
+            };
+            server_pub = Some((kem_ct, *share.last_chunk::<32>().unwrap()));
         }
         pos += len;
     }
@@ -485,7 +509,7 @@ fn parse_server_hello(hs: &[u8]) -> io::Result<(Tls13Cipher, [u8; 32])> {
             "ServerHello missing X25519 key_share",
         )
     })?;
-    Ok((cipher, pub_key))
+    Ok((cipher, pub_key.0, pub_key.1))
 }
 
 async fn read_tls_record(stream: &mut BoxedStream) -> io::Result<([u8; 5], Vec<u8>)> {
@@ -572,8 +596,19 @@ pub(crate) async fn connect_reality_with_splice(
     let auth_shared = eph_priv.diffie_hellman(&server_pbk);
     let auth_key = derive_reality_auth_key(auth_shared.as_bytes(), &client_random);
 
-    let (ch_record, ch_hs) =
-        build_client_hello(&client_random, eph_pub.as_bytes(), cfg, &auth_key)?;
+    let kem = cfg.hybrid_key_share.then(|| {
+        let mut seed = ml_kem::Seed::default();
+        rand::rngs::OsRng.fill_bytes(&mut seed);
+        ml_kem::DecapsulationKey::<MlKem768>::from_seed(seed)
+    });
+    let kem_public = kem.as_ref().map(|k| k.encapsulation_key().to_bytes());
+    let (ch_record, ch_hs) = build_client_hello(
+        &client_random,
+        eph_pub.as_bytes(),
+        kem_public.as_ref().map(|k| k.as_slice()),
+        cfg,
+        &auth_key,
+    )?;
     stream.write_all(&ch_record).await?;
     stream.flush().await?;
 
@@ -588,15 +623,27 @@ pub(crate) async fn connect_reality_with_splice(
         }
         break (hdr, rec);
     };
-    let (cipher, server_pub_bytes) = parse_server_hello(&sh_rec)?;
+    let (cipher, kem_ct, server_pub_bytes) = parse_server_hello(&sh_rec)?;
     transcript.update(&sh_rec);
     let hello_hash = transcript.current_hash(cipher);
 
     let tls_shared = eph_priv.diffie_hellman(&PublicKey::from(server_pub_bytes));
+    if !tls_shared.was_contributory() {
+        return Err(io::Error::other("invalid X25519 server share"));
+    }
+    let mut shared = Vec::with_capacity(64);
+    if let Some(ct) = kem_ct {
+        let k = kem
+            .as_ref()
+            .ok_or_else(|| io::Error::other("server selected an unoffered group"))?;
+        let ciphertext = ml_kem::Ciphertext::<MlKem768>::try_from(ct).map_err(io::Error::other)?;
+        shared.extend_from_slice(&k.decapsulate(&ciphertext));
+    }
+    shared.extend_from_slice(tls_shared.as_bytes());
     let zeros = vec![0u8; cipher.hash_len()];
     let early_secret = hkdf_extract_for(cipher, &zeros, &zeros);
     let derived = derive_secret_for(cipher, &early_secret, b"derived", &empty_hash_for(cipher));
-    let handshake_secret = hkdf_extract_for(cipher, &derived, tls_shared.as_bytes());
+    let handshake_secret = hkdf_extract_for(cipher, &derived, &shared);
     let c_hs_secret = derive_secret_for(cipher, &handshake_secret, b"c hs traffic", &hello_hash);
     let s_hs_secret = derive_secret_for(cipher, &handshake_secret, b"s hs traffic", &hello_hash);
 

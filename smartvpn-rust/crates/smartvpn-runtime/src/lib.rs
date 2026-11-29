@@ -1,3 +1,8 @@
+#[cfg(all(feature = "clash-kernel", feature = "smartvpn-engine"))]
+compile_error!("select exactly one kernel backend for smartvpn-runtime");
+#[cfg(not(any(feature = "clash-kernel", feature = "smartvpn-engine")))]
+compile_error!("a kernel backend is required for smartvpn-runtime");
+
 pub use config::install_chain_members;
 #[cfg(any(target_os = "android", test))]
 mod android_dns;
@@ -13,6 +18,7 @@ mod history;
 mod http;
 mod metrics;
 mod monitor;
+#[cfg(feature = "clash-kernel")]
 pub mod probe;
 mod regions;
 pub use regions::region;
@@ -38,6 +44,12 @@ use tiny_http::{Header, Request, Response, Server};
 pub const VERSION: &str = include_str!("../../../WINDOWS_VERSION").trim_ascii();
 #[cfg(not(windows))]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(feature = "clash-kernel")]
+pub const KERNEL_NAME: &str = "clash-rs";
+
+#[cfg(all(feature = "smartvpn-engine", not(feature = "clash-kernel")))]
+pub const KERNEL_NAME: &str = "smartvpn-engine";
 
 pub fn token() -> Result<String> {
     let mut bytes = [0u8; 32];
@@ -701,7 +713,7 @@ fn route<P: TunnelDataPlane>(
             }
             state.as_object_mut().unwrap().extend(json!({"connected":status.connected,"mixedPort":status.mixed_port,"settings":settings,
             "trafficPolicy":{"domesticWeb":settings["domesticWeb"],"dnsProtection":settings["dnsProtection"],"webRTCProtection":settings["webRTCProtection"]},
-            "edition":"rust-pure","kernel":"clash-rs","version":VERSION,"dataDir":store.dir,"home":store.dir}).as_object().unwrap().clone());
+            "edition":"rust-pure","kernel":KERNEL_NAME,"version":VERSION,"dataDir":store.dir,"home":store.dir}).as_object().unwrap().clone());
             json_reply(200, state)
         }
         ("POST", "/api/direct/refresh") => {
@@ -965,11 +977,7 @@ fn route<P: TunnelDataPlane>(
         ("GET" | "POST", "/api/nodes/latency") => {
             let target = match query("url") {
                 Some(url) => url,
-                None => checks::endpoint(
-                    &store.dir,
-                    "latency-target.txt",
-                    "https://www.gstatic.com/generate_204",
-                )?,
+                None => checks::target(&store.dir)?,
             };
             let timeout = query("timeout")
                 .map(|v| v.parse())
@@ -1146,7 +1154,7 @@ fn route<P: TunnelDataPlane>(
 
         ("GET", "/api/identify") => json_reply(
             200,
-            json!({"app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":"clash-rs","running":plane.status()?.connected}),
+            json!({"app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":KERNEL_NAME,"running":plane.status()?.connected}),
         ),
         ("GET", "/api/status") => {
             let snapshot = plane.status()?;
@@ -1156,7 +1164,7 @@ fn route<P: TunnelDataPlane>(
                 status["activeNode"] = json!(name);
             }
             status["version"] = json!(VERSION);
-            status["kernel"] = json!("clash-rs");
+            status["kernel"] = json!(KERNEL_NAME);
             status["proxyEnabled"] = json!(false);
             status["httpResponses"] = json!(http_responses);
             json_reply(200, status)
@@ -2009,7 +2017,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             id,
-            json!({"app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":"clash-rs","running":false})
+            json!({"app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":KERNEL_NAME,"running":false})
         );
         let req = http::agent().get(&format!("{url}/api/status"));
         assert!(matches!(

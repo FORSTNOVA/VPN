@@ -2,6 +2,8 @@
 import argparse
 import gzip
 import hashlib
+import http.client
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = Path(tempfile.gettempdir())
 
 
-def verify(path, abi):
+def verify(path, abi, service=None, kernel="smartvpn-engine"):
     apk_libs = {f"lib/{abi}/" + name for name in ("libapp.so", "libflutter.so", "libsmartvpn.so")}
     with zipfile.ZipFile(path) as z, tempfile.TemporaryDirectory(dir=SCRATCH) as work:
         names = [i.filename.replace("\\", "/") for i in z.infolist() if not i.is_dir()]
@@ -58,7 +60,26 @@ def verify(path, abi):
             assert z.read(members["LICENSES/Apache-2.0-clash-rs.txt"]) == (ROOT / "vendor/clash-rs/LICENSE").read_bytes()
             exe = Path(work, "smartvpn-service-current.exe")
             exe.write_bytes(z.read(members[exe.name]))
-            assert exe.read_bytes() == (ROOT / "dist/windows-x64/smartvpn-rust-service.exe").read_bytes()
+            assert exe.read_bytes() == (service if service is not None else ROOT / "dist/windows-x64/smartvpn-rust-service.exe").read_bytes()
+            if service is not None:
+                with subprocess.Popen([exe], cwd=work, env={**os.environ, "SMARTVPN_DATA_DIR": work},
+                                      stdout=subprocess.PIPE) as proc:
+                    try:
+                        bootstrap = json.loads(proc.stdout.readline())
+                        client = http.client.HTTPConnection("127.0.0.1", bootstrap["port"], timeout=10)
+                        client.request("GET", "/api/identify")
+                        response = client.getresponse()
+                        identity = json.loads(response.read())
+                        assert response.status == 200 and identity["kernel"] == kernel, identity
+                        assert identity["version"] == (ROOT / "WINDOWS_VERSION").read_text().strip(), identity
+                        client.request("POST", "/api/shutdown", headers={"Authorization": "Bearer " + bootstrap["token"]})
+                        response = client.getresponse()
+                        assert response.status == 200, response.read()
+                        client.close()
+                        assert proc.wait(timeout=15) == 0
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
             probe = subprocess.run([ROOT.parent / ".tools/go/bin/go.exe", "version", "-m", exe], capture_output=True)
             assert probe.returncode != 0 and b"not a Go executable" in probe.stderr, (probe.returncode, probe.stdout, probe.stderr)
             print("go version -m: not a Go executable")
@@ -69,5 +90,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("path", type=Path)
     parser.add_argument("--abi", choices=("arm64-v8a", "x86_64"), default="arm64-v8a")
+    parser.add_argument("--service", type=Path, help="expected Windows service executable")
+    parser.add_argument("--kernel", default="smartvpn-engine")
     args = parser.parse_args()
-    verify(args.path, args.abi)
+    verify(args.path, args.abi, args.service, args.kernel)
