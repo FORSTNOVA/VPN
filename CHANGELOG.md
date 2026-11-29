@@ -1,6 +1,6 @@
 # 更新记录
 
-## 开发分支 · 尚未发布
+## v0.5.4-dev.11 · Windows x64 / Android ARM64
 
 - Windows 和 Android 的代理链编辑器支持按节点开启「WebSocket 首包合并」。适用于通过 TLS 连接、服务端接受 `Sec-WebSocket-Protocol` 早期数据的 VLESS WebSocket 节点。新建代理链默认使用普通连接。
 - Windows 实际 TUN 下，固定 Trojan → VLESS 链及同一 YouTube 1080p 视频轨，开关各三轮有效样本。开启后冷起播中位数由 19.09 秒降至 13.73 秒，拖至 180 秒后恢复画面的中位数由 7.03 秒增至 12.36 秒。关闭组另有两次未取得首帧。Android 的播放收益尚未实测。
