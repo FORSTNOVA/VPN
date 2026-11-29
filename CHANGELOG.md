@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.11-r2 · Windows x64 / Android ARM64
+
+- Android VPN 和 Windows TUN 开启后，使用 HTTPS 引导 DNS 解析代理节点域名。Android 通过 VpnService 保护上游连接。
+- Android 节点巡检沿用当前隧道的套接字保护状态，保护状态随隧道启动和断开更新。
+- Windows 并行处理延迟探测，客户端持续读取服务诊断输出。Wintun 网卡与出口路由在同一次网络配置中完成设置。
+
 ## v0.5.4-dev.11 · Windows x64 / Android ARM64
 
 - Windows 和 Android 的代理链编辑器支持按节点开启「WebSocket 首包合并」。适用于通过 TLS 连接、服务端接受 `Sec-WebSocket-Protocol` 早期数据的 VLESS WebSocket 节点。新建代理链默认使用普通连接。
