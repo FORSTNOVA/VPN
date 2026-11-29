@@ -3,7 +3,11 @@
 ## v0.5.4-dev.11 · Windows x64 / Android ARM64
 
 - Windows 和 Android 的代理链编辑器支持按节点开启「WebSocket 首包合并」。适用于通过 TLS 连接、服务端接受 `Sec-WebSocket-Protocol` 早期数据的 VLESS WebSocket 节点。新建代理链默认使用普通连接。
-- Windows 实际 TUN 下，固定 Trojan → VLESS 链及同一 YouTube 1080p 视频轨，开关各三轮有效样本。开启后冷起播中位数由 19.09 秒降至 13.73 秒，拖至 180 秒后恢复画面的中位数由 7.03 秒增至 12.36 秒。关闭组另有两次未取得首帧。Android 的播放收益尚未实测。
+- Windows 便携版使用独立的 smartvpn-engine 内核，支持 Wintun 和系统代理。
+- Windows 和 Android 新增首次连接延迟和连接复用后的统一延迟，默认使用 Cloudflare HTTPS 探测地址。
+- 双端支持 VLESS REALITY 的 X25519MLKEM768 混合密钥交换。
+- Shadowsocks 多跳 UDP 严格沿前置节点转发。前置节点不支持 UDP 时报告不可用，单跳仍可直接转发。
+- Windows 在建立上游 TCP 连接前预设接收缓冲区。
 
 ## v0.5.3 — 2026-11-25（Android Rust 预发布）
 
