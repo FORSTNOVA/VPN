@@ -1,6 +1,12 @@
 # SmartVPN (Windows & Android)
 
-跨平台智能分流代理客户端，采用共享 Flutter 控制台界面（响应式适配手机 / 平板 / 桌面），提供 **v0.4.x 纯 Rust + `clash-rs`（Apache-2.0）轻量化预览轨道** 与 **v0.3.x / v0.2.x Mihomo 稳定轨道**。
+SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
+
+- Windows 便携版使用独立的 smartvpn-engine 内核，支持 Wintun 和系统代理。
+- Windows 和 Android 新增首次连接延迟和连接复用后的统一延迟，默认使用 Cloudflare HTTPS 探测地址。
+- 双端支持 VLESS REALITY 的 X25519MLKEM768 混合密钥交换。
+- Shadowsocks 多跳 UDP 严格沿前置节点转发。前置节点不支持 UDP 时报告不可用，单跳仍可直接转发。
+- Windows 在建立上游 TCP 连接前预设接收缓冲区。
 
 详细变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -10,7 +16,7 @@
 
 ### Windows x64 / Android ARM64 预发布版 v0.5.4-dev.11
 
-[下载 Windows x64 便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11/SmartVPN-0.5.4-dev.11-rust-pure-windows-x64.zip) · [下载 Android ARM64 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11/SmartVPN-0.5.4-dev.11-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.11)
+[下载 Windows x64 便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r1/SmartVPN-0.5.4-dev.11-smartvpn-engine-windows-x64.zip) · [下载 Android ARM64 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r1/SmartVPN-0.5.4-dev.11-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.11-r1)
 
 支持按节点开启 TCP 多路复用（Yamux）或 QUIC 长连接保活。Windows 和 Android 均支持将 Hysteria2 或 TUIC 放在支持 UDP 转发的第一跳之后。
 
