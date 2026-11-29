@@ -2064,7 +2064,7 @@ mod tests {
             .unwrap();
         assert_eq!(report["job"]["total"], 0);
         assert_eq!(report["pool"], json!([]));
-        assert_eq!(state["kernel"], "clash-rs");
+        assert_eq!(state["kernel"], KERNEL_NAME);
         assert_eq!(state["connected"], false);
         assert_eq!(state["mixedPort"], 0);
         service.stop().unwrap();

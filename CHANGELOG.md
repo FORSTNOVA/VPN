@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.12 · Windows x64 / Android ARM64
+
+- 修复连接 SmartVPN 后仍需另开 VPN 才能刷新远程订阅的问题。Android 使用当前 TUN 的路由，Windows 使用当前内核的本地混合代理端口。用量刷新、单源刷新和合并更新使用同一连接策略。
+- Windows 在使用订阅缓存时提示本次拉取失败，订阅列表显示最近一次成功获取节点的时间。
+- 尚未连接 SmartVPN 时，远程订阅仍需要当前网络可以直达。
+
 ## v0.5.4-dev.11-r2 · Windows x64 / Android ARM64
 
 - Android VPN 和 Windows TUN 开启后，使用 HTTPS 引导 DNS 解析代理节点域名。Android 通过 VpnService 保护上游连接。

@@ -4,8 +4,15 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, Request};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use smartvpn_engine::{dialer::{BoxedStream, TargetAddr}, router::RouteResult};
-use std::{net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
+use smartvpn_engine::{
+    dialer::{BoxedStream, TargetAddr},
+    router::{RouteResult, Router},
+};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::timeout;
 use tokio_rustls::{
     rustls::{pki_types::ServerName, ClientConfig, RootCertStore},
@@ -52,7 +59,11 @@ pub async fn fetch_subscription_text(
         // Node URIs carry their own configuration and have no remote quota header.
         return Ok((url.to_owned(), None));
     }
-    let (bytes, quota) = fetch_bytes(url, None, tunnel, 16 << 20, false).await?;
+    let router = tunnel
+        .map(smartvpn_engine::ffi::tun_router)
+        .transpose()
+        .map_err(|e| format!("active subscription tunnel: {e}"))?;
+    let (bytes, quota) = fetch_bytes(url, None, router.as_deref(), 16 << 20, false).await?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), quota))
 }
 
@@ -68,7 +79,7 @@ pub(super) async fn fetch_https_list(
 async fn fetch_bytes(
     url: &str,
     protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
-    tunnel: Option<i64>,
+    router: Option<&Router>,
     limit: usize,
     https_only: bool,
 ) -> Result<(Bytes, Option<QuotaInfo>), String> {
@@ -79,7 +90,7 @@ async fn fetch_bytes(
             return Err("list download requires HTTPS".into());
         }
         let (status, location, user_info, body_bytes) =
-            fetch_once(&current, protect, tunnel, limit).await?;
+            fetch_once(&current, protect, router, limit).await?;
         if user_info.is_some() {
             last_user_info = user_info;
         }
@@ -116,7 +127,7 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
 async fn fetch_once(
     url: &str,
     protect: Option<smartvpn_engine::dialer::SocketProtectHook>,
-    tunnel: Option<i64>,
+    router: Option<&Router>,
     limit: usize,
 ) -> Result<(u16, Option<String>, Option<QuotaInfo>, Bytes), String> {
     let uri: hyper::Uri = url.trim().parse().map_err(|_| "invalid subscription URL")?;
@@ -126,8 +137,11 @@ async fn fetch_once(
         _ => return Err("invalid subscription URL scheme".into()),
     };
     let authority = uri.authority().ok_or("missing subscription host")?;
-    let host = authority.host().trim_start_matches('[').trim_end_matches(']');
-    let port = authority.port_u16().unwrap_or(if tls {443} else {80});
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
     let ip = host.parse::<IpAddr>().ok();
     let req = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header("Host", authority.as_str())
@@ -136,26 +150,44 @@ async fn fetch_once(
         .body(Empty::<Bytes>::new())
         .map_err(|e| e.to_string())?;
     let wrap_stream = |stream: BoxedStream| async move {
-        if !tls { return Ok::<BoxedStream,String>(stream); }
+        if !tls {
+            return Ok::<BoxedStream, String>(stream);
+        }
         smartvpn_engine::transport::tls::ensure_crypto_provider();
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let server = ServerName::try_from(host.to_owned()).map_err(|_| "invalid TLS server name")?;
-        let tls = timeout(Duration::from_secs(6), TlsConnector::from(Arc::new(cfg)).connect(server, stream))
-            .await.map_err(|_| "TLS handshake timeout")?.map_err(|e| format!("TLS handshake failed: {e}"))?;
+        let server =
+            ServerName::try_from(host.to_owned()).map_err(|_| "invalid TLS server name")?;
+        let tls = timeout(
+            Duration::from_secs(6),
+            TlsConnector::from(Arc::new(cfg)).connect(server, stream),
+        )
+        .await
+        .map_err(|_| "TLS handshake timeout")?
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
         Ok(Box::new(tls))
     };
-    if let Some(handle) = tunnel.filter(|_| !host.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|addr| addr.is_loopback())) {
-        let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| format!("active tunnel: {e}"))?;
+    if let Some(router) = router.filter(|_| {
+        !host.eq_ignore_ascii_case("localhost") && !ip.is_some_and(|addr| addr.is_loopback())
+    }) {
         let target = match ip {
-            Some(ip) => TargetAddr::Ip(SocketAddr::new(ip,port)),
-            None => TargetAddr::domain(host,port),
+            Some(ip) => TargetAddr::Ip(SocketAddr::new(ip, port)),
+            None => TargetAddr::domain(host, port),
         };
-        let route = timeout(Duration::from_secs(12), router.dial_tcp(([127,0,0,1],0).into(), &target,None))
-            .await.map_err(|_| "subscription tunnel connection timeout")?.map_err(|e| format!("subscription tunnel connection: {e}"))?;
-        let RouteResult::Connected {stream,..} = route else {return Err("subscription rejected by routing policy".into());};
-        return send_http1(wrap_stream(stream).await?,req,limit).await;
+        let route = timeout(
+            Duration::from_secs(12),
+            router.dial_tcp(([127, 0, 0, 1], 0).into(), &target, None),
+        )
+        .await
+        .map_err(|_| "subscription tunnel connection timeout")?
+        .map_err(|e| format!("subscription tunnel connection: {e}"))?;
+        let RouteResult::Connected { stream, .. } = route else {
+            return Err("subscription rejected by routing policy".into());
+        };
+        return send_http1(wrap_stream(stream).await?, req, limit).await;
     }
 
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
@@ -388,6 +420,67 @@ mod rule_tests {
         assert!(parse_catalog("vless://").is_err());
     }
 
+    #[tokio::test]
+    async fn remote_subscription_uses_tunnel_for_redirect_and_quota() {
+        use smartvpn_engine::{
+            dialer::{BoxFuture, BoxedStream, OutboundDialer, TargetAddr},
+            router::Router,
+            rule::RuleSet,
+        };
+        use std::{io, sync::Arc};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        struct Feed;
+        impl OutboundDialer for Feed {
+            fn dial_tcp<'a>(
+                &'a self,
+                target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                Box::pin(async move {
+                    let response = match target {
+                        TargetAddr::Domain(host,80) if host == "feed.invalid" =>
+                            "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1:8443/list\r\nContent-Length: 0\r\n\r\n",
+                        TargetAddr::Ip(addr) if *addr == "192.0.2.1:8443".parse().unwrap() =>
+                            "HTTP/1.1 200 OK\r\nSubscription-Userinfo: total=9876\r\nContent-Length: 2\r\n\r\nok",
+                        _ => panic!("unexpected destination {target}"),
+                    };
+                    let (client, server) = tokio::io::duplex(1024);
+                    tokio::spawn(async move {
+                        let mut server = BufReader::new(server);
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            assert!(server.read_line(&mut line).await.unwrap() > 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        server
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .await
+                            .unwrap();
+                    });
+                    Ok(Box::new(client) as BoxedStream)
+                })
+            }
+        }
+        let router = Router::new(
+            RuleSet::from_lines(&["MATCH,feed"]).unwrap(),
+            [("feed".to_owned(), Arc::new(Feed) as Arc<dyn OutboundDialer>)].into(),
+        );
+        let (body, info) = super::fetch_bytes(
+            "http://feed.invalid/start",
+            None,
+            Some(&router),
+            1024,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.as_ref(), b"ok");
+        assert_eq!(info.unwrap().total, 9876);
+    }
+
     #[test]
     fn validates_rule_list_and_applies_supported_policies() {
         let catalog = "proxies: [{name: example, type: socks5, server: localhost, port: 1080}]\n";
@@ -397,8 +490,14 @@ mod rule_tests {
         settings.domestic_web = false;
         settings.dns_protection = true;
         assert_eq!(applied_rule(&settings, &rules[0]), None);
-        assert_eq!(applied_rule(&settings, &rules[1]).as_deref(), Some("DOMAIN,blocked.example,REJECT"));
-        assert_eq!(applied_rule(&settings, &rules[2]).as_deref(), Some("DOMAIN,proxy.example,SmartVPN"));
+        assert_eq!(
+            applied_rule(&settings, &rules[1]).as_deref(),
+            Some("DOMAIN,blocked.example,REJECT")
+        );
+        assert_eq!(
+            applied_rule(&settings, &rules[2]).as_deref(),
+            Some("DOMAIN,proxy.example,SmartVPN")
+        );
         settings.domestic_web = true;
         assert_eq!(applied_rule(&settings, &rules[0]).as_ref(), Some(&rules[0]));
     }
