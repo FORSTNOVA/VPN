@@ -445,6 +445,7 @@ impl Runner for TunRunner {
                         stream,
                         dsp.clone(),
                         so_mark,
+                        dns_hijack.then(|| resolver.clone()),
                     ));
                 }
 

@@ -88,14 +88,13 @@ impl Client {
     }
 }
 
-#[async_trait]
-impl Transport for Client {
-    async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
+impl Client {
+    async fn connect_tls(&self, stream: AnyStream) -> io::Result<tokio_rustls::client::TlsStream<AnyStream>> {
         let dns_name =
             rustls::pki_types::ServerName::try_from(self.sni.as_str().to_owned())
                 .map_err(map_io_error)?;
 
-        let c = self
+        self
             .connector
             .connect(dns_name, stream)
             .await
@@ -112,8 +111,18 @@ impl Transport for Client {
                 }
 
                 Ok(x)
-            });
-        c.map(|x| Box::new(x) as _)
+            })
+    }
+}
+
+#[async_trait]
+impl Transport for Client {
+    async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
+        Ok(Box::new(self.connect_tls(stream).await?))
+    }
+
+    async fn proxy_stream_spliced(&self, stream: AnyStream) -> io::Result<(AnyStream, Option<super::VisionOptions>)> {
+        Ok(super::splice_tls::SplicableTlsStream::wrap(self.connect_tls(stream).await?))
     }
 }
 

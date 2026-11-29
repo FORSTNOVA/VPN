@@ -48,6 +48,13 @@ pub struct SplicableTlsStream {
 }
 
 impl SplicableTlsStream {
+    pub fn wrap(tls: RealityTlsStream) -> (AnyStream, Option<VisionOptions>) {
+        let read_flag = Arc::new(AtomicBool::new(false));
+        let write_flag = Arc::new(AtomicBool::new(false));
+        let stream = Self::new(tls, read_flag.clone(), write_flag.clone());
+        (Box::new(stream), Some(VisionOptions { read_flag, write_flag }))
+    }
+
     pub fn new(
         tls: RealityTlsStream,
         read_flag: Arc<AtomicBool>,

@@ -566,6 +566,7 @@ impl RuntimeState {
             },
             "chains": chains_map,
             "chainSessions": self.persisted.chains.iter().map(|c| (&c.name, &c.sessions)).collect::<BTreeMap<_, _>>(),
+            "wsEarlyDataSupported": true,
             "chainBackups": self.persisted.chains.iter().map(|c| (&c.name, &c.backups)).collect::<BTreeMap<_, _>>(),
             "activeChainId": self.persisted.active_chain_id,
             "activeRegion": self.persisted.locked_region,

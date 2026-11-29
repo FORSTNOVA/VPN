@@ -185,7 +185,9 @@ impl OutboundHandler for Handler {
             )
             .await?;
 
+        crate::proxy::utils::dial_stage("trojan_tcp");
         let s = self.inner_proxy_stream(stream, sess, false).await?;
+        crate::proxy::utils::dial_stage("trojan_ready");
         let chained = InstrumentedStreamWrapper::new(s);
         chained.append_to_chain(self.name()).await;
         Ok(Box::new(chained))

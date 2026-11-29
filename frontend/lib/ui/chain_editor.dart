@@ -9,6 +9,7 @@ class ChainEditor extends StatefulWidget {
   final String initialName;
   final Map<String, List<String>>? initialBackups;
   final Map<String,String> sessionTypes, initialSessions;
+  final Set<String> wsEarlyDataNodes;
   final bool tunnelActive;
   final ProbeBook book;
   final SpeedBook speeds;
@@ -25,6 +26,7 @@ class ChainEditor extends StatefulWidget {
     this.initialBackups,
     this.sessionTypes = const {},
     this.initialSessions = const {},
+    this.wsEarlyDataNodes = const {},
     this.tunnelActive = false,
     required this.book,
     required this.speeds,
@@ -459,6 +461,29 @@ class _ChainEditorState extends State<ChainEditor> {
 
   List<Widget> _sessionOption(String node) {
     final type = widget.sessionTypes[node];
+    if (widget.wsEarlyDataNodes.contains(node)) {
+      return [ListTile(
+        title: Text('$node · 连接方式'),
+        subtitle: Text(_sessions[node] == 'mux'
+            ? '服务端需启用 sing-mux（Yamux）'
+            : '首包合并需服务端支持 Sec-WebSocket-Protocol 早期数据'),
+        trailing: DropdownButton<String>(
+          value: _sessions[node] ?? 'normal',
+          items: const [
+            DropdownMenuItem(value: 'normal', child: Text('普通连接')),
+            DropdownMenuItem(value: 'mux', child: Text('TCP 多路复用')),
+            DropdownMenuItem(value: 'ws-early-data', child: Text('WebSocket 首包合并')),
+          ],
+          onChanged: (mode) => setState(() {
+            if (mode == 'normal') {
+              _sessions.remove(node);
+            } else {
+              _sessions[node] = mode!;
+            }
+          }),
+        ),
+      )];
+    }
     final mux = const {'vmess','vless','ss','trojan'}.contains(type);
     final quic = const {'hysteria2','hy2','tuic'}.contains(type);
     if (!mux && !quic) return [];

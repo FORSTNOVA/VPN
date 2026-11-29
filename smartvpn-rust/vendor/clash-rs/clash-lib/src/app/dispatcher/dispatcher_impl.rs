@@ -84,6 +84,7 @@ impl Dispatcher {
         mut sess: Session,
         mut lhs: Box<dyn ProxyStream>,
     ) {
+        crate::proxy::utils::dial_stage("inbound");
         let dest: SocksAddr =
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
@@ -94,6 +95,13 @@ impl Dispatcher {
             };
 
         sess.destination = dest.clone();
+        if let Some(host) = sess.destination.domain() {
+            if host.ends_with(".googlevideo.com") {
+                crate::proxy::utils::dial_stage("media");
+            } else if host == "www.youtube.com" {
+                crate::proxy::utils::dial_stage("watch");
+            }
+        }
 
         let mode = *self.mode.read().await;
         let (outbound_name, rule) = match mode {
@@ -113,6 +121,7 @@ impl Dispatcher {
             }
         }
         let outbound_name = outbound_name.to_string();
+        crate::proxy::utils::dial_stage("routed");
 
         debug!("dispatching {} to {}[{}]", sess, outbound_name, mode);
 

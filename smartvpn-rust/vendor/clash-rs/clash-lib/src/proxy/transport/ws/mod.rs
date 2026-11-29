@@ -10,6 +10,9 @@ use tokio_tungstenite::{
 use super::Transport;
 use crate::{common::errors::map_io_error, proxy::AnyStream};
 
+#[path = "../../../../../../../../shared/ws_upgrade.rs"]
+mod ws_upgrade;
+
 mod websocket;
 mod websocket_early_data;
 
@@ -128,6 +131,7 @@ impl Transport for Client {
                     "invalid response",
                 ));
             }
+            crate::proxy::utils::dial_stage("ws_upgraded");
             Ok(Box::new(WebsocketConn::from_websocket(stream)))
         }
     }
@@ -275,36 +279,7 @@ async fn upgrade_stream(
         .send_request(req.map(|_| Empty::<bytes::Bytes>::new()))
         .await
         .map_err(map_io_error)?;
-    let headers = response.headers();
-    let token = |name: &str, token: &str| {
-        headers
-            .get_all(name)
-            .iter()
-            .flat_map(|v| v.as_bytes().split(|byte| *byte == b','))
-            .any(|v| v.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
-    };
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS
-        || !token("connection", "upgrade")
-        || !token("upgrade", "websocket")
-    {
-        return Err(std::io::Error::other(format!(
-            "HTTP upgrade returned {}",
-            response.status()
-        )));
-    }
-    if let Some(expected) = expected {
-        if headers.contains_key("Sec-WebSocket-Extensions")
-            || headers.get("Sec-WebSocket-Accept").map(|v| v.as_bytes())
-                != Some(expected.as_bytes())
-            || headers
-                .get("Sec-WebSocket-Protocol")
-                .is_some_and(|v| Some(v) != protocol.as_ref())
-        {
-            return Err(std::io::Error::other(
-                "invalid WebSocket handshake response",
-            ));
-        }
-    }
+    ws_upgrade::validate(&response, expected.as_deref(), protocol.as_ref())?;
     let upgraded = hyper::upgrade::on(response).await.map_err(map_io_error)?;
     let parts = upgraded
         .downcast::<TokioIo<AnyStream>>()

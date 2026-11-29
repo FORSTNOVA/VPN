@@ -336,9 +336,7 @@ pub fn new_udp_socket_blocking(
                 // Without binding local_addr can't be obtained by system call
                 // which is required on quinn.
                 #[cfg(target_os = "windows")]
-                if let Some(addr) = src {
-                    socket.bind(&socket2::SockAddr::from(addr))?;
-                }
+                socket.bind(&src.unwrap_or_else(|| windows_udp_any(family)).into())?;
 
                 trace!(iface = ?iface, "udp socket bound: {socket:?}");
             }
@@ -354,15 +352,7 @@ pub fn new_udp_socket_blocking(
                 // operations (e.g., quinn/QUIC)
                 #[cfg(target_os = "windows")]
                 {
-                    let bind_addr = match family {
-                        socket2::Domain::IPV4 => {
-                            "0.0.0.0:0".parse::<SocketAddr>().unwrap()
-                        }
-                        socket2::Domain::IPV6 => {
-                            "[::]:0".parse::<SocketAddr>().unwrap()
-                        }
-                        _ => "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
-                    };
+                    let bind_addr = windows_udp_any(family);
                     socket.bind(&socket2::SockAddr::from(bind_addr))?;
                     trace!(addr = ?bind_addr, "udp socket bound to default address on Windows: {socket:?}");
                 }
@@ -381,6 +371,15 @@ pub fn new_udp_socket_blocking(
     socket.set_nonblocking(true)?;
 
     Ok(socket.into())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_udp_any(family: socket2::Domain) -> SocketAddr {
+    if family == socket2::Domain::IPV6 {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    }
 }
 
 #[instrument(skip(so_mark))]

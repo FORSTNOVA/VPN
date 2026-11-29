@@ -69,17 +69,23 @@ impl Handler {
         is_udp: bool,
     ) -> io::Result<AnyStream> {
         let (s, vision_opts) = if let Some(tls) = self.opts.tls.as_ref() {
-            tls.wrap_spliced(s).await?
+            if self.opts.flow.as_deref() == Some("xtls-rprx-vision") {
+                tls.wrap_spliced(s).await?
+            } else {
+                (tls.wrap(s).await?, None)
+            }
         } else {
             (s, None)
         };
 
+        crate::proxy::utils::dial_stage("vless_tls");
         let s = if let Some(transport) = self.opts.transport.as_ref() {
             transport.wrap(s).await?
         } else {
             s
         };
 
+        crate::proxy::utils::dial_stage("vless_transport");
         let vless_stream = VlessStream::new(
             s,
             &self.opts.uuid,

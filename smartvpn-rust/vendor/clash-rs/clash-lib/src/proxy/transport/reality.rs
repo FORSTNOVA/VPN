@@ -7,7 +7,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use std::{
     io,
     ops::Deref,
-    sync::{Arc, OnceLock, atomic::AtomicBool},
+    sync::{Arc, OnceLock},
 };
 
 use crate::proxy::{
@@ -124,19 +124,7 @@ impl Transport for Client {
         &self,
         stream: AnyStream,
     ) -> io::Result<(AnyStream, Option<VisionOptions>)> {
-        let read_flag = Arc::new(AtomicBool::new(false));
-        let write_flag = Arc::new(AtomicBool::new(false));
-        let tls_stream = self.connect_tls(stream).await?;
-        let splittable = SplicableTlsStream::new(
-            tls_stream,
-            Arc::clone(&read_flag),
-            Arc::clone(&write_flag),
-        );
-        let opts = VisionOptions {
-            read_flag,
-            write_flag,
-        };
-        Ok((Box::new(splittable), Some(opts)))
+        Ok(SplicableTlsStream::wrap(self.connect_tls(stream).await?))
     }
 }
 

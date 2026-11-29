@@ -117,6 +117,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _activeNode = '';
   bool _chainEnabled = false;
   Map<String, Map<String,String>>? _chainSessions;
+  bool _wsEarlyDataSupported = false;
   Map<String, Map<String,List<String>>>? _chainBackups;
   Map<String, List<String>> _chains = {};
   String _chainName = '';
@@ -712,6 +713,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _chains = (value['chains'] as Map<String, dynamic>? ?? {})
           .map((k, v) => MapEntry(k, (v as List).cast<String>()));
       _chainSessions = (value['chainSessions'] as Map<String,dynamic>?)?.map((k,v) => MapEntry(k, Map<String,String>.from(v as Map)));
+      _wsEarlyDataSupported = value['wsEarlyDataSupported'] == true;
       _chainBackups = (value['chainBackups'] as Map<String,dynamic>?)?.map((k, v) => MapEntry(k, (v as Map<String,dynamic>).map((primary, backups) => MapEntry(primary, (backups as List).cast<String>()))));
       _chainHops =
           (chain['hops'] as List? ?? const []).whereType<String>().toList();
@@ -1153,6 +1155,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               tunnelActive: Platform.isWindows && _kernelRunning &&
                                   _connectionMode != 'system-proxy',
                               sessionTypes: _chainSessions != null ? {for (final n in _nodes) n.name: n.type.toLowerCase()} : const {},
+                              wsEarlyDataNodes: {
+                                if (_wsEarlyDataSupported)
+                                  for (final n in _nodes)
+                                    if (n.type.toLowerCase() == 'vless' && n.network.toLowerCase() == 'ws' && n.tls)
+                                      n.name,
+                              },
                               initialSessions: _chainSessions?[original] ?? const {},
                               initialBackups: _chainBackups == null ? null : _chainBackups![original] ?? {},
                               initialName: original ?? '',

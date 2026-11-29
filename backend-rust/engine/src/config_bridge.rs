@@ -573,6 +573,13 @@ pub fn build_router_from_clash_yaml(
         let parent = proxy.dialer_proxy.take();
         if let Some(mode) = proxy.smartvpn_session.take() {
             let spec = match (mode.as_str(), proxy.into_spec()?) {
+                ("ws-early-data", NodeSpec::Vless(mut cfg)) if matches!(cfg.security, VlessSecurity::Tls(_)) => {
+                    let VlessNetwork::WsHeaders(ws, headers) = cfg.network else {
+                        return Err(invalid("VLESS early data requires WebSocket transport"));
+                    };
+                    cfg.network = VlessNetwork::WsEarlyData(ws, headers);
+                    NodeSpec::Vless(cfg)
+                }
                 ("mux", node @ (NodeSpec::Vmess(_) | NodeSpec::Vless(_) | NodeSpec::Shadowsocks(_) | NodeSpec::Trojan(_))) => NodeSpec::Mux(Box::new(node)),
                 ("keepalive", NodeSpec::Hysteria2(mut cfg)) => { cfg.keepalive = true; NodeSpec::Hysteria2(cfg) }
                 ("keepalive", NodeSpec::Tuic(mut cfg)) => { cfg.heartbeat = cfg.heartbeat.min(Duration::from_secs(3)); NodeSpec::Tuic(cfg) }

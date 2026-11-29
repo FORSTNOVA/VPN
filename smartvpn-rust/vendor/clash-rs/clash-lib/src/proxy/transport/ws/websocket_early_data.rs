@@ -79,6 +79,7 @@ impl WebsocketEarlyDataConn {
         ) -> std::io::Result<AnyStream> {
             if req.headers().contains_key("Sec-WebSocket-Protocol") {
                 let upgraded = super::upgrade_stream(req, stream, true).await?;
+                crate::proxy::utils::dial_stage("ws_upgraded");
                 let stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
                     upgraded,
                     tokio_tungstenite::tungstenite::protocol::Role::Client,

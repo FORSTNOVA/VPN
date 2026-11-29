@@ -45,19 +45,32 @@ pub enum VlessNetwork {
     Tcp,
     Ws(WsConfig),
     WsHeaders(WsConfig, http::HeaderMap),
+    WsEarlyData(WsConfig, http::HeaderMap),
     Grpc(GrpcConfig),
 }
 
 impl VlessNetwork {
     pub(crate) async fn wrap(&self, stream: BoxedStream, host: &str) -> io::Result<BoxedStream> {
-        Ok(match self {
+        self.wrap_with_header(stream, host, &[]).await
+    }
+
+    async fn wrap_with_header(&self, stream: BoxedStream, host: &str, header: &[u8]) -> io::Result<BoxedStream> {
+        let mut wrapped = match self {
+            VlessNetwork::WsEarlyData(ws, headers) => {
+                return crate::transport::ws::connect_ws_early(stream, host, ws, headers, header).await;
+            }
             VlessNetwork::Tcp => stream,
             VlessNetwork::Ws(ws) => connect_ws(stream, host, ws).await?,
             VlessNetwork::WsHeaders(ws, headers) => {
                 crate::transport::ws::connect_ws_headers(stream, host, ws, headers).await?
             }
             VlessNetwork::Grpc(grpc) => connect_grpc(stream, host, grpc).await?,
-        })
+        };
+        if !header.is_empty() {
+            wrapped.write_all(header).await?;
+            wrapped.flush().await?;
+        }
+        Ok(wrapped)
     }
 }
 
@@ -149,7 +162,6 @@ impl VlessDialer {
                 connect_reality_with_splice(raw, reality, splice.clone()).await?
             }
         };
-        let mut transport = cfg.network.wrap(sec_stream, &host).await?;
 
         let mut addons = Vec::new();
         if is_vision {
@@ -167,8 +179,7 @@ impl VlessDialer {
         hdr.push(cmd);
         write_vless_target(target, &mut hdr)?;
 
-        transport.write_all(&hdr).await?;
-        transport.flush().await?;
+        let transport = cfg.network.wrap_with_header(sec_stream, &host, &hdr).await?;
 
         let vless_stream = VlessStream::new(transport);
         if is_vision {

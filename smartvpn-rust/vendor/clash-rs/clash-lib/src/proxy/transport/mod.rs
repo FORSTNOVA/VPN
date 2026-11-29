@@ -99,6 +99,7 @@ impl TransportLayer {
         stream: super::AnyStream,
     ) -> std::io::Result<(super::AnyStream, Option<VisionOptions>)> {
         match self {
+            Self::Tls(t) => Transport::proxy_stream_spliced(t, stream).await,
             Self::Reality(t) => Transport::proxy_stream_spliced(t, stream).await,
             other => Ok((other.wrap(stream).await?, None)),
         }

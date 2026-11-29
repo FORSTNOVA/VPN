@@ -1,6 +1,11 @@
 use super::TunDevice;
 use crate::dialer::BoxFuture;
-use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, ptr, slice, time::Duration};
+use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, ptr, slice};
+use tokio::sync::Notify;
+use windows_sys::Win32::System::Threading::{
+    CloseThreadpoolWait, CreateThreadpoolWait, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+    PTP_CALLBACK_INSTANCE, PTP_WAIT,
+};
 use windows_sys::Win32::{
     Foundation::{FreeLibrary, ERROR_NO_MORE_ITEMS, HMODULE},
     System::LibraryLoader::{
@@ -31,6 +36,7 @@ struct Api {
     close: Close,
     end: Close,
     recv: Receive,
+    read_event: unsafe extern "system" fn(Handle) -> Handle,
     release: Packet,
     allocate: Allocate,
     send: Packet,
@@ -70,6 +76,10 @@ impl Api {
             end: symbol!("WintunEndSession", Close),
             close: symbol!("WintunCloseAdapter", Close),
             recv: symbol!("WintunReceivePacket", Receive),
+            read_event: symbol!(
+                "WintunGetReadWaitEvent",
+                unsafe extern "system" fn(Handle) -> Handle
+            ),
             release: symbol!("WintunReleaseReceivePacket", Packet),
             allocate: symbol!("WintunAllocateSendPacket", Allocate),
             send: symbol!("WintunSendPacket", Packet),
@@ -81,6 +91,17 @@ pub struct WintunDevice {
     api: Api,
     adapter: Handle,
     session: Handle,
+    read_wait: PTP_WAIT,
+    readable: Box<Notify>,
+}
+unsafe extern "system" fn wake_receiver(
+    _: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    _: PTP_WAIT,
+    _: u32,
+) {
+    // The boxed Notify outlives all callbacks, including during cancellation.
+    unsafe { &*context.cast::<Notify>() }.notify_one();
 }
 // Wintun packet APIs are thread-safe. The session and module outlive every borrowed packet.
 unsafe impl Send for WintunDevice {}
@@ -118,10 +139,28 @@ impl WintunDevice {
             unsafe { (api.close)(adapter) };
             return Err(err);
         }
+        let mut readable = Box::new(Notify::new());
+        let read_wait = unsafe {
+            CreateThreadpoolWait(
+                Some(wake_receiver),
+                ptr::from_mut(&mut *readable).cast(),
+                ptr::null(),
+            )
+        };
+        if read_wait == 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                (api.end)(session);
+                (api.close)(adapter);
+            }
+            return Err(err);
+        }
         Ok(Self {
             api,
             adapter,
             session,
+            read_wait,
+            readable,
         })
     }
     fn receive(&self) -> io::Result<Vec<u8>> {
@@ -138,6 +177,9 @@ impl WintunDevice {
 impl Drop for WintunDevice {
     fn drop(&mut self) {
         unsafe {
+            SetThreadpoolWait(self.read_wait, ptr::null_mut(), ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.read_wait, 1);
+            CloseThreadpoolWait(self.read_wait);
             (self.api.end)(self.session);
             (self.api.close)(self.adapter)
         }
@@ -149,7 +191,9 @@ impl TunDevice for WintunDevice {
             loop {
                 match self.receive() {
                     Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) => {
-                        tokio::time::sleep(Duration::from_millis(2)).await
+                        let event = unsafe { (self.api.read_event)(self.session) };
+                        unsafe { SetThreadpoolWait(self.read_wait, event, ptr::null()) };
+                        self.readable.notified().await;
                     }
                     result => return result,
                 }

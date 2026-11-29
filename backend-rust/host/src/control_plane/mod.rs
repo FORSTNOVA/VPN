@@ -773,10 +773,13 @@ impl ControlPlane {
         let mut st = self.state.lock().await;
         let nodes = st.all_proxy_values();
         for (node, mode) in &sessions {
-            let kind = nodes.iter().find(|p| p["name"] == node.as_str()).and_then(|p| p["type"].as_str());
-            if !used.contains(node) || !matches!((kind, mode.as_str()),
+            let proxy = nodes.iter().find(|p| p["name"] == node.as_str());
+            let kind = proxy.and_then(|p| p["type"].as_str());
+            let early_data = mode == "ws-early-data" && proxy.is_some_and(|p|
+                p["type"] == "vless" && p["network"] == "ws" && p["tls"] == true && p["reality-opts"].is_null());
+            if !used.contains(node) || !(early_data || matches!((kind, mode.as_str()),
                 (Some("vmess" | "vless" | "ss" | "trojan"), "mux") |
-                (Some("hysteria2" | "hy2" | "tuic"), "keepalive")) {
+                (Some("hysteria2" | "hy2" | "tuic"), "keepalive"))) {
                 return text_resp(StatusCode::BAD_REQUEST, &format!("节点 {node} 不支持连接选项 {mode}"));
             }
         }

@@ -248,6 +248,19 @@ async fn tcp_flow(
     loop {
         let time = now();
         iface.poll(time, &mut dev, &mut sockets);
+        #[cfg(windows)]
+        if !dev.transmitted.is_empty() {
+            // smoltcp dispatches at most one TCP segment per socket per poll.
+            // Drain ready segments before waiting on Wintun for another ACK.
+            const MAX_TX_BURST: usize = 32;
+            for _ in dev.transmitted.len()..MAX_TX_BURST {
+                if iface.poll_egress(time, &mut dev, &mut sockets)
+                    == smoltcp::iface::PollResult::None
+                {
+                    break;
+                }
+            }
+        }
         while let Some(p) = dev.transmitted.pop_front() {
             output.send(p).await.map_err(io::Error::other)?;
         }

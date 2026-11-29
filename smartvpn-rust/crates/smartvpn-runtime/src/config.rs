@@ -204,6 +204,13 @@ pub(crate) fn apply_sessions(catalog: &mut [Value], sessions: &Sessions) -> Resu
         let Some(mode) = sessions.get(name) else { continue };
         match (proxy["type"].as_str(), mode.as_str()) {
             (Some("vmess" | "vless" | "ss" | "trojan"), "mux") => proxy["smartvpn-mux"] = json!(true),
+            (Some("vless"), "ws-early-data") => {
+                ensure!(proxy["network"] == "ws" && proxy["tls"] == true,
+                    "WebSocket early data requires VLESS over WebSocket and TLS: {name}");
+                let opts = &mut proxy["ws-opts"];
+                opts["max-early-data"] = json!(2048);
+                opts["early-data-header-name"] = json!("Sec-WebSocket-Protocol");
+            }
             (Some("hysteria2"), "keepalive") => proxy["keep-alive-interval"] = json!(5),
             (Some("tuic"), "keepalive") => {
                 // Keep the heartbeat below the Windows TUIC transport's idle deadline.
@@ -675,6 +682,20 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_data_is_opt_in_for_tls_websocket_vless() {
+        let node = json!({"name":"exit","type":"vless","network":"ws","tls":true,
+            "ws-opts":{"path":"/video","headers":{"Host":"example.org"}}});
+        let modes = Sessions::from([("exit".into(), "ws-early-data".into())]);
+        let mut nodes = vec![node.clone()];
+        apply_sessions(&mut nodes, &Sessions::new()).unwrap();
+        assert_eq!(nodes[0], node);
+        apply_sessions(&mut nodes, &modes).unwrap();
+        assert_eq!(nodes[0]["ws-opts"], json!({"path":"/video","headers":{"Host":"example.org"},
+            "max-early-data":2048,"early-data-header-name":"Sec-WebSocket-Protocol"}));
+        nodes[0]["network"] = json!("grpc");
+        assert!(apply_sessions(&mut nodes, &modes).is_err());
+    }
     #[test]
     fn protected_temporary_probe_uses_https_for_all_dns() {
         let node = json!({"name":"entry","type":"socks5","server":"host","port":1080});
