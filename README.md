@@ -2,11 +2,9 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
-- Windows 便携版使用独立的 smartvpn-engine 内核，支持 Wintun 和系统代理。
-- Windows 和 Android 新增首次连接延迟和连接复用后的统一延迟，默认使用 Cloudflare HTTPS 探测地址。
-- 双端支持 VLESS REALITY 的 X25519MLKEM768 混合密钥交换。
-- Shadowsocks 多跳 UDP 严格沿前置节点转发。前置节点不支持 UDP 时报告不可用，单跳仍可直接转发。
-- Windows 在建立上游 TCP 连接前预设接收缓冲区。
+- Android VPN 和 Windows TUN 开启后，使用 HTTPS 引导 DNS 解析代理节点域名。Android 通过 VpnService 保护上游连接。
+- Android 节点巡检沿用当前隧道的套接字保护状态，保护状态随隧道启动和断开更新。
+- Windows 并行处理延迟探测，客户端持续读取服务诊断输出。Wintun 网卡与出口路由在同一次网络配置中完成设置。
 
 详细变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -16,8 +14,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ### 当前预发布包
 
-- [Windows x64 纯 Rust 便携版 v0.5.4-dev.11](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r1/SmartVPN-0.5.4-dev.11-smartvpn-engine-windows-x64.zip)
-- [Android ARM64 v0.5.4-dev.11](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r1/SmartVPN-0.5.4-dev.11-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.11-r1)
+- [Windows x64 纯 Rust 便携版 v0.5.4-dev.11](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r2/SmartVPN-0.5.4-dev.11-r2-windows-x64.zip)
+- [Android ARM64 v0.5.4-dev.11](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.11-r2/SmartVPN-0.5.4-dev.11-r2-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.11-r2)
 - [Android ARM64 纯 Rust 预览版 v0.4.0-alpha.21](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.5/SmartVPN-0.4.0-alpha.21-rust-pure-arm64-v8a.apk)（已有手机安装后启动闪退的反馈）
 
 ### v0.5.3 · Android Rust 预发布版（2026-11-25）
