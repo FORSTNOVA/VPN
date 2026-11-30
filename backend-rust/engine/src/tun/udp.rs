@@ -136,7 +136,7 @@ pub(super) async fn run(
             #[cfg(unix)]
             crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
             #[cfg(windows)]
-            if !addr.ip().is_loopback() { crate::dialer::bind_windows_egress(&socket, addr.is_ipv4())?; }
+            if !addr.ip().is_loopback() { crate::dialer::bind_windows_egress(&socket, addr.ip())?; }
             socket.connect(addr).await?;
             Session::Direct(socket)
         }

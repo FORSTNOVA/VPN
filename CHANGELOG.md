@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.15 · Windows x64 / Android ARM64
+
+- 修复两端导入 VLESS REALITY 分享链接的兼容性。
+- Windows 开启 TUN 后，节点连接可自动使用物理网络出口。
+- Android 可在添加节点或订阅时扫描二维码。
+
 ## v0.5.4-dev.14 · Windows x64 / Android ARM64
 
 - Windows 原生内核按国家数据库匹配带 `no-resolve` 的 GEOIP 规则，修复后续规则意外命中的问题。

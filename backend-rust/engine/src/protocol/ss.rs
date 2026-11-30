@@ -523,7 +523,7 @@ impl OutboundUdpDialer for ShadowsocksDialer {
                 #[cfg(unix)]
                 protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&sock))?;
                 #[cfg(windows)]
-                if !server_ip.ip().is_loopback() { crate::dialer::bind_windows_egress(&sock, server_ip.is_ipv4())?; }
+                if !server_ip.ip().is_loopback() { crate::dialer::bind_windows_egress(&sock, server_ip.ip())?; }
                 sock.set_nonblocking(true)?;
                 sock.bind(&bind_addr.into())?;
                 let std_sock: std::net::UdpSocket = sock.into();

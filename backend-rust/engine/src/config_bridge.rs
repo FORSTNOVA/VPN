@@ -146,7 +146,7 @@ enum Protocol {
 #[serde(rename_all = "kebab-case")]
 struct Reality {
     #[serde(default, rename = "support-x25519mlkem768")]
-    hybrid_key_share: bool,
+    hybrid_key_share: Option<bool>,
     public_key: String,
     #[serde(default)]
     short_id: String,
@@ -449,7 +449,9 @@ impl Proxy {
                             &r.short_id,
                         )?;
                         reality.alpn = tls.alpn;
-                        reality.hybrid_key_share = r.hybrid_key_share;
+                        if let Some(enabled) = r.hybrid_key_share {
+                            reality.hybrid_key_share = enabled;
+                        }
                         VlessSecurity::Reality(reality)
                     }
                     None if enabled => VlessSecurity::Tls(tls),

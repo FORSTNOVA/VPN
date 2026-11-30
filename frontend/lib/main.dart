@@ -1886,10 +1886,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               TextField(
                 controller: urlController,
                 autofocus: true,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '订阅链接或节点链接 (必填)',
                   hintText: 'https://... 或 vmess://, vless://, hysteria2://...',
-                  prefixIcon: Icon(Icons.link_rounded, size: 18),
+                  prefixIcon: const Icon(Icons.link_rounded, size: 18),
+                  suffixIcon: Platform.isAndroid
+                      ? _ScanLinkButton(onScanned: (link) => urlController.text = link)
+                      : null,
                 ),
                 maxLines: 2,
               ),
@@ -3227,10 +3230,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 }
 
-/// Pastes one node link and adds it. The local service owns the parsing — it is
-/// the side that knows what the kernel accepts — so this dialog only carries the
-/// text and shows what came back: the node it turned into, or the reason it was
-/// refused.
+class _ScanLinkButton extends StatelessWidget {
+  const _ScanLinkButton({required this.onScanned});
+
+  final ValueChanged<String> onScanned;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: '扫描二维码',
+        icon: const Icon(Icons.qr_code_scanner),
+        onPressed: () async {
+          FocusScope.of(context).unfocus();
+          try {
+            final link = await const MethodChannel('smartvpn/host')
+                .invokeMethod<String>('scanLink');
+            if (context.mounted && link != null) onScanned(link.trim());
+          } on PlatformException catch (e) {
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(e.message ?? e.code)),
+              );
+            }
+          }
+        },
+      );
+}
+
+/// Previews and saves a node link using the local service's parser.
 class _AddNodeDialog extends StatefulWidget {
   const _AddNodeDialog({required this.request});
 
@@ -3290,11 +3316,17 @@ class _AddNodeDialogState extends State<_AddNodeDialog> {
                   maxLines: 3,
                   minLines: 1,
                   enabled: !_busy,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: '节点链接',
                     hintText:
                         'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic://',
-                    prefixIcon: Icon(Icons.link_rounded, size: 18),
+                    prefixIcon: const Icon(Icons.link_rounded, size: 18),
+                    suffixIcon: Platform.isAndroid
+                        ? _ScanLinkButton(onScanned: (link) {
+                            _uri.text = link;
+                            unawaited(_run(commit: false));
+                          })
+                        : null,
                   ),
                 ),
                 const SizedBox(height: 12),

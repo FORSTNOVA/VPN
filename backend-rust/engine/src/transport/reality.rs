@@ -62,7 +62,7 @@ impl RealityConfig {
             public_key,
             short_id,
             alpn: Vec::new(),
-            hybrid_key_share: false,
+            hybrid_key_share: true,
         })
     }
 }

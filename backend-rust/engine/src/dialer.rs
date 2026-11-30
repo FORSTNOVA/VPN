@@ -174,28 +174,43 @@ pub fn set_windows_egress(index: u32) {
 }
 
 #[cfg(windows)]
-pub(crate) fn bind_windows_egress(socket: &impl std::os::windows::io::AsRawSocket, ipv4: bool) -> io::Result<()> {
+fn windows_egress_for(peer: std::net::IpAddr) -> io::Result<u32> {
+    let owned = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire);
+    match peer {
+        std::net::IpAddr::V4(ip) if owned == 0 => crate::windows_routes::underlay_if_tunneled(ip),
+        _ => Ok(owned),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn bind_windows_egress(socket: &impl std::os::windows::io::AsRawSocket, peer: std::net::IpAddr) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IP_UNICAST_IF, IPV6_UNICAST_IF};
-    let index = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire);
+    let index = windows_egress_for(peer)?;
     if index == 0 { return Ok(()); }
-    let (level, option, value) = if ipv4 { (IPPROTO_IP, IP_UNICAST_IF, index.to_be()) } else { (IPPROTO_IPV6, IPV6_UNICAST_IF, index) };
+    let (level, option, value) = if peer.is_ipv4() { (IPPROTO_IP, IP_UNICAST_IF, index.to_be()) } else { (IPPROTO_IPV6, IPV6_UNICAST_IF, index) };
     let result = unsafe { setsockopt(socket.as_raw_socket() as usize, level, option, (&value as *const u32).cast(), 4) };
     if result != 0 { return Err(io::Error::last_os_error()); }
     Ok(())
 }
 
 pub(crate) async fn resolve_endpoint((host, port): (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+    #[cfg(any(windows, target_os = "android"))]
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddr::new(ip, port)].into_iter());
+    }
     #[cfg(windows)]
-    let protected = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire) != 0;
+    let protected = match windows_egress_for(Ipv4Addr::new(223, 5, 5, 5).into()) {
+        Ok(index) => index != 0,
+        // On an IPv6-only network SmartVPN's IPv4 split routes cannot capture DNS.
+        Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable => false,
+        Err(e) => return Err(e),
+    };
     #[cfg(target_os = "android")]
     let protected = PROTECT.read().unwrap().is_some();
     #[cfg(any(windows, target_os = "android"))]
     if protected {
-        let address = match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => ip,
-            Err(_) => crate::domestic::bootstrap_address(host).await?.0,
-        };
-        return Ok(vec![SocketAddr::new(address,port)].into_iter());
+        let address = crate::domestic::bootstrap_address(host).await?.0;
+        return Ok(vec![SocketAddr::new(address, port)].into_iter());
     }
     Ok(tokio::net::lookup_host((host,port)).await?.collect::<Vec<_>>().into_iter())
 }
@@ -213,7 +228,7 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
         #[cfg(unix)]
         protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
         #[cfg(windows)]
-        if !addr.ip().is_loopback() { bind_windows_egress(&socket, addr.is_ipv4())?; }
+        if !addr.ip().is_loopback() { bind_windows_egress(&socket, addr.ip())?; }
         #[cfg(windows)]
         if !addr.ip().is_loopback() && socket.recv_buffer_size()? < 1024 * 1024 {
             // Provision the receive buffer before SYN so Windows can advertise

@@ -217,7 +217,7 @@ impl Hysteria2Dialer {
                 } else {
                     ([0; 16], 0).into()
                 };
-                let wrapped = runtime.wrap_udp_socket(socket::bind_protected(bind)?)?;
+                let wrapped = runtime.wrap_udp_socket(socket::bind_protected(bind, peer)?)?;
                 (peer, wrapped, None)
             };
         let socket = Arc::new(PacketTransport::new(

@@ -362,6 +362,13 @@ pub fn parse(uri: &str, label: Option<&str>) -> Result<Value> {
                 "security" | "encryption" => bail!("unsupported proxy encryption"),
                 "pbk" => n["reality-opts"]["public-key"] = json!(v),
                 "sid" => n["reality-opts"]["short-id"] = json!(v),
+                "support-x25519mlkem768" if scheme == "vless" => {
+                    n["reality-opts"]["support-x25519mlkem768"] = json!(match v.as_ref() {
+                        "1" | "true" => true,
+                        "0" | "false" => false,
+                        _ => bail!("invalid REALITY hybrid key share option"),
+                    });
+                }
                 "spx" => n["reality-opts"]["spider-x"] = json!(v),
                 "fp" => n["client-fingerprint"] = json!(v),
                 "alpn"

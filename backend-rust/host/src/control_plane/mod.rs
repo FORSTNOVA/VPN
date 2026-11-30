@@ -673,29 +673,43 @@ impl ControlPlane {
     }
 
     async fn handle_add_manual_node(&self, body: &[u8]) -> Response<Full<Bytes>> {
-        let Ok(val) = serde_json::from_slice::<Value>(body) else {
-            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        #[derive(serde::Deserialize)]
+        struct Input {
+            uri: String,
+            name: Option<String>,
+            #[serde(default)]
+            preview: bool,
+        }
+        let input = match serde_json::from_slice::<Input>(body) {
+            Ok(input) => input,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &format!("invalid node request: {e}")),
         };
-        let uri = val.get("uri").and_then(|u| u.as_str()).unwrap_or("").trim();
-        let label = val.get("name").and_then(Value::as_str).map(str::trim);
+        let uri = input.uri.trim();
+        let label = input.name.as_deref().map(str::trim);
         let proxy = match node_uri::parse(uri, label.filter(|s| !s.is_empty())) {
             Ok(proxy) => proxy,
             Err(e) => return text_resp(StatusCode::BAD_REQUEST, &format!("invalid node URI: {e}")),
         };
-        let final_name = proxy
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("manual")
-            .to_owned();
+        let final_name = proxy["name"].as_str().expect("parsed node has a name").to_owned();
+        let summary = json!({"name":final_name,"type":proxy["type"],"server":proxy["server"],"port":proxy["port"]});
+        if input.preview {
+            return json_resp(StatusCode::OK, json!({"node":summary}));
+        }
         let mut st = self.state.lock().await;
+        let previous = st.persisted.manual_nodes.clone();
         st.persisted.manual_nodes.retain(|m| m.name != final_name);
         st.persisted.manual_nodes.push(ManualNode {
             name: final_name,
             uri: uri.to_owned(),
             proxy,
         });
-        let _ = st.save();
-        json_resp(StatusCode::OK, self.nodes_payload(&st))
+        if let Err(e) = st.save() {
+            st.persisted.manual_nodes = previous;
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let mut response = self.nodes_payload(&st);
+        response["node"] = summary;
+        json_resp(StatusCode::OK, response)
     }
 
     async fn handle_delete_manual_node(&self, query: &str) -> Response<Full<Bytes>> {

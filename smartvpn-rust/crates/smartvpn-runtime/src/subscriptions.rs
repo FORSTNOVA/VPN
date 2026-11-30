@@ -943,12 +943,13 @@ mod tests {
     fn mixed_uri_formats() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let vm = STANDARD.encode(r#"{"ps":"vm","port":"443","add":"localhost","id":"00000000-0000-4000-8000-000000000002"}"#);
-        let text=format!("hy2://pw@host:443?upmbps=9&x=1#hy\nvless://00000000-0000-4000-8000-000000000003@host:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ff&fp=chrome#vl\ntuic://00000000-0000-4000-8000-000000000001:pw@host:443?alpn=h3#tu\ntrojan://pw@host:443?future=1#tr\nvmess://{vm}\nss://YWVzLTEyOC1nY206cA@host:443#ss\nsocks://host:1080#sk\nmalformed\nssr://bad");
+        let text=format!("hy2://pw@host:443?upmbps=9&x=1#hy\nvless://00000000-0000-4000-8000-000000000003@host:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ff&fp=chrome&support-x25519mlkem768=0#vl\ntuic://00000000-0000-4000-8000-000000000001:pw@host:443?alpn=h3#tu\ntrojan://pw@host:443?future=1#tr\nvmess://{vm}\nss://YWVzLTEyOC1nY206cA@host:443#ss\nsocks://host:1080#sk\nmalformed\nssr://bad");
         for encoded in [&text, &STANDARD.encode(&text)] {
             let d = parse(encoded).unwrap();
             assert_eq!(d.proxies.len(), 7);
             assert_eq!(d.proxies[0]["up"], 9);
             assert_eq!(d.proxies[1]["reality-opts"]["short-id"], "ff");
+            assert_eq!(d.proxies[1]["reality-opts"]["support-x25519mlkem768"], false);
         }
     }
     #[test]

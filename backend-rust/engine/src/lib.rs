@@ -15,6 +15,8 @@ pub mod config_bridge;
 pub mod dns_server;
 #[cfg(windows)]
 pub mod process_win;
+#[cfg(windows)]
+mod windows_routes;
 mod proxy_group;
 pub use proxy_group::{probe_delay, probe_latency_pair, DEFAULT_LATENCY_URL};
 pub mod traffic;

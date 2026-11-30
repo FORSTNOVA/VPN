@@ -83,7 +83,7 @@ impl OutboundUdpDialer for SocksOutbound {
             #[cfg(unix)]
             crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&relay))?;
             #[cfg(windows)]
-            if !peer.ip().is_loopback(){crate::dialer::bind_windows_egress(&relay,peer.is_ipv4())?;}
+            if !peer.ip().is_loopback(){crate::dialer::bind_windows_egress(&relay,peer.ip())?;}
             relay.connect(peer).await?;
             Ok(Box::new(Association {
                 _control: tokio::sync::Mutex::new(control),

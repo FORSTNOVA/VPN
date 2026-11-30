@@ -126,7 +126,7 @@ impl Dialer {
                                 &sock,
                             ))?;
                             #[cfg(windows)]
-                            crate::dialer::bind_windows_egress(&sock, peer.is_ipv4())?;
+                            crate::dialer::bind_windows_egress(&sock, peer.ip())?;
                             Ok(sock)
                         }),
                     ),
