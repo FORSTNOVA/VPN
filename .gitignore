@@ -2,6 +2,10 @@
 .tools/
 .stage/
 dist/
+/backend-rust/engine/target/
+/backend-rust/host/target/
+__pycache__/
+/outputs/
 
 # Cloned reference repo
 clash-verge-rev/
