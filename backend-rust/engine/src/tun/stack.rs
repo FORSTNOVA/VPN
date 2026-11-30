@@ -234,8 +234,8 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
                     .and_then(|pool| pool.lookup(flow.dst.ip()))
             });
             let target = destination.map_or_else(
-                || flow.dst.to_string(),
-                |h| format!("{h}:{}", flow.dst.port()),
+                || TargetAddr::Ip(flow.dst),
+                |h| TargetAddr::domain(h, flow.dst.port()),
             );
             let meter =
                 crate::traffic::Meter::open(router, flow.src, flow.dst, false, target, &action)?;

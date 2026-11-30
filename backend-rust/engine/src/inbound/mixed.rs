@@ -255,7 +255,12 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
         )
         .await;
     let routed = match result {
-        Ok(RouteResult::Connected { stream, .. }) => Ok(stream),
+        Ok(RouteResult::Connected { stream, action }) => {
+            let meter = crate::traffic::Meter::open(
+                router, src, client.local_addr()?, false, req.target, &action,
+            )?;
+            Ok(crate::traffic::MeteredStream(stream, meter))
+        }
         Ok(RouteResult::Reject) => Err((
             2,
             "403 Forbidden",

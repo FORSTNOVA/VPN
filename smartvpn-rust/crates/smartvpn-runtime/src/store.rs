@@ -255,7 +255,7 @@ impl Store {
         self.validate_hops(&p.hops)?;
         ensure!(p.sessions.keys().all(|n| p.hops.contains(n) || p.backups.values().flatten().any(|b| b == n)), "session option outside chain");
         crate::config::apply_sessions(&mut self.configs()?, &p.sessions)?;
-        crate::config::compile_chain(&self.configs()?, &p.hops, &p.backups, crate::config::ROUTE_PREFIX)?;
+        crate::config::compile_chain(&self.dir, &self.configs()?, &p.hops, &p.backups, crate::config::ROUTE_PREFIX)?;
         let chain = self.chain()?;
         let tx = self
             .db

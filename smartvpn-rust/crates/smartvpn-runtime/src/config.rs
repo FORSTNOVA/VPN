@@ -229,6 +229,7 @@ pub(crate) fn apply_sessions(catalog: &mut [Value], sessions: &Sessions) -> Resu
 }
 
 pub(crate) fn compile_chain(
+    dir: &std::path::Path,
     catalog: &[Value],
     hops: &[String],
     backups: &Backups,
@@ -284,10 +285,13 @@ pub(crate) fn compile_chain(
                 !catalog.iter().any(|p| p["name"] == alias),
                 "chain group collision"
             );
+            let health_url = crate::checks::endpoint(
+                dir, "hop-health-target.txt", "https://www.gstatic.com/generate_204",
+            )?;
             #[cfg(feature = "smartvpn-engine")]
-            generated.push(json!({"name":alias,"type":"ordered-failover","proxies":members,"url":"https://www.gstatic.com/generate_204","hop-timeout":timeout}));
+            generated.push(json!({"name":alias,"type":"ordered-failover","proxies":members,"url":health_url,"hop-timeout":timeout}));
             #[cfg(feature = "clash-kernel")]
-            generated.push(json!({"name":alias,"type":"fallback","proxies":members,"url":"https://www.gstatic.com/generate_204","interval":0,"lazy":true,"hop-attempt-seconds":timeout}));
+            generated.push(json!({"name":alias,"type":"fallback","proxies":members,"url":health_url,"interval":0,"lazy":true,"hop-attempt-seconds":timeout}));
             alias
         });
         timeout += 8 * candidates;

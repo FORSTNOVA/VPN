@@ -145,6 +145,8 @@ pub trait ProcessResolver: Send + Sync {
         Ok(self.resolve(src, dst, is_udp))
     }
 }
+pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send + Sync>;
+
 pub struct Router {
     pub traffic: Arc<crate::traffic::Traffic>,
     pub(crate) block_stun: bool,
@@ -154,6 +156,7 @@ pub struct Router {
     pub outbounds: HashMap<String, Dialer>,
     pub fake_ip_pool: Option<Arc<FakeIpPool>>,
     pub process_resolver: Option<Arc<dyn ProcessResolver>>,
+    pub country_lookup: Option<CountryLookup>,
 }
 
 pub enum RouteResult {
@@ -174,6 +177,7 @@ impl Router {
             outbounds,
             fake_ip_pool: None,
             process_resolver: None,
+            country_lookup: None,
         }
     }
     pub async fn dial_tcp(
@@ -222,6 +226,7 @@ impl Router {
             outbounds: self.outbounds.clone(),
             fake_ip_pool: self.fake_ip_pool.clone(),
             process_resolver: self.process_resolver.clone(),
+            country_lookup: self.country_lookup.clone(),
         }
     }
 
@@ -392,7 +397,11 @@ impl Router {
         let candidate = !is_udp
             && !self.rules.china.is_empty()
             && real_ip.map_or(host.is_some(), |ip| self.rules.china.contains(ip));
-        let mut selected = self.rules.match_rule(&ctx, candidate);
+        let country = match (real_ip, &self.country_lookup) {
+            (Some(ip), Some(lookup)) => lookup(ip.to_canonical())?,
+            _ => None,
+        };
+        let mut selected = self.rules.match_rule(&ctx, candidate, country.as_deref());
         let mut direct_addr = None;
         if let Some((crate::rule::Rule::China, _)) = selected {
             let addr = match real_ip {
@@ -408,7 +417,7 @@ impl Router {
             if self.rules.china.contains(addr.ip()) {
                 direct_addr = Some(addr);
             } else {
-                selected = self.rules.match_rule(&ctx, false);
+                selected = self.rules.match_rule(&ctx, false, country.as_deref());
             }
         }
         let action = selected.map(|(_, a)| a).ok_or_else(|| {

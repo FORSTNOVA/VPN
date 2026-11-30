@@ -7,7 +7,7 @@ use smartvpn_engine::{
     },
     inbound::MixedServer,
     process_win::WindowsProcessResolver,
-    router::Router,
+    router::{build_dialer, NodeSpec, Router},
     tun::{wintun_win::WintunDevice, TunStack},
 };
 use smartvpn_runtime::{
@@ -61,6 +61,7 @@ fn runtime() -> Result<Tokio> {
         .build()?)
 }
 struct Kernel {
+    state: Arc<Control>,
     controller: Controller,
     mixed: u16,
     rt: Tokio,
@@ -176,6 +177,8 @@ fn with_mixed<T>(nodes: &[Value], f: impl FnOnce(u16) -> Result<T>) -> Result<T>
     r
 }
 struct Control {
+    session_id: String,
+    retired_bytes: Mutex<(u64, u64)>,
     cfg: Value,
     selection: Arc<Selection>,
     router: Arc<Router>,
@@ -197,28 +200,54 @@ impl Control {
         let (first, unified) = smartvpn_engine::probe_latency_pair(dialer, dest, timeout).await?;
         Ok(json!({"delay":unified,"overall":first}))
     }
-    fn request(&self, req: &mut tiny_http::Request) -> Result<Value> {
+    fn connections(&self, record: Option<&mut dyn FnMut(&Value) -> Result<()>>) -> Result<Value> {
+        let mut retired = self.retired_bytes.lock().unwrap();
+        let (mut up, mut down) = *retired;
+        let mut closed_bytes = (0, 0);
+        let mut completed = Vec::new();
+        let mut rows = Vec::new();
+        for flow in self.router.traffic.snapshot() {
+            let closed = flow.closed.load(Ordering::Acquire);
+            let u = flow.upload.load(Ordering::Relaxed);
+            let d = flow.download.load(Ordering::Relaxed);
+            up += u;
+            down += d;
+            if closed {
+                completed.push(flow.id);
+                closed_bytes.0 += u;
+                closed_bytes.1 += d;
+            }
+            if !closed || record.is_some() {
+                let ip = match &flow.target {
+                    TargetAddr::Ip(addr) => Some(addr.ip()),
+                    TargetAddr::Domain(_, _) => None,
+                };
+                rows.push(json!({
+                    "id": format!("{}:{}", self.session_id, flow.id),
+                    "metadata": {"network":flow.network, "sourceIP":flow.source.ip(), "destinationIP":ip,
+                        "sourcePort":flow.source.port().to_string(), "destinationPort":flow.target.port().to_string(),
+                        "host":flow.target.host(), "process":flow.app, "processPath":flow.app},
+                    "upload":u, "download":d, "chains":[flow.route], "rule":flow.route
+                }));
+            }
+        }
+        let doc = json!({"connections":rows, "uploadTotal":up, "downloadTotal":down});
+        if let Some(record) = record {
+            record(&doc)?;
+            self.router.traffic.acknowledge(&completed);
+            retired.0 += closed_bytes.0;
+            retired.1 += closed_bytes.1;
+        }
+        Ok(doc)
+    }
+    fn request(&self, req: &mut tiny_http::Request) -> Result<(u16, Value)> {
         let url = url::Url::parse(&format!("http://localhost{}", req.url()))?;
         let path = url.path();
         if path == "/version" {
-            return Ok(json!({"version":smartvpn_runtime::VERSION,"kernel":"smartvpn-engine"}));
+            return Ok((200, json!({"version":smartvpn_runtime::VERSION,"kernel":"smartvpn-engine"})));
         }
         if path == "/connections" {
-            let mut entries = Vec::new();
-            let mut completed = Vec::new();
-            let (mut up, mut down) = (0, 0);
-            for f in self.router.traffic.snapshot() {
-                let u = f.upload.load(Ordering::Relaxed);
-                let d = f.download.load(Ordering::Relaxed);
-                up += u;
-                down += d;
-                entries.push(json!({"id":f.id.to_string(),"metadata":{"network":f.network,"sourceIP":f.source.ip(),"destinationIP":f.destination.ip(),"sourcePort":f.source.port(),"destinationPort":f.destination.port(),"host":f.target,"processPath":f.app},"upload":u,"download":d,"chains":[f.route],"rule":f.route}));
-                if f.closed.load(Ordering::Acquire) {
-                    completed.push(f.id);
-                }
-            }
-            self.router.traffic.acknowledge(&completed);
-            return Ok(json!({"connections":entries,"uploadTotal":up,"downloadTotal":down}));
+            return Ok((200, self.connections(None)?));
         }
         if path == "/proxies" {
             let mut records = serde_json::Map::new();
@@ -234,7 +263,7 @@ impl Control {
             for name in ["DIRECT", "REJECT"] {
                 records.insert(name.to_owned(), self.describe(name)?);
             }
-            return Ok(json!({"proxies":records}));
+            return Ok((200, json!({"proxies":records})));
         }
         let name = path
             .strip_prefix("/proxies/")
@@ -248,8 +277,9 @@ impl Control {
                 "unknown selectable node {n}"
             );
             *self.selection.active.write().unwrap() = n.into();
+            return Ok((202, json!({"message":format!("selected proxy {n} for SmartVPN")})));
         }
-        self.describe(&name)
+        Ok((200, self.describe(&name)?))
     }
     fn describe(&self, name: &str) -> Result<Value> {
         if let Some(g) = self.cfg["proxy-groups"]
@@ -287,31 +317,30 @@ impl TunnelDataPlane for Windows {
             build_router_from_clash_yaml(&cfg.to_string(), Some(Arc::new(WindowsProcessResolver)))?
                 .router;
         let r = Arc::get_mut(&mut router).context("shared router before startup")?;
+        if r.rules.needs_country_lookup() {
+            let reader = maxminddb::Reader::open_readfile(req.directory.join("Country.mmdb"))?;
+            r.country_lookup = Some(Arc::new(move |ip| {
+                let record = reader.lookup(ip).map_err(io::Error::other)?
+                    .decode::<maxminddb::geoip2::Country>().map_err(io::Error::other)?;
+                Ok(record.and_then(|r| r.country.iso_code.map(str::to_owned)))
+            }));
+        }
         let group = cfg["proxy-groups"]
             .as_array()
             .unwrap()
             .iter()
             .find(|g| g["name"] == "SmartVPN")
             .context("missing SmartVPN group")?;
+        for (name, spec) in [("DIRECT", NodeSpec::Direct), ("REJECT", NodeSpec::Reject)] {
+            r.outbounds.insert(name.into(), build_dialer(&spec)?);
+        }
         let mut members = HashMap::new();
         for n in group["proxies"]
             .as_array()
             .context("missing group members")?
         {
             let n = n.as_str().context("invalid group member")?;
-            let dialer = match n {
-                "DIRECT" => smartvpn_engine::router::build_dialer(
-                    &smartvpn_engine::router::NodeSpec::Direct,
-                )?,
-                "REJECT" => smartvpn_engine::router::build_dialer(
-                    &smartvpn_engine::router::NodeSpec::Reject,
-                )?,
-                _ => r
-                    .outbounds
-                    .get(n)
-                    .with_context(|| format!("unsupported node {n}"))?
-                    .clone(),
-            };
+            let dialer = r.outbounds.get(n).with_context(|| format!("unsupported node {n}"))?.clone();
             members.insert(n.to_owned(), dialer);
         }
         let active = group["proxies"][0]
@@ -366,11 +395,14 @@ impl TunnelDataPlane for Windows {
         else{listener.serve().await}
     });
         let ctl = Arc::new(Control {
+            session_id: smartvpn_runtime::token()?,
+            retired_bytes: Mutex::default(),
             cfg,
             router,
             selection,
             rt: rt.handle().clone(),
         });
+        let state = ctl.clone();
         let api = server.clone();
         let bearer = format!("Bearer {secret}");
         let control = thread::spawn(move || -> Result<()> {
@@ -395,7 +427,7 @@ impl TunnelDataPlane for Windows {
                 }
                 let (status, body) = if authorized {
                     match ctl.request(&mut req) {
-                        Ok(v) => (200, v),
+                        Ok(response) => response,
                         Err(e) => (400, json!({"message":format!("{e:#}")})),
                     }
                 } else {
@@ -408,6 +440,7 @@ impl TunnelDataPlane for Windows {
             Ok(())
         });
         self.kernel = Some(Kernel {
+            state,
             controller: Controller { port, secret },
             mixed,
             rt,
@@ -432,6 +465,10 @@ impl TunnelDataPlane for Windows {
     }
     fn disconnect(&mut self) -> Result<()> {
         drop(self.kernel.take());
+        Ok(())
+    }
+    fn sample_connections(&self, record: &mut dyn FnMut(&Value) -> Result<()>) -> Result<()> {
+        self.kernel.as_ref().context("disconnected")?.state.connections(Some(record))?;
         Ok(())
     }
     fn controller(&self) -> Result<&Controller> {

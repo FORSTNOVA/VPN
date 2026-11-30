@@ -70,6 +70,9 @@ pub trait TunnelDataPlane: Send {
     fn connections(&self) -> Result<Value> {
         self.controller()?.json("/connections")
     }
+    fn sample_connections(&self, record: &mut dyn FnMut(&Value) -> Result<()>) -> Result<()> {
+        record(&self.connections()?)
+    }
     fn region(&self, _nodes: Vec<Value>) -> Result<Value> {
         anyhow::bail!("region probe unavailable")
     }
@@ -213,7 +216,7 @@ impl Runtime {
                         let mut plane = sampling_plane.lock().unwrap();
                         let result = (|| -> Result<()> {
                             if plane.status()?.connected {
-                                history::record(&mut db, &plane.connections()?)?;
+                                plane.sample_connections(&mut |doc| history::record(&mut db, doc))?;
                             }
                             Ok(())
                         })();
@@ -458,7 +461,7 @@ fn prepare_probe<P: TunnelDataPlane>(
     let chain = if backups.is_empty() {
         config::chain_nodes(catalog, &hops)?
     } else {
-        config::compile_chain(&catalog, &hops, &backups, config::ROUTE_PREFIX)?
+        config::compile_chain(&store.dir, &catalog, &hops, &backups, config::ROUTE_PREFIX)?
     };
     if req.url().split('?').next() == Some("/api/nodes/ip") {
         ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
@@ -528,7 +531,7 @@ fn check_chain_region(
         let nodes = if backups.is_empty() {
             config::chain_nodes(catalog.clone(), &hops)?
         } else {
-            config::compile_chain(&catalog, &hops, &backups, "SmartVPN-Region")?
+            config::compile_chain(&store.dir, &catalog, &hops, &backups, "SmartVPN-Region")?
         };
         ensure!(
             plane.region(nodes)?["country"] == country,
@@ -1223,6 +1226,7 @@ fn route<P: TunnelDataPlane>(
                         let mut catalog = nodes.clone();
                         config::apply_sessions(&mut catalog, &store.profile_sessions(&id)?)?;
                         let members = config::compile_chain(
+                            &store.dir,
                             &catalog,
                             &hops,
                             &backups,
@@ -1269,7 +1273,7 @@ fn route<P: TunnelDataPlane>(
                     nodes = if backups.is_empty() && sessions.is_empty() {
                         config::chain_nodes(nodes, &hops)?
                     } else {
-                        config::compile_chain(&nodes, &hops, &backups, config::ROUTE_PREFIX)?
+                        config::compile_chain(&store.dir, &nodes, &hops, &backups, config::ROUTE_PREFIX)?
                     };
                     choices = vec![nodes.last().unwrap()["name"].as_str().unwrap().to_owned()];
                 } else if let Some(name) = selected.as_deref() {

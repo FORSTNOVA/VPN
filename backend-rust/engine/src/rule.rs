@@ -10,6 +10,7 @@ pub enum Rule {
     #[cfg(windows)]
     ProcessPath(String),
     China,
+    CountryNoResolve(String),
     Match,
 }
 
@@ -78,6 +79,7 @@ impl RuleSet {
                     }
                     ["GEOIP", "CN", _] if !china.is_empty() => {}
                     ["GEOIP", "LAN", ..] => return Err(invalid()),
+                    ["GEOIP", code, _, "no-resolve"] if code.len() == 2 => {}
                     #[cfg(windows)]
                     ["PROCESS-PATH", ..] => {}
                     ["MATCH" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME"
@@ -90,6 +92,9 @@ impl RuleSet {
             }
             let (rule, tag) = match parts.as_slice() {
                 ["GEOIP", "CN", tag] => (Rule::China, tag),
+                ["GEOIP", code, tag, "no-resolve"] if code.len() == 2 => {
+                    (Rule::CountryNoResolve(code.to_ascii_uppercase()), tag)
+                }
                 ["MATCH", tag] => (Rule::Match, tag),
                 ["DOMAIN", v, tag] => (Rule::Domain(v.to_ascii_lowercase()), tag),
                 ["DOMAIN-SUFFIX", v, tag] => (Rule::DomainSuffix(v.to_ascii_lowercase()), tag),
@@ -131,6 +136,10 @@ impl RuleSet {
         self.rules.iter().any(|(r, _)| matches!(r, Rule::ProcessPath(_)))
     }
 
+    pub fn needs_country_lookup(&self) -> bool {
+        self.rules.iter().any(|(rule, _)| matches!(rule, Rule::CountryNoResolve(_)))
+    }
+
     pub(crate) fn needs_process_name(&self) -> bool {
         self.rules
             .iter()
@@ -155,7 +164,7 @@ impl RuleSet {
     }
 
     pub fn evaluate(&self, ctx: &RuleContext<'_>) -> Option<&RuleAction> {
-        self.match_rule(ctx, ctx.ip.is_some_and(|ip| self.china.contains(ip)))
+        self.match_rule(ctx, ctx.ip.is_some_and(|ip| self.china.contains(ip)), None)
             .map(|(_, action)| action)
     }
 
@@ -163,6 +172,7 @@ impl RuleSet {
         &self,
         ctx: &RuleContext<'_>,
         china_matches: bool,
+        country: Option<&str>,
     ) -> Option<&(Rule, RuleAction)> {
         let domain = ctx.domain.map(str::to_ascii_lowercase);
         self.rules.iter().find(|(rule, _)| match rule {
@@ -185,6 +195,7 @@ impl RuleSet {
             Rule::ProcessPath(v) => ctx.process_name.is_some_and(|p| p.eq_ignore_ascii_case(v)),
             Rule::ProcessName(v) => ctx.process_name.is_some_and(|p| process_matches(p, v)),
             Rule::China => china_matches,
+            Rule::CountryNoResolve(code) => country == Some(code.as_str()),
             Rule::Match => true,
         })
     }

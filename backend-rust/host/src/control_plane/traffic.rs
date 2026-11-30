@@ -59,7 +59,7 @@ impl Monitor {
                 connection_key: format!("{}:{}", session.key, row.id),
                 app_key: format!("app:{app}"),
                 app: app.into(),
-                target: row.target.clone(),
+                target: row.target.to_string(),
                 network: row.network.into(),
                 chain: row.route.clone(),
                 upload: u as i64,
@@ -70,7 +70,7 @@ impl Monitor {
                 closed_up += u;
                 closed_down += d;
             } else {
-                rows.push(json!({"process":app,"target":row.target,"network":row.network,"type":"Tun","chain":row.route,"upload":u,"download":d,"durationMs":row.started.elapsed().as_millis()}));
+                rows.push(json!({"process":app,"target":row.target.to_string(),"network":row.network,"type":"Tun","chain":row.route,"upload":u,"download":d,"durationMs":row.started.elapsed().as_millis()}));
             }
         }
         let now = chrono::Local::now();

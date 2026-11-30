@@ -5822,6 +5822,7 @@ name = "smartvpn-native-windows"
 version = "0.4.0-alpha.21"
 dependencies = [
  "anyhow",
+ "maxminddb",
  "percent-encoding",
  "serde_json",
  "serde_yaml_ng",

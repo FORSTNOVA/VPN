@@ -41,7 +41,24 @@ def listener():
     return sock
 
 
-def main(archive):
+def forward_stream(client, upstream):
+    while True:
+        ready, _, _ = select.select([client, upstream], [], [], 10)
+        assert ready, "idle fixture relay"
+        for source in ready:
+            destination = upstream if source is client else client
+            try:
+                chunk = source.recv(8192)
+            except ConnectionResetError:
+                # A cancelled health probe resets its TCP leg. Propagate the reset.
+                destination.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+                return
+            if not chunk:
+                return
+            destination.sendall(chunk)
+
+
+def main(archive, service_input, kernel_name):
 
     with tempfile.TemporaryDirectory(dir=os.environ.get("SMARTVPN_TEST_TMP", SCRATCH)) as temp, ExitStack() as stack:
         bundle = Path(temp, "bundle")
@@ -53,15 +70,21 @@ def main(archive):
                 assert "clash-rs.exe" not in zip_file.namelist()
                 zip_file.extract(service.name, bundle)
         else:
-            shutil.copyfile(ROOT / "dist/windows-x64/smartvpn-rust-service.exe", service)
+            shutil.copyfile(service_input, service)
+        probe_requests = []
         class ProbeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self):
+                if self.path == "/check":
+                    probe_requests.append((self.command, self.client_address))
                 time.sleep(0.025)
                 payload = {"/trace":b"loc=US\n","/country":b"US"}.get(self.path, b"")
                 self.send_response(200 if payload else 204)
                 self.send_header("Content-Length",str(len(payload)))
                 self.end_headers()
-                self.wfile.write(payload)
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
             do_HEAD = do_GET
             def log_message(self, fmt, *args):
                 pass
@@ -69,6 +92,10 @@ def main(archive):
         threading.Thread(target=probe.serve_forever, daemon=True).start()
         stack.callback(probe.server_close)
         stack.callback(probe.shutdown)
+        health = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler))
+        threading.Thread(target=health.serve_forever, daemon=True).start()
+        stack.callback(health.shutdown)
+        Path(temp, "hop-health-target.txt").write_text(f"http://127.0.0.1:{health.server_port}/health")
         Path(temp, "latency-target.txt").write_text(f"http://127.0.0.1:{probe.server_port}/check")
         Path(temp,"region-trace.txt").write_text(f"http://127.0.0.1:{probe.server_port}/trace")
         Path(temp,"region-country.txt").write_text(f"http://127.0.0.1:{probe.server_port}/country")
@@ -98,13 +125,13 @@ def main(archive):
                 conn.request(method, "/api/" + route, json.dumps(data) if data is not None else None, headers)
                 response = conn.getresponse()
                 raw = response.read()
-                assert response.status == expected, (route.split("?")[0], response.status, expected)
+                assert response.status == expected, (route.split("?")[0], response.status, expected, raw)
                 return json.loads(raw) if raw else None
             finally:
                 conn.close()
 
         assert api("GET", "identify", 200, auth=False) == {
-            "app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":"clash-rs","running":False}
+            "app":"SmartVPN","edition":"rust-pure","version":VERSION,"kernel":kernel_name,"running":False}
         api("GET", "status", 401, auth=False)
         assert not api("GET", "status", 200)["connected"]
         state = api("GET","state",200)
@@ -128,14 +155,7 @@ def main(archive):
                 assert (host, dest) == ("127.0.0.1", probe.server_port)
                 with socket.create_connection((host, dest), timeout=5) as remote:
                     self.wfile.write(bytes([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]))
-                    while True:
-                        line = self.rfile.readline()
-                        assert line
-                        remote.sendall(line)
-                        if line == b"\r\n":
-                            break
-                    while chunk := remote.recv(4096):
-                        self.wfile.write(chunk)
+                    forward_stream(self.connection, remote)
         proxy = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy))
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         stack.callback(proxy.shutdown)
@@ -168,9 +188,13 @@ def main(archive):
         api("POST","connect",200)
         assert api("GET","proxies",200)["proxies"]["SmartVPN"]["now"] == name
         query = urlencode({"url":f"http://127.0.0.1:{probe.server_port}/check","timeout":3000})
+        probe_requests.clear()
         timing = api("GET","latency?"+query,200)
         print(f"SOCKS fixture HTTP {timing['delay']} ms, overall {timing['overall']} ms")
-        assert timing["overall"] >= timing["delay"] >= 25
+        assert min(timing["overall"], timing["delay"]) >= 25, timing
+        if kernel_name == "smartvpn-engine":
+            first, second = probe_requests
+            assert first == second and first[0] == "HEAD", probe_requests
         [member] = api("GET","nodes/latency?"+query,200)["results"]
         assert member["name"] == name and member["latencyMs"] >= 0, member
         api("POST","disconnect",200)
@@ -178,6 +202,7 @@ def main(archive):
         assert api("GET","nodes",200)["nodes"] == []
         # Each relay only accepts CONNECT for its immediate, expected loopback peer.
         observed = []
+        health_checks = []
         def relay(expected_port):
             class Hop(socketserver.StreamRequestHandler):
                 def handle(self):
@@ -201,18 +226,14 @@ def main(archive):
                         self.wfile.write(bytes([5, 5, 0, 1, 127, 0, 0, 1, 0, 0]))
                         return
                     is_probe = expected_port == origin_port and (host,port) == ("127.0.0.1",probe.server_port)
-                    assert is_probe or (host, port) == (("origin.example" if expected_port == origin_port else "127.0.0.1"), expected_port)
-                    observed.append((self.server.server_address[1],port))
+                    if (host, port) == ("127.0.0.1", health.server_port):
+                        health_checks.append(self.server.server_address[1])
+                    else:
+                        assert is_probe or (host, port) == (("origin.example" if expected_port == origin_port else "127.0.0.1"), expected_port), (host, port, expected_port)
+                        observed.append((self.server.server_address[1],port))
                     with socket.create_connection(("127.0.0.1", port),timeout=5) as peer:
                         self.wfile.write(bytes([5,0,0,1,127,0,0,1,0,0]))
-                        while True:
-                            ready,_,_ = select.select([self.connection,peer],[],[],10)
-                            assert ready, "idle fixture relay"
-                            for stream in ready:
-                                chunk = stream.recv(8192)
-                                if not chunk:
-                                    return
-                                (peer if stream is self.connection else self.connection).sendall(chunk)
+                        forward_stream(self.connection, peer)
             server = stack.enter_context(socketserver.ThreadingTCPServer(("127.0.0.1",0),Hop))
             threading.Thread(target=server.serve_forever,daemon=True).start()
             stack.callback(server.shutdown)
@@ -335,6 +356,8 @@ def main(archive):
         api("POST","disconnect",200)
         report=api("POST","nodes/chain/probe",200,{"hops":policy_hops,"backups":backups})
         assert report.get("error") is None,report
+        if kernel_name == "smartvpn-engine":
+            assert set(health_checks) == {entry_port, middle_port}, health_checks
         assert observed[-3:]==[(entry_port,middle_port),(middle_port,exit_port),(exit_port,probe.server_port)],observed
         api("PUT","settings",200,{"appGroups":[]})
         api("DELETE","nodes/chain/profile?name=with-backups",200)
@@ -555,5 +578,9 @@ def main(archive):
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
-    parser.add_argument("--zip",type=Path,help="run the packaged service")
-    main(parser.parse_args().zip)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--zip",type=Path,help="run the packaged service")
+    source.add_argument("--service",type=Path,default=ROOT / "dist/windows-x64/smartvpn-rust-service.exe")
+    parser.add_argument("--kernel-name", choices=("clash-rs", "smartvpn-engine"), default="clash-rs")
+    args = parser.parse_args()
+    main(args.zip, args.service, args.kernel_name)

@@ -1,4 +1,4 @@
-use crate::{dialer::BoxedStream, router::Router, rule::RuleAction};
+use crate::{dialer::{BoxedStream, TargetAddr}, router::Router, rule::RuleAction};
 use std::{
     collections::BTreeMap,
     io,
@@ -16,9 +16,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub struct FlowCounters {
     pub id: u64,
     pub app: Option<String>,
-    pub target: String,
+    pub target: TargetAddr,
     pub source: SocketAddr,
-    pub destination: SocketAddr,
     pub network: &'static str,
     pub route: String,
     pub started: Instant,
@@ -55,7 +54,7 @@ impl Meter {
         src: SocketAddr,
         dst: SocketAddr,
         udp: bool,
-        target: String,
+        target: TargetAddr,
         action: &RuleAction,
     ) -> io::Result<Self> {
         if !router.traffic.enabled.load(Relaxed) {
@@ -71,7 +70,6 @@ impl Meter {
             app,
             target,
             source: src,
-            destination: dst,
             network: if udp { "udp" } else { "tcp" },
             route: match action {
                 RuleAction::Direct => "DIRECT".into(),

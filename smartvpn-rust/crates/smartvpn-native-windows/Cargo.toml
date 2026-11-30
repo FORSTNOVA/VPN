@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+maxminddb = "0.32"
 anyhow.workspace = true
 serde_json.workspace = true
 smartvpn-runtime = { path = "../smartvpn-runtime", default-features = false, features = ["smartvpn-engine"] }

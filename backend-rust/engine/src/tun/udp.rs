@@ -157,7 +157,7 @@ pub(super) async fn run(
         }
     };
     let meter =
-        crate::traffic::Meter::open(router, flow.src, flow.dst, true, target.to_string(), action)?;
+        crate::traffic::Meter::open(router, flow.src, flow.dst, true, target.clone(), action)?;
     let mut buf = vec![0; 65535];
     loop {
         tokio::select! {
