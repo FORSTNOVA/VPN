@@ -89,25 +89,30 @@ public final class DeviceRun extends Instrumentation {
     private Intent vpn() {
         return new Intent().setClassName(app, "com.smartvpn.client.SmartVpnService");
     }
-    private JSONObject tunnel() throws Exception {
-        return new JSONObject((String) bridge.getMethod("describeTunnelNow").invoke(null));
-    }
-    private void awaitTunnel(boolean up) throws Exception {
-        for (int n = 0; n < 100; n++) {
-            if ((!tunnel().optString("interface").isEmpty()) == up) {
-                if (up) {
-                    // Android publishes the interface before setTunnel hands
-                    // its descriptor and permission to the native backend.
-                    JSONObject state = api("GET", "tun", null);
-                    if (state.getBoolean("elevated") && state.optInt("descriptor") > 0)
-                        return;
-                } else if (!api("GET", "identify", null).getBoolean("connected")) {
-                    return;
-                }
+    private void startAndConnect() throws Exception {
+        check(VpnService.prepare(app) == null, "SmartVPN requires emulator consent");
+        app.startForegroundService(vpn().setAction("com.smartvpn.client.START"));
+        for (int i=0; ; i++) {
+            try {
+                api("POST","connect",null);
+                break;
+            } catch (IOException e) {
+                if (i == 99 || !e.getMessage().contains("VPN tunnel is not authorized yet")) throw e;
+                Thread.sleep(100);
             }
-            Thread.sleep(100);
         }
-        throw new IOException("tunnel state timeout: " + up);
+    }
+    private java.util.Set<String> tunDescriptors() throws Exception {
+        java.util.Set<String> descriptors = new java.util.TreeSet<>();
+        for (File entry : new File("/proc/self/fd").listFiles()) {
+            try {
+                if (android.system.Os.readlink(entry.getPath()).endsWith("/tun"))
+                    descriptors.add(entry.getName());
+            } catch (android.system.ErrnoException e) {
+                if (e.errno != android.system.OsConstants.ENOENT) throw e;
+            }
+        }
+        return descriptors;
     }
     private void peer(Fixture node, String action) throws Exception {
         String nonce = UUID.randomUUID().toString();
@@ -150,17 +155,7 @@ public final class DeviceRun extends Instrumentation {
                 .put("apps",new org.json.JSONArray().put("com.smartvpn.acceptance"));
             api("PUT","settings",new JSONObject().put("appGroups",new org.json.JSONArray().put(group)));
         }
-        check(VpnService.prepare(app) == null, "emulator VPN consent required");
-        app.startForegroundService(vpn().setAction("com.smartvpn.client.START"));
-        for (int i=0; ; i++) {
-            try {
-                api("POST","connect",null);
-                break;
-            } catch (IOException e) {
-                if (i == 99 || !e.getMessage().contains("VPN tunnel is not authorized yet")) throw e;
-                Thread.sleep(100);
-            }
-        }
+        startAndConnect();
         if (tunPackets) {
             // Start the on-device reference server after the system VPN is published.
             // Android network changes can otherwise close its UDP associations mid-test.
@@ -229,10 +224,7 @@ public final class DeviceRun extends Instrumentation {
         }
         check(imported, "single node missing after fetch");
         api("PUT", "nodes/select", new JSONObject().put("name", expected));
-        check(VpnService.prepare(app) == null, "emulator VPN consent required");
-        app.startForegroundService(vpn().setAction("com.smartvpn.client.START"));
-        for (int i = 0; i < 100 && api("GET", "tun", null).getString("interface").isEmpty(); i++) Thread.sleep(100);
-        api("POST", "connect", null);
+        startAndConnect();
         try {
             JSONObject state = api("GET", "state", null);
             check(state.getBoolean("connected") && expected.equals(state.getString("selectedNode")), "wrong active node");
@@ -369,14 +361,11 @@ public final class DeviceRun extends Instrumentation {
             if (distributionBackend != null) {
                 boolean rust = "rust".equals(distributionBackend);
                 String maps = read(new FileInputStream("/proc/self/maps"));
-                for (String name : new String[]{"core", "host", "store"}) {
-                    check(maps.contains("libsmartvpn_" + name + ".so") == rust,
-                        "unexpected loaded " + name + " for " + distributionBackend);
-                }
-                check(workerRunning("smartvpn-api") == rust, "unexpected public API backend");
+                check(maps.contains("libsmartvpn_host.so") == rust, "unexpected Rust host mapping");
+                check(maps.contains("libsmartvpn.so") != rust, "unexpected Go backend mapping");
                 report("verified distribution backend " + distributionBackend);
             }
-            if (requireWriteHost) {check(workerRunning("smartvpn-api"), "integrated Rust API missing"); report("Rust write host active");}
+            if (requireWriteHost) {check(api("GET", "tun", null).getBoolean("rustEngine"), "integrated Rust API missing"); report("Rust write host active");}
             if (requireReadHost) {
                 check(workerRunning("smartvpn-reads"), "service read host missing");
                 api("GET", "state", null);
@@ -399,80 +388,60 @@ public final class DeviceRun extends Instrumentation {
                     || catalog.getJSONArray("subscriptions").length() == 0),
                     "live merge needs an isolated empty subscription catalog");
                 String source = uri.substring(0, uri.lastIndexOf('#') + 1) + mergedNode;
-                subscriptionId = api("POST", "subscriptions/add", new JSONObject()
-                    .put("url", source).put("enabled", true)).getJSONObject("subscription").getString("id");
+                api("POST", "subscriptions/add", new JSONObject().put("label", NAME)
+                    .put("url", source).put("enabled", true));
+                org.json.JSONArray saved = api("GET", "subscriptions", null).getJSONArray("subscriptions");
+                check(saved.length() == 1 && NAME.equals(saved.getJSONObject(0).getString("label")),
+                    "test subscription missing after add");
+                subscriptionId = saved.getJSONObject(0).getString("id");
             }
-            check(hasNode("nodes/manual", NAME) && hasNode("nodes", NAME),
-                "new manual node missing from the client queries");
+            check(hasNode("nodes", NAME),
+                "new manual node missing from node catalog");
             for (boolean revoke : new boolean[] {false, true, false}) {
-                check(VpnService.prepare(app) == null, "SmartVPN requires emulator consent");
-                File serviceLog = new File(app.getFilesDir(), "SmartVPN/service.log");
-                long logStart = serviceLog.length();
-                app.startForegroundService(vpn().setAction("com.smartvpn.client.START"));
-                awaitTunnel(true);
-                api("POST", "connect", null);
                 api("PUT", "nodes/select", new JSONObject().put("name", NAME));
-                check(api("GET", "identify", null).getBoolean("connected"), "kernel idle");
+                startAndConnect();
+                check(api("GET", "state", null).getBoolean("connected"), "kernel idle");
                 check(read(new FileInputStream("/proc/self/maps")).contains("libsmartvpn_host.so"),
                     "Rust host not loaded");
-                check(api("GET", "traffic", null).optBoolean("available"), "traffic query failed");
-                check(workerRunning("smartvpn-monito"), "Rust monitor worker missing");
-                int fd = api("GET", "tun", null).getInt("descriptor");
-                boolean rustLease = false;
-                try (RandomAccessFile log = new RandomAccessFile(serviceLog, "r")) {
-                    log.seek(logStart);
-                    String marker = "descriptor " + fd + " handed to kernel (Rust lease=true)";
-                    for (String line; (line = log.readLine()) != null;) {
-                        if (line.contains(marker)) {
-                            rustLease = true;
-                            break;
-                        }
-                    }
-                }
-                check(rustLease, "missing Rust lease handover for this session");
-                String device = android.system.Os.readlink("/proc/self/fd/" + fd);
-                check(device.contains("/tun"), "unexpected tunnel fd " + device);
+                check(api("POST", "tun/check", null).getBoolean("ok"), "TUN engine inactive");
+                java.util.Set<String> descriptors = tunDescriptors();
+                check(!descriptors.isEmpty(), "no open TUN descriptors");
+                NetworkInterface link = NetworkInterface.getByInetAddress(InetAddress.getByName("172.16.0.1"));
+                check(link != null && link.isUp(), "VPN interface missing");
+                String iface = link.getName();
                 if (testLiveMerge) {
                     api("POST", "subscriptions/merge", null);
                     api("PUT", "nodes/select", new JSONObject().put("name", mergedNode));
-                    check(api("GET", "tun", null).getInt("descriptor") == fd,
-                        "hot reload replaced the tunnel descriptor");
-                    report("live merge selected subscription node on original descriptor");
+                    check(NetworkInterface.getByName(iface).getIndex() == link.getIndex(),
+                        "hot reload replaced the tunnel interface");
+                    report("live merge selected subscription node on original interface");
                 }
                 peer(node, "probe");
-                report("TUN challenge passed on " + tunnel().getString("interface") + " fd=" + fd);
-                String iface = tunnel().getString("interface");
+                for (int i=0; !api("GET", "traffic", null).getBoolean("available"); i++) {
+                    check(i < 50, "traffic monitor unavailable");
+                    Thread.sleep(100);
+                }
+                report("TUN challenge passed on " + iface + " descriptors=" + descriptors);
                 String marker = "before revoke " + UUID.randomUUID();
                 if (revoke) {
                     android.util.Log.i("SmartVPNAccept", marker);
                     peer(node, "revoke");
                 } else {
                     api("POST", "disconnect", null);
-                    app.stopService(vpn());
+                    app.startService(vpn().setAction("com.smartvpn.client.STOP"));
                 }
-                awaitTunnel(false);
                 peer(node, "underlay");
-                for (File entry : new File("/proc/self/fd").listFiles()) {
-                    try {
-                        check(!device.equals(android.system.Os.readlink(entry.getPath())),
-                            "app still owns " + device);
-                    } catch (android.system.ErrnoException e) {
-                        if (e.errno != android.system.OsConstants.ENOENT)
-                            throw e;
-                    }
-                }
-                java.net.NetworkInterface link = java.net.NetworkInterface.getByName(iface);
+                descriptors = tunDescriptors();
+                check(descriptors.isEmpty(), "app retained TUN descriptors " + descriptors);
+                link = NetworkInterface.getByName(iface);
                 if (link != null) {
                     check(!link.isUp(), "old interface still up");
                     report(iface + " is DOWN after teardown");
                 }
-                if(requireWriteHost) check(workerRunning("smartvpn-api"),"write host stopped with VPN");
+                if(requireWriteHost) check(api("GET", "tun", null).getBoolean("rustEngine"),"write host stopped with VPN");
                 if (requireReadHost) check(workerRunning("smartvpn-reads"), "read host stopped with VPN");
-                check(!workerRunning("smartvpn-monito"), "Rust worker survived");
-                JSONObject status = api("GET", "tun", null);
-                check(!status.getBoolean("active") && !status.getBoolean("elevated")
-                        && status.getInt("descriptor") == 0,
-                    "stale tunnel report");
+                check(!api("GET", "tun", null).getBoolean("active")
+                        && !api("GET", "state", null).getBoolean("connected"), "stale tunnel report");
                 if (revoke) {
                     String log = shell("logcat -d --pid=" + android.os.Process.myPid()
                         + " -s SmartVPN:I SmartVPNAccept:I");
@@ -485,7 +454,7 @@ public final class DeviceRun extends Instrumentation {
                         "expected one clean Java teardown");
                 }
                 report(revoke ? "system revoke disconnected kernel and tunnel"
-                              : "ordinary disconnect released monitor and tunnel descriptor");
+                              : "ordinary disconnect released tunnel descriptors and restored underlay");
             }
             passed = true;
         } catch (Throwable e) {

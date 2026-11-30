@@ -28,7 +28,7 @@ void main() {
       },
       book: ProbeBook((_) => throw StateError('unexpected latency test')),
       speeds: speeds,
-      save: (_, __, ___) async {},
+      save: (_, __, ___, ____) async {},
     )));
     final button = find.text('测带宽');
     await tester.ensureVisible(button);
@@ -66,7 +66,7 @@ void main() {
                 'measured': 0
               };
             }),
-            save: (name, hops, backups) async {
+            save: (name, hops, backups, sessions) async {
               saved = hops;
             })));
     await tester.tap(find.text('追加下一跳节点'));
@@ -95,7 +95,7 @@ void main() {
       initialBackups: const {},
       speeds: SpeedBook((_, __) => throw StateError('unexpected speed test')),
       book: ProbeBook((_) => throw StateError('unexpected probe')),
-      save: (_, hops, backups) async {
+      save: (_, hops, backups, sessions) async {
         order = hops;
         stored = backups;
       },
@@ -137,7 +137,7 @@ void main() {
       },
       speeds: SpeedBook((_, __) => throw StateError('unexpected speed test')),
       book: ProbeBook((_) => throw StateError('Unexpected probe')),
-      save: (_, __, ___) async {},
+      save: (_, __, ___, ____) async {},
     )));
     await tester.tap(find.text('追加下一跳节点'));
     await tester.pumpAndSettle();

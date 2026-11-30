@@ -73,7 +73,7 @@ public class SmartVpnService extends VpnService {
     }
 
     private ParcelFileDescriptor tunnel;
-    /** The tunnel's descriptor, which the kernel owns from the moment it exists. */
+    /** Descriptor reported to the native backend for this VPN session. */
     private int tunnelFd;
     private ConnectivityManager.NetworkCallback vpnCallback;
 
@@ -88,6 +88,7 @@ public class SmartVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            closeTunnel();
             answer(false, "已断开");
             stopSelf();
             return START_NOT_STICKY;
@@ -192,12 +193,9 @@ public class SmartVpnService extends VpnService {
         if (established == null) {
             return "系统拒绝建立隧道：可能是另一个 VPN 正在运行，或授权已被撤销";
         }
-        // The descriptor is handed over rather than shared. From here the kernel
-        // owns it and closes it when it stops, and only a detached descriptor
-        // may be closed that way: Android's file-descriptor checker aborts the
-        // whole process when native code closes one that a ParcelFileDescriptor
-        // still claims, which is precisely what the kernel does.
-        tunnelFd = established.detachFd();
+        // Rust duplicates a borrowed descriptor for packet I/O. Go takes ownership.
+        tunnelFd = BuildConfig.SMARTVPN_RUST_CORE_ENABLED
+                ? established.getFd() : established.detachFd();
         tunnel = established;
         android.util.Log.i("SmartVPN", "tunnel established, descriptor " + tunnelFd);
         watchNetworks();
@@ -353,8 +351,8 @@ public class SmartVpnService extends VpnService {
     @Override
     public void onRevoke() {
         // Android may invoke this on a Binder thread. The framework's default
-        // implementation stops the service; onDestroy owns tunnel teardown on
-        // the main thread for both explicit stops and revocation.
+        // implementation stops the revoked service. onDestroy releases its
+        // descriptors on the main thread.
         android.util.Log.i("SmartVPN", "the system revoked the tunnel");
         super.onRevoke();
     }
@@ -370,13 +368,9 @@ public class SmartVpnService extends VpnService {
     private void closeTunnel() {
         unwatchNetworks();
         if (tunnel != null) {
-            // The Go side is told first: it decides whether the descriptor still
-            // needs closing, which is the case when no kernel ever took it.
             android.util.Log.i("SmartVPN", "closing tunnel, descriptor " + tunnelFd);
             CoreBridge.setTunnel(false, 0, "{}");
             try {
-                // The descriptor was detached, so this closes the object and not
-                // the tunnel; the interface itself goes when the service does.
                 tunnel.close();
             } catch (Exception error) {
                 android.util.Log.w("SmartVPN", "could not close the tunnel: " + error);
@@ -459,6 +453,6 @@ public class SmartVpnService extends VpnService {
     }
 
     static void stop(Context context) {
-        context.stopService(new Intent(context, SmartVpnService.class));
+        context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
     }
 }
