@@ -1,5 +1,6 @@
 param([string[]]$CargoOptions=@(), [string]$OutputZip)
 . "$PSScriptRoot/build-env.ps1"
+$env:CARGO_TARGET_DIR = Join-Path $env:CARGO_TARGET_DIR 'native-windows'
 $version=(Get-Content "$PSScriptRoot/WINDOWS_VERSION").Trim()
 $manifest="$PSScriptRoot/Cargo.toml"
 $crate="smartvpn-native-windows"
@@ -20,7 +21,7 @@ $env:CI='true'
 $env:APPDATA="$work/appdata"
 $env:LOCALAPPDATA="$work/localappdata"
 # MSBuild FileTracker cannot create nested tracking logs under long paths.
-$project=New-Item -ItemType Directory "$env:CARGO_TARGET_DIR/win-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+$project=New-Item -ItemType Directory "$PSScriptRoot/.build/win-$([guid]::NewGuid().ToString('N').Substring(0,8))"
 foreach ($folder in 'assets','lib','windows'){
     Copy-Tree "$repo/frontend/$folder" "$project/$folder" @('/XD','ephemeral')
 }
