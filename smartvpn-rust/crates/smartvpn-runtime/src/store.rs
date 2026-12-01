@@ -257,9 +257,7 @@ impl Store {
         crate::config::apply_sessions(&mut self.configs()?, &p.sessions)?;
         crate::config::compile_chain(&self.dir, &self.configs()?, &p.hops, &p.backups, crate::config::ROUTE_PREFIX)?;
         let chain = self.chain()?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.db.savepoint()?;
         if !p.original.is_empty() {
             ensure!(
                 tx.execute("DELETE FROM chain_profiles WHERE name=?", [&p.original])? == 1,

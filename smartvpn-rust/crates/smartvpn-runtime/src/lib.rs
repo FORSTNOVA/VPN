@@ -721,6 +721,249 @@ fn windows_tun(settings: &Value, dir: &Path, connected: bool) -> Result<Value> {
     )
 }
 
+#[cfg(windows)]
+fn connect_wintun(store: &Store) -> Result<Option<Value>> {
+    let settings = store.settings()?;
+    if settings["connectionMode"] == "tun" {
+        let tun = windows_tun(&settings, &store.dir, false)?;
+        ensure!(
+            tun["available"] == true,
+            "{}",
+            tun["reason"].as_str().unwrap()
+        );
+        Ok(Some(tun["wintun"]["path"].clone()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port: Option<u16>) -> Result<bool> {
+    #[cfg(windows)]
+    let wintun = connect_wintun(store)?;
+    let mut nodes = store.configs()?;
+    for n in &mut nodes {
+        n.as_object_mut().unwrap().remove("smartvpn-source");
+    }
+    ensure!(!nodes.is_empty(), "add a manual node before connecting");
+    let settings = store.settings()?;
+    let selected = store.selected()?;
+    let chain = store.chain()?;
+    let mut group_nodes = Vec::new();
+    let mut app_groups = settings["appGroups"].clone();
+    let profiles = store.nodes()?;
+    let mut app_exits = std::collections::BTreeMap::new();
+    for group in app_groups
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|g| g["enabled"] == true && g["targetType"] == "chain")
+    {
+        let id = group["targetChainId"]
+            .as_str()
+            .context("missing app chain")?
+            .to_owned();
+        let exit = if let Some(exit) = app_exits.get(&id) {
+            String::clone(exit)
+        } else {
+            let hops: Vec<String> =
+                serde_json::from_value(profiles["chains"][&id].clone())
+                    .context("unknown application chain")?;
+            let backups =
+                serde_json::from_value(profiles["chainBackups"][&id].clone())?;
+            let mut catalog = nodes.clone();
+            config::apply_sessions(&mut catalog, &store.profile_sessions(&id)?)?;
+            let members = config::compile_chain(
+                &store.dir,
+                &catalog,
+                &hops,
+                &backups,
+                &format!("SmartVPN-AppChain-{}", app_exits.len()),
+            )?;
+            let exit = members.last().unwrap()["name"].as_str().unwrap().to_owned();
+            app_exits.insert(id, exit.clone());
+            group_nodes.extend(members);
+            exit
+        };
+        group["targetType"] = json!("node");
+        group["targetNode"] = json!(exit);
+    }
+    let mut choices: Vec<_> = nodes
+        .iter()
+        .map(|n| n["name"].as_str().unwrap().to_owned())
+        .collect();
+    if chain["enabled"] == true {
+        let hops: Vec<String> = serde_json::from_value(chain["hops"].clone())?;
+        let policy_nodes: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
+            .filter(|g| g["enabled"] == true && g["targetType"] == "policy")
+            .chain(settings["siteRoutes"].as_array().unwrap().iter().filter(|g| g["action"] == "policy"))
+            .flat_map(|g| g["targetNodes"].as_array().unwrap()).map(|v| v.as_str().unwrap()).collect();
+        let targets: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
+            .filter(|g| g["enabled"] == true && g["targetType"] == "node" && !g["apps"].as_array().unwrap().is_empty())
+            .map(|g| g["targetNode"].as_str().unwrap()).chain(policy_nodes.iter().copied()).collect();
+        let backups = store.profile_backups(chain["name"].as_str().unwrap_or(""))?;
+        let sessions = store.profile_sessions(chain["name"].as_str().unwrap_or(""))?;
+        let aliases = !backups.is_empty() || !sessions.is_empty() || !policy_nodes.is_empty();
+        group_nodes.extend(
+            nodes
+                .iter()
+                .filter(|n| {
+                    let name = n["name"].as_str().unwrap();
+                    targets.contains(name) && (aliases || !hops.iter().any(|h| h == name))
+                })
+                .cloned(),
+        );
+        config::apply_sessions(&mut nodes, &sessions)?;
+        nodes = if !aliases {
+            config::chain_nodes(nodes, &hops)?
+        } else {
+            config::compile_chain(&store.dir, &nodes, &hops, &backups, config::ROUTE_PREFIX)?
+        };
+        choices = vec![nodes.last().unwrap()["name"].as_str().unwrap().to_owned()];
+    } else if let Some(name) = selected.as_deref() {
+        let i = choices
+            .iter()
+            .position(|n| *n == name)
+            .context("selected node absent from profile")?;
+        choices.swap(0, i);
+    }
+    {
+        let lock = store.pref("lockedRegion")?;
+        if lock != "" && chain["enabled"] == true {
+            check_chain_region(plane, store, &chain, lock.as_str().unwrap())?;
+        } else if lock != "" {
+            store.verify_regions(plane, false)?;
+            let pool = store.region_pool(lock.as_str().unwrap())?;
+            choices.retain(|n| pool.contains(n));
+            ensure!(!choices.is_empty(), "locked region has no verified proxy");
+        }
+    }
+    let mixed = TcpListener::bind((
+        "127.0.0.1",
+        mixed_port.unwrap_or(settings["socksPort"].as_u64().unwrap() as u16),
+    ))?;
+    let ctrl = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut providers = json!({});
+    let downloaded = store.dir.join("providers/china-ip.txt");
+    let use_downloaded = downloaded.try_exists()?;
+    if use_downloaded {
+        providers["SmartVPNChina"] = json!(downloaded);
+    } else if settings["domesticWeb"] == true || settings["importPolicy"] == true {
+        let dir = store.dir.join("providers");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("china-bundled.txt");
+        std::fs::write(&path, include_bytes!("../assets/china-ip.txt"))?;
+        providers["SmartVPNChina"] = json!(path);
+    }
+    let catalog = store.active_catalog()?;
+    nodes.extend(group_nodes);
+    let stored_names: Vec<_> = nodes.iter().map(|n| &n["name"]).collect();
+    let profile = json!({"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
+        "proxyProviders":{},"ruleProviders":providers,"webRtcProtection":settings["webRTCProtection"],"importPolicy":settings["importPolicy"],"subscriptionRuleProviders":catalog.rule_providers,"subscriptionRules":catalog.rules,"domesticDirect":settings["domesticWeb"],"preventDnsLeaks":settings["dnsProtection"]});
+    drop((mixed, ctrl));
+    #[cfg(target_os = "windows")]
+    let profile = {
+        let mut config = profile;
+        config["tun"] = json!(wintun.is_some());
+        json!({"directory":store.dir,"config":config,"wintunPath":wintun})
+    };
+    store.direct.mounted = if use_downloaded
+        && (settings["domesticWeb"] == true
+            || (settings["dnsProtection"] == false
+                && settings["webRTCProtection"] == false))
+    {
+        Some(std::fs::metadata(store.dir.join("providers/china-ip.txt"))?.modified()?)
+    } else {
+        None
+    };
+    if settings["domesticWeb"] == true {
+        store.direct.refresh(&store.dir, false)?;
+    }
+    plane.connect(&serde_json::to_vec(&profile)?, &nodes)?;
+    let auto_switched = {
+        let selection = (|| -> Result<bool> {
+            if chain["enabled"] == true {
+                return Ok(false);
+            }
+            let c = plane.controller()?;
+            let from = c.active_leaf()?;
+            let target = checks::target(&store.dir)?;
+            let Some(best) =
+                metrics::connect_choice(&from, &choices, store, |name, timeout| {
+                    let ms = metrics::probe_delay(c, name, &target, timeout)?.0;
+                    if ms.is_none() && name == from {
+                        return Ok(metrics::probe_delay(c, name, &target, timeout)?.0);
+                    }
+                    Ok(ms)
+                })?
+            else {
+                return Ok(false);
+            };
+            let (code, _) = c.request(
+                "PUT",
+                "/proxies/SmartVPN",
+                &serde_json::to_vec(&json!({"name":best}))?,
+            )?;
+            ensure!(code == 202, "controller selection HTTP {code}");
+            store.select(best)?;
+            store.record_switch(&from, best, "unhealthy")?;
+            Ok(true)
+        })();
+        match selection {
+            Ok(changed) => changed,
+            Err(e) => {
+                plane.disconnect()?;
+                return Err(e);
+            }
+        }
+    };
+    store.sample = None;
+    Ok(auto_switched)
+}
+
+fn change_chain(plane: &mut impl TunnelDataPlane, store: &mut Store, status: PlaneStatus, profile: bool, doc: &Value) -> Result<Value> {
+    let active = store.chain()?;
+    let in_use = if profile {
+        let original = doc["original"].as_str().context("missing original profile name")?;
+        !original.is_empty() && ((active["enabled"] == true && active["name"] == original)
+            || store.settings()?["appGroups"].as_array().unwrap().iter().any(|g|
+                g["enabled"] == true && g["targetType"] == "chain" && g["targetChainId"] == original))
+    } else {
+        active != *doc
+    };
+    let apply = |store: &mut Store| if profile { store.save_profile(doc) } else { store.set_chain(doc) };
+    if !status.connected || !in_use {
+        return apply(store);
+    }
+
+    // Keep the saved profile and the running configuration in sync across a failed restart.
+    store.db.execute_batch("SAVEPOINT live_chain")?;
+    let port = Some(status.mixed_port);
+    let mut stopped = false;
+    let result = (|| -> Result<Value> {
+        let reply = apply(store)?;
+        plane.disconnect()?;
+        stopped = true;
+        connect_saved(plane, store, port)?;
+        store.db.execute_batch("RELEASE live_chain")?;
+        Ok(reply)
+    })();
+    if let Err(error) = result {
+        store.db.execute_batch("ROLLBACK TO live_chain; RELEASE live_chain")
+            .with_context(|| format!("链路更新失败：{error:#}；配置回滚失败"))?;
+        if stopped {
+            let restore = (|| -> Result<()> {
+                if plane.status()?.connected { plane.disconnect()?; }
+                connect_saved(plane, store, port)?;
+                Ok(())
+            })();
+            restore.with_context(|| format!("链路更新失败：{error:#}；恢复原连接失败"))?;
+            return Err(error.context("链路更新失败，已恢复原配置和连接"));
+        }
+        return Err(error);
+    }
+    result
+}
+
 fn route<P: TunnelDataPlane>(
     req: &mut Request,
     auth: &str,
@@ -1095,18 +1338,14 @@ fn route<P: TunnelDataPlane>(
             store.delete_profile(&query("name").context("missing profile name")?)?;
             json_reply(200, json!({"ok":true}))
         }
-        ("PUT", "/api/nodes/chain/profile") => {
-            if plane.status()?.connected {
-                return json_reply(409, json!({"error":"disconnect before changing chain"}));
-            }
-            json_reply(200, store.save_profile(&data()?)?)
-        }
         ("GET", "/api/nodes/chain") => json_reply(200, store.chain()?),
-        ("POST" | "PUT", "/api/nodes/chain") => {
-            if plane.status()?.connected {
+        ("PUT", "/api/nodes/chain/profile") | ("POST" | "PUT", "/api/nodes/chain") => {
+            let status = plane.status()?;
+            if status.connected && !cfg!(windows) {
                 return json_reply(409, json!({"error":"disconnect before changing chain"}));
             }
-            json_reply(200, store.set_chain(&data()?)?)
+            let result = change_chain(&mut *plane, store, status, path.ends_with("/profile"), &data()?)?;
+            json_reply(200, result)
         }
         (
             "POST",
@@ -1246,199 +1485,9 @@ fn route<P: TunnelDataPlane>(
             json_reply(200, status)
         }
         ("POST", "/api/connect") => {
-            #[cfg(windows)]
-            let wintun = {
-                let settings = store.settings()?;
-                if settings["connectionMode"] == "tun" {
-                    let tun = windows_tun(&settings, &store.dir, false)?;
-                    ensure!(
-                        tun["available"] == true,
-                        "{}",
-                        tun["reason"].as_str().unwrap()
-                    );
-                    Some(tun["wintun"]["path"].clone())
-                } else {
-                    None
-                }
-            };
             let mut auto_switched = false;
             if body.is_empty() {
-                let mut nodes = store.configs()?;
-                for n in &mut nodes {
-                    n.as_object_mut().unwrap().remove("smartvpn-source");
-                }
-                ensure!(!nodes.is_empty(), "add a manual node before connecting");
-                let settings = store.settings()?;
-                let selected = store.selected()?;
-                let chain = store.chain()?;
-                let mut group_nodes = Vec::new();
-                let mut app_groups = settings["appGroups"].clone();
-                let profiles = store.nodes()?;
-                let mut app_exits = std::collections::BTreeMap::new();
-                for group in app_groups
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .filter(|g| g["enabled"] == true && g["targetType"] == "chain")
-                {
-                    let id = group["targetChainId"]
-                        .as_str()
-                        .context("missing app chain")?
-                        .to_owned();
-                    let exit = if let Some(exit) = app_exits.get(&id) {
-                        String::clone(exit)
-                    } else {
-                        let hops: Vec<String> =
-                            serde_json::from_value(profiles["chains"][&id].clone())
-                                .context("unknown application chain")?;
-                        let backups =
-                            serde_json::from_value(profiles["chainBackups"][&id].clone())?;
-                        let mut catalog = nodes.clone();
-                        config::apply_sessions(&mut catalog, &store.profile_sessions(&id)?)?;
-                        let members = config::compile_chain(
-                            &store.dir,
-                            &catalog,
-                            &hops,
-                            &backups,
-                            &format!("SmartVPN-AppChain-{}", app_exits.len()),
-                        )?;
-                        let exit = members.last().unwrap()["name"].as_str().unwrap().to_owned();
-                        app_exits.insert(id, exit.clone());
-                        group_nodes.extend(members);
-                        exit
-                    };
-                    group["targetType"] = json!("node");
-                    group["targetNode"] = json!(exit);
-                }
-                let mut choices: Vec<_> = nodes
-                    .iter()
-                    .map(|n| n["name"].as_str().unwrap().to_owned())
-                    .collect();
-                if chain["enabled"] == true {
-                    let hops: Vec<String> = serde_json::from_value(chain["hops"].clone())?;
-                    let policy_nodes: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
-                        .filter(|g| g["enabled"] == true && g["targetType"] == "policy")
-                        .chain(settings["siteRoutes"].as_array().unwrap().iter().filter(|g| g["action"] == "policy"))
-                        .flat_map(|g| g["targetNodes"].as_array().unwrap()).map(|v| v.as_str().unwrap()).collect();
-                    let targets: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
-                        .filter(|g| g["enabled"] == true && g["targetType"] == "node" && !g["apps"].as_array().unwrap().is_empty())
-                        .map(|g| g["targetNode"].as_str().unwrap()).chain(policy_nodes.iter().copied()).collect();
-                    let backups = store.profile_backups(chain["name"].as_str().unwrap_or(""))?;
-                    let sessions = store.profile_sessions(chain["name"].as_str().unwrap_or(""))?;
-                    let aliases = !backups.is_empty() || !sessions.is_empty() || !policy_nodes.is_empty();
-                    group_nodes.extend(
-                        nodes
-                            .iter()
-                            .filter(|n| {
-                                let name = n["name"].as_str().unwrap();
-                                targets.contains(name) && (aliases || !hops.iter().any(|h| h == name))
-                            })
-                            .cloned(),
-                    );
-                    config::apply_sessions(&mut nodes, &sessions)?;
-                    nodes = if !aliases {
-                        config::chain_nodes(nodes, &hops)?
-                    } else {
-                        config::compile_chain(&store.dir, &nodes, &hops, &backups, config::ROUTE_PREFIX)?
-                    };
-                    choices = vec![nodes.last().unwrap()["name"].as_str().unwrap().to_owned()];
-                } else if let Some(name) = selected.as_deref() {
-                    let i = choices
-                        .iter()
-                        .position(|n| *n == name)
-                        .context("selected node absent from profile")?;
-                    choices.swap(0, i);
-                }
-                {
-                    let lock = store.pref("lockedRegion")?;
-                    if lock != "" && chain["enabled"] == true {
-                        check_chain_region(&*plane, store, &chain, lock.as_str().unwrap())?;
-                    } else if lock != "" {
-                        store.verify_regions(&*plane, false)?;
-                        let pool = store.region_pool(lock.as_str().unwrap())?;
-                        choices.retain(|n| pool.contains(n));
-                        ensure!(!choices.is_empty(), "locked region has no verified proxy");
-                    }
-                }
-                let mixed = TcpListener::bind((
-                    "127.0.0.1",
-                    settings["socksPort"].as_u64().unwrap() as u16,
-                ))?;
-                let ctrl = TcpListener::bind(("127.0.0.1", 0))?;
-                let mut providers = json!({});
-                let downloaded = store.dir.join("providers/china-ip.txt");
-                let use_downloaded = downloaded.try_exists()?;
-                if use_downloaded {
-                    providers["SmartVPNChina"] = json!(downloaded);
-                } else if settings["domesticWeb"] == true || settings["importPolicy"] == true {
-                    let dir = store.dir.join("providers");
-                    std::fs::create_dir_all(&dir)?;
-                    let path = dir.join("china-bundled.txt");
-                    std::fs::write(&path, include_bytes!("../assets/china-ip.txt"))?;
-                    providers["SmartVPNChina"] = json!(path);
-                }
-                let catalog = store.active_catalog()?;
-                nodes.extend(group_nodes);
-                let stored_names: Vec<_> = nodes.iter().map(|n| &n["name"]).collect();
-                let profile = json!({"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
-                    "proxyProviders":{},"ruleProviders":providers,"webRtcProtection":settings["webRTCProtection"],"importPolicy":settings["importPolicy"],"subscriptionRuleProviders":catalog.rule_providers,"subscriptionRules":catalog.rules,"domesticDirect":settings["domesticWeb"],"preventDnsLeaks":settings["dnsProtection"]});
-                drop((mixed, ctrl));
-                #[cfg(target_os = "windows")]
-                let profile = {
-                    let mut config = profile;
-                    config["tun"] = json!(wintun.is_some());
-                    json!({"directory":store.dir,"config":config,"wintunPath":wintun})
-                };
-                store.direct.mounted = if use_downloaded
-                    && (settings["domesticWeb"] == true
-                        || (settings["dnsProtection"] == false
-                            && settings["webRTCProtection"] == false))
-                {
-                    Some(std::fs::metadata(store.dir.join("providers/china-ip.txt"))?.modified()?)
-                } else {
-                    None
-                };
-                if settings["domesticWeb"] == true {
-                    store.direct.refresh(&store.dir, false)?;
-                }
-                plane.connect(&serde_json::to_vec(&profile)?, &nodes)?;
-                {
-                    let selection = (|| -> Result<bool> {
-                        if chain["enabled"] == true {
-                            return Ok(false);
-                        }
-                        let c = plane.controller()?;
-                        let from = c.active_leaf()?;
-                        let target = checks::target(&store.dir)?;
-                        let Some(best) =
-                            metrics::connect_choice(&from, &choices, store, |name, timeout| {
-                                let ms = metrics::probe_delay(c, name, &target, timeout)?.0;
-                                if ms.is_none() && name == from {
-                                    return Ok(metrics::probe_delay(c, name, &target, timeout)?.0);
-                                }
-                                Ok(ms)
-                            })?
-                        else {
-                            return Ok(false);
-                        };
-                        let (code, _) = c.request(
-                            "PUT",
-                            "/proxies/SmartVPN",
-                            &serde_json::to_vec(&json!({"name":best}))?,
-                        )?;
-                        ensure!(code == 202, "controller selection HTTP {code}");
-                        store.select(best)?;
-                        store.record_switch(&from, best, "unhealthy")?;
-                        Ok(true)
-                    })();
-                    match selection {
-                        Ok(changed) => auto_switched = changed,
-                        Err(e) => {
-                            plane.disconnect()?;
-                            return Err(e);
-                        }
-                    }
-                }
+                auto_switched = connect_saved(&mut *plane, store, None)?;
             } else {
                 if store.chain()?["enabled"] == true {
                     return json_reply(
@@ -1456,6 +1505,7 @@ fn route<P: TunnelDataPlane>(
                 );
                 #[cfg(windows)]
                 let body = {
+                    let wintun = connect_wintun(store)?;
                     let mut request = request;
                     ensure!(request["config"].is_object(), "expected config object");
                     request["config"]["tun"] = json!(wintun.is_some());
@@ -2221,6 +2271,58 @@ mod tests {
         assert_eq!(api("settings")["subscriptionUrl"], "__merged__");
         assert_eq!(api("nodes")["nodes"].as_array().unwrap().len(), 1);
         service.stop().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_live_edit_restores_profile_and_listener_port() -> Result<()> {
+        #[derive(Default)]
+        struct Capture { port: u16, exits: Vec<String> }
+        impl TunnelDataPlane for Capture {
+            fn status(&mut self) -> Result<PlaneStatus> {
+                Ok(PlaneStatus { connected: self.port != 0, mixed_port: self.port, ..Default::default() })
+            }
+            fn connect(&mut self, body: &[u8], nodes: &[Value]) -> Result<()> {
+                let request: Value = serde_json::from_slice(body)?;
+                let exit = nodes.last().unwrap()["name"].as_str().unwrap();
+                ensure!(exit != "bad", "test exit rejected");
+                self.port = serde_json::from_value(request["config"]["mixedPort"].clone())?;
+                self.exits.push(exit.to_owned());
+                Ok(())
+            }
+            fn disconnect(&mut self) -> Result<()> { self.port = 0; Ok(()) }
+            fn controller(&self) -> Result<&Controller> { anyhow::bail!("unexpected controller request") }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        for name in ["a", "b", "c", "bad"] {
+            store.add_node(&json!({"name":name,"uri":"socks5://127.0.0.1:1080"}))?;
+        }
+        let mut plane = Capture::default();
+        let profile = |name: &str, original: &str, exit: &str|
+            json!({"name":name,"original":original,"hops":["a",exit]});
+        store.save_profile(&profile("one","","b"))?;
+        store.set_chain(&json!({"name":"one","enabled":true,"hops":["a","b"]}))?;
+        connect_saved(&mut plane, &mut store, None)?;
+        let port = plane.port;
+        for (edit, doc) in [
+            (true, profile("two","","c")),
+            (false, json!({"name":"two","enabled":true,"hops":["a","c"]})),
+            (true, profile("renamed","two","b")),
+        ] {
+            let status = plane.status()?;
+            change_chain(&mut plane, &mut store, status, edit, &doc)?;
+            assert_eq!(plane.port, port);
+        }
+        assert_eq!(plane.exits, ["b","c","b"]);
+        let status = plane.status()?;
+        let err = change_chain(&mut plane, &mut store, status, true, &profile("broken","renamed","bad")).unwrap_err();
+        assert!(format!("{err:#}").contains("test exit rejected"));
+        assert_eq!(store.chain()?["name"], "renamed");
+        assert!(store.nodes()?["chains"].get("broken").is_none());
+        assert_eq!(plane.exits, ["b","c","b","b"]);
+        assert_eq!(plane.port, port);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]

@@ -1257,13 +1257,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       if (_chainEnabled)
                         TextButton(
                             onPressed:
-                                _kernelRunning ? null : () => select(null),
+                                _kernelRunning && !Platform.isWindows ? null : () => select(null),
                             child: const Text('停用代理链')),
                     ]),
                     if (_kernelRunning)
-                      const Padding(
+                      Padding(
                           padding: EdgeInsets.symmetric(vertical: 8),
-                          child: Text('断开连接后可切换代理链')),
+                          child: Text(Platform.isWindows ? '修改正在使用的链路会自动重新连接，已有连接可能短暂中断。' : '断开连接后可切换代理链')),
                     for (final entry in _chains.entries)
                       Card(
                           child: Padding(
@@ -1297,7 +1297,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                           onPressed: () => edit(entry.key),
                                           child: const Text('查看 / 编辑')),
                                       TextButton(
-                                          onPressed: _kernelRunning ||
+                                          onPressed: (_kernelRunning && !Platform.isWindows) ||
                                                   (_chainEnabled &&
                                                       _chainName == entry.key)
                                               ? null
