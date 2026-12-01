@@ -99,7 +99,7 @@ pub(crate) async fn bootstrap_address(name: &str) -> io::Result<(IpAddr, u32)> {
     doh_address(&crate::dialer::DirectDialer, name, "223.5.5.5:443", "dns.alidns.com", "/resolve").await
 }
 
-async fn doh_address(resolver: &dyn crate::dialer::OutboundDialer, name: &str,
+pub(crate) async fn doh_address(resolver: &dyn crate::dialer::OutboundDialer, name: &str,
     address: &str, server_name: &str, path: &str) -> io::Result<(IpAddr, u32)> {
     use crate::{
         dialer::TargetAddr,

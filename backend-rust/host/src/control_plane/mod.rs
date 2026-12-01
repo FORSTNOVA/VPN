@@ -304,6 +304,7 @@ impl ControlPlane {
                 self.handle_nodes_fetch().await
             }
             (Method::PUT, "/api/nodes/select") => self.handle_select_node(&body).await,
+            (Method::POST, "/api/nodes/warp") => self.handle_warp(&body).await,
             (Method::POST, "/api/nodes/manual") => self.handle_add_manual_node(&body).await,
             (Method::DELETE, "/api/nodes/manual") => self.handle_delete_manual_node(&query).await,
             (Method::PUT, "/api/nodes/chain") => self.handle_set_chain(&body).await,
@@ -681,6 +682,55 @@ impl ControlPlane {
         st.push_event("switch", "切换节点", name, true);
         let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_warp(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let request: smartvpn_engine::warp::Request = match serde_json::from_slice(body) {
+            Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+        };
+        let (prior, underlay) = {
+            let st = self.state.lock().await;
+            let nodes: Vec<_> = st.persisted.manual_nodes.iter().filter(|n| n.proxy["type"] == "warp").map(|n| n.proxy.clone()).collect();
+            let prior = match request.existing(&nodes) {
+                Ok(Some(_)) if st.connected && !request.via_current() => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
+                Ok(v) => v.cloned(), Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+            };
+            let underlay = if request.via_current() {
+                let Some(handle) = st.tun_handle else { return text_resp(StatusCode::CONFLICT, "请先连接代理节点"); };
+                let router = match smartvpn_engine::ffi::tun_router(handle) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
+                };
+                match router.warp_underlay("SmartVPN", prior.as_ref()) {
+                    Ok(out) => Some(out), Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
+                }
+            } else { None };
+            (prior, underlay)
+        };
+        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move { self.save_warp(old.as_ref(), &node).await }).await {
+            Ok(summary) => json_resp(StatusCode::OK,summary),
+            Err(e) => text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+        }
+    }
+
+    async fn save_warp(&self, prior: Option<&Value>, node:&Value) -> std::io::Result<()> {
+        let mut st = self.state.lock().await;
+        let name = node["name"].as_str().unwrap().to_owned();
+        let previous = st.persisted.manual_nodes.clone();
+        if let Some(old) = prior {
+            let entry = st.persisted.manual_nodes.iter_mut().find(|m| &m.proxy == old)
+                .ok_or_else(|| std::io::Error::other("WARP 节点已修改或删除"))?;
+            entry.proxy = node.clone();
+        } else {
+            if st.all_proxy_values().iter().any(|p| p["name"] == name) {
+                return Err(std::io::Error::other("WARP 节点名称冲突"));
+            }
+            st.persisted.manual_nodes.push(ManualNode { name, uri: String::new(), proxy: node.clone() });
+        }
+        if let Err(e) = st.save() {
+            st.persisted.manual_nodes = previous;
+            return Err(std::io::Error::other(e));
+        }
+        Ok(())
     }
 
     async fn handle_add_manual_node(&self, body: &[u8]) -> Response<Full<Bytes>> {

@@ -44,6 +44,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('订阅分组与分流'),findsOneWidget);
     expect(find.text('测全部节点'),findsOneWidget);
+    await tester.tap(find.text('生成 WARP 节点'));
+    await tester.pumpAndSettle();
+    expect(find.text('同意并生成'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('正在注册并优选入口'), findsNothing);
+    await tester.tap(find.byTooltip('线路工具'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('按来源'));
     await tester.pumpAndSettle();
     expect(find.text('测全部节点'),findsNothing);

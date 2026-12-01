@@ -308,6 +308,12 @@ impl Control {
     }
 }
 impl TunnelDataPlane for Windows {
+    fn warp_path(&self, existing: Option<&Value>) -> Result<smartvpn_engine::warp::LivePath> {
+        let kernel = self.kernel.as_ref().context("请先连接代理节点")?;
+        let active = kernel.state.selection.active.read().unwrap();
+        let dialer = kernel.state.router.warp_underlay(&active, existing)?;
+        Ok(smartvpn_engine::warp::LivePath { runtime: kernel.rt.handle().clone(), dialer })
+    }
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()> {
         ensure!(self.kernel.is_none(), "already connected");
         let req: Connect = serde_json::from_slice(body)?;

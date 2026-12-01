@@ -164,7 +164,7 @@ pub(crate) fn validate_node(mut n: Value) -> Result<Value> {
         Some("vless" | "vmess") => &["uuid"],
         Some("tuic") => &["uuid", "password"],
         Some("trojan" | "anytls" | "hysteria2") => &["password"],
-        Some("wireguard") => &["ip", "private-key", "public-key"],
+        Some("warp" | "wireguard") => &["ip", "private-key", "public-key"],
         Some("ssh") => &["username"],
         _ => bail!("unsupported node type"),
     };

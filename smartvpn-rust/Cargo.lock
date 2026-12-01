@@ -5776,8 +5776,11 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "blake2 0.10.6",
+ "boring-noise",
  "bytes",
  "chacha20poly1305 0.10.1",
+ "chrono",
+ "futures-channel",
  "futures-util",
  "h2",
  "h3",
@@ -5807,6 +5810,7 @@ dependencies = [
  "socket2 0.6.5",
  "tokio",
  "tokio-rustls",
+ "tokio-smoltcp",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "uuid",
@@ -6403,6 +6407,20 @@ source = "git+https://github.com/Watfaq/tokio-rustls.git?branch=watfaq%2F0.26.4#
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tokio-smoltcp"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0db03d7a7c07e55715f4ae1ff4cf229167bf7507fc077a6810d6347eec9ccc7a"
+dependencies = [
+ "futures",
+ "parking_lot",
+ "pin-project-lite",
+ "smoltcp 0.14.0",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

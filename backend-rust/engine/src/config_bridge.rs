@@ -72,6 +72,7 @@ struct Proxy {
     rename_all_fields = "kebab-case"
 )]
 enum Protocol {
+    Warp { ip: std::net::Ipv4Addr, ipv6: std::net::Ipv6Addr, private_key: String, public_key: String, reserved_bits: [u8; 3] },
     Vmess {
         uuid: String,
         cipher: Option<String>,
@@ -298,6 +299,13 @@ impl Proxy {
             ..Default::default()
         };
         Ok(match self.protocol {
+            Protocol::Warp { ip, ipv6, private_key, public_key, reserved_bits } => {
+                let TargetAddr::Ip(peer) = server else { return Err(invalid("WARP requires an IP endpoint")); };
+                NodeSpec::Warp(crate::protocol::warp::Config {
+                    peer, ip, ipv6, secret: crate::warp::key(&private_key)?,
+                    public: crate::warp::key(&public_key)?, reserved: reserved_bits,
+                })
+            }
             Protocol::Vmess {
                 uuid,
                 cipher,
@@ -634,8 +642,12 @@ pub fn build_router_from_clash_yaml(
         None => Err(invalid(format!("unknown rule outbound {name}"))),
     })?;
     let mut outbounds = HashMap::new();
+    let mut warp_keys = HashMap::new();
     for (name, spec) in specs {
         let Some(spec) = spec else { continue };
+        let mut keys = Vec::new();
+        spec.warp_keys(&mut keys);
+        if !keys.is_empty() { warp_keys.insert(name.clone(), keys); }
         outbounds.insert(
             name.clone(),
             build_dialer(&spec).map_err(|e| invalid(format!("outbound {name}: {e}")))?,
@@ -643,6 +655,7 @@ pub fn build_router_from_clash_yaml(
     }
     let fake_ip_pool = Arc::new(FakeIpPool::default());
     let mut router = Router::new(rules, outbounds);
+    router.warp_keys = warp_keys;
     router.block_stun = config.smartvpn_block_stun;
     if config.dns.enable && !config.smartvpn_china_ranges.is_empty() {
         router.classification_proxy = Some(

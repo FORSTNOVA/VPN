@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
-pub(super) fn bind_protected(addr: SocketAddr, _peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_protected(addr: SocketAddr, _peer: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(addr)?;
     #[cfg(unix)]
     crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;

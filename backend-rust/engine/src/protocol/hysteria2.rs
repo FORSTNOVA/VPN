@@ -1,5 +1,5 @@
 //! Hysteria 2 over an authenticated, multiplexed QUIC connection.
-mod socket;
+pub(crate) mod socket;
 mod udp;
 
 use bytes::Bytes;

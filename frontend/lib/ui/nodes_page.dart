@@ -94,6 +94,12 @@ extension _NodesPage on _HomePageState {
                     runSpacing: 8,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
+                      if (!mobile)
+                        OutlinedButton.icon(
+                          onPressed: _busy ? null : () => _showWarp(),
+                          icon: const Icon(Icons.cloud_outlined, size: 16),
+                          label: const Text('生成 WARP 节点'),
+                        ),
                       const Text('选择模式', style: Tokens.hint),
                       if (!_chainEnabled) ...[
                         _ModeChip(
@@ -207,6 +213,7 @@ extension _NodesPage on _HomePageState {
                 ('测全部节点', !_measuringNodes && _nodes.isNotEmpty),
                 (_connected ? '刷新' : '获取节点', !_busy),
                 ('添加节点', !_busy),
+                ('生成 WARP 节点', !_busy),
                 if (!_chainEnabled) ...[('自动选择', !_busy), ('故障转移', !_busy)]
               ])
                 ListTile(
@@ -231,6 +238,9 @@ extension _NodesPage on _HomePageState {
         break;
       case '获取节点':
         await _fetchNodes();
+        break;
+      case '生成 WARP 节点':
+        await _showWarp();
         break;
       case '添加节点':
         await _showAddNodeDialog();
@@ -368,6 +378,69 @@ extension _NodesPage on _HomePageState {
     );
   }
 
+  Future<void> _showWarp([String? name]) async {
+    final generating = name == null;
+    var viaCurrent = !generating && _connected;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(builder: (_, setDialogState) => AlertDialog(
+        title: Text(generating ? '生成 Cloudflare WARP 节点' : '重新优选 WARP 入口'),
+        content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SelectableText(generating
+            ? 'SmartVPN 会向 Cloudflare 注册设备公钥，并通过实际隧道测试入口。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'
+            : '使用「$name」已有的密钥测试入口，最快的可用入口将自动保存。'),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('通过当前节点优选 WARP 入口'),
+            subtitle: Text(_connected ? '使用当前节点或代理链转发 UDP 探测' : '连接代理节点后可用'),
+            value: viaCurrent,
+            onChanged: _connected ? (value) => setDialogState(() => viaCurrent = value!) : null,
+          ),
+        ])),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+          FilledButton(onPressed: !generating && _connected && !viaCurrent ? null : () => Navigator.pop(dialog, true),
+              child: Text(generating ? '同意并生成' : '开始优选')),
+        ],
+      )),
+    );
+    if (accepted != true || !mounted) return;
+    late final operation = _request('POST', '/api/nodes/warp', body: generating
+        ? {'action': 'generate', 'acceptTerms': true, 'viaCurrent': viaCurrent}
+        : {'action': 'optimize', 'name': name, 'viaCurrent': viaCurrent});
+    await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialog) => FutureBuilder<Map<String, dynamic>>(
+        future: operation,
+        builder: (_, snapshot) {
+          final done = snapshot.connectionState == ConnectionState.done;
+          final result = snapshot.data;
+          return PopScope(
+            canPop: done,
+            child: AlertDialog(
+              title: Text(done ? (snapshot.hasError ? 'WARP 操作失败' : '已保存 WARP 入口')
+                  : (generating ? '正在注册并优选入口' : '正在优选入口')),
+              content: SingleChildScrollView(child: !done
+                  ? const LinearProgressIndicator()
+                  : snapshot.hasError
+                      ? SelectableText(snapshot.error.toString())
+                      : SelectableText('${result!['node']['name']}\n${result['node']['server']} · UDP ${result['node']['port']}\n隧道 HTTPS 成功 ${result['successfulProbes']}/2 次，平均 ${result['latencyMs']} ms')),
+              actions: [if (done) TextButton(
+                onPressed: () => Navigator.pop(dialog, !snapshot.hasError), child: const Text('关闭'))],
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted) return;
+    try {
+      await _loadNodes();
+    } catch (e) {
+      if (mounted) _refresh(() => _error = '读取最新节点列表失败：$e');
+    }
+  }
+
   Widget _nodeRow(ProxyNode node) {
     final health = _nodeHealth[node.name];
     final region = _regionByName[node.name];
@@ -380,6 +453,11 @@ extension _NodesPage on _HomePageState {
     final measurements = Wrap(children: [
       PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
       PathSpeedButton(book: _speeds, hops: [node.name]),
+      if (node.manual && node.type.toLowerCase() == 'warp')
+        TextButton(
+          onPressed: _busy ? null : () => _showWarp(node.name),
+          child: const Text('重新优选入口'),
+        ),
       TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
     ]);
 

@@ -8,6 +8,10 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+boring-noise = { git = "https://github.com/Watfaq/boring-noise.git", rev = "9ddf1b5", default-features = false, features = ["ring"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+tokio-smoltcp = "0.7"
+chrono = "0.4"
 ml-kem = { version = "0.3.2", default-features = false, features = ["zeroize"] }
 marmo-proto = "0.0.4"
 marmo-net = "0.0.4"

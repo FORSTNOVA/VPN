@@ -4,16 +4,14 @@ from pathlib import Path
 import sys
 
 source, destination = map(Path, sys.argv[1:])
-profile = Path(os.environ["USERPROFILE"])
 data = source.read_bytes()
-for path in (str(profile), profile.as_posix()):
-    for encoding in ("utf-8", "utf-16le"):
-        prefix = path.encode(encoding)
-        if prefix in data:
-            # Preserve PE offsets and the terminating separator of each path.
-            name_size = len(profile.name.encode(encoding)) // len("x".encode(encoding))
-            label = ("build" + "_" * name_size)[:name_size]
-            replacement = (path[:-len(profile.name)] + label).encode(encoding)
-            assert len(replacement) == len(prefix)
-            data = data.replace(prefix, replacement)
+for root in (Path(__file__).resolve().parents[1], Path(os.environ["USERPROFILE"])):
+    for path in (str(root), root.as_posix()):
+        for encoding in ("utf-8", "utf-16le"):
+            prefix = path.encode(encoding)
+            if prefix in data:
+                # Match byte lengths to preserve offsets in the unsigned PE.
+                unit = len("x".encode(encoding))
+                label = ("C:/build" + "_" * len(prefix))[:len(prefix) // unit]
+                data = data.replace(prefix, label.encode(encoding))
 destination.write_bytes(data)

@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Clone)]
 pub enum NodeSpec {
+    Warp(crate::protocol::warp::Config),
     Mux(Box<NodeSpec>),
     Direct,
     Reject,
@@ -39,6 +40,19 @@ pub enum NodeSpec {
     },
 }
 
+impl NodeSpec {
+    pub(crate) fn warp_keys(&self, keys: &mut Vec<[u8; 32]>) {
+        match self {
+            Self::Warp(cfg) => keys.push(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(cfg.secret)).to_bytes()),
+            Self::Mux(node) => node.warp_keys(keys),
+            Self::Tested(_, nodes) | Self::Chain(nodes) | Self::OrderedFailover { members: nodes, .. } => {
+                for node in nodes { node.warp_keys(keys); }
+            }
+            _ => {}
+        }
+    }
+}
+
 type Dialer = Arc<dyn OutboundDialer>;
 pub fn build_dialer(spec: &NodeSpec) -> io::Result<Dialer> {
     Ok(extend(spec, None)?.unwrap_or_else(|| Arc::new(DirectDialer)))
@@ -48,6 +62,7 @@ pub fn build_dialer(spec: &NodeSpec) -> io::Result<Dialer> {
 fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer>> {
     let under_tcp = || underlay.clone().unwrap_or_else(|| Arc::new(DirectDialer));
     let dialer: Dialer = match spec {
+        NodeSpec::Warp(cfg) => Arc::new(crate::protocol::warp::Dialer::new(cfg.clone(), underlay)?),
         NodeSpec::Mux(node) => Arc::new(crate::protocol::mux::Mux::new(extend(node, underlay)?.ok_or_else(|| io::Error::other("Mux requires a proxy outbound"))?)),
         NodeSpec::Reject => Arc::new(crate::proxy_group::Reject),
         NodeSpec::Tested(config, nodes) => {
@@ -148,6 +163,7 @@ pub trait ProcessResolver: Send + Sync {
 pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send + Sync>;
 
 pub struct Router {
+    pub(crate) warp_keys: HashMap<String, Vec<[u8;32]>>,
     pub traffic: Arc<crate::traffic::Traffic>,
     pub(crate) block_stun: bool,
     pub(crate) classification_proxy: Option<Dialer>,
@@ -167,8 +183,19 @@ pub enum RouteResult {
     Reject,
 }
 impl Router {
+    pub fn warp_underlay(&self, name: &str, existing: Option<&serde_json::Value>) -> io::Result<Dialer> {
+        if let (Some(node), Some(keys)) = (existing, self.warp_keys.get(name)) {
+            let secret = node["private-key"].as_str().ok_or_else(|| io::Error::other("缺少 WARP 私钥"))?;
+            let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(crate::warp::key(secret)?));
+            if keys.contains(public.as_bytes()) {
+                return Err(io::Error::other("当前代理路径使用了这个 WARP 节点，请先切换到其他节点"));
+            }
+        }
+        self.outbounds.get(name).cloned().ok_or_else(|| io::Error::other("当前出站不可用"))
+    }
     pub fn new(rules: RuleSet, outbounds: HashMap<String, Dialer>) -> Self {
         Self {
+            warp_keys: HashMap::new(),
             traffic: Default::default(),
             block_stun: false,
             classification_proxy: None,
@@ -218,6 +245,7 @@ impl Router {
 
     fn clone_for_probe(&self) -> Self {
         Self {
+            warp_keys: self.warp_keys.clone(),
             traffic: self.traffic.clone(),
             block_stun: self.block_stun,
             classification_proxy: self.classification_proxy.clone(),

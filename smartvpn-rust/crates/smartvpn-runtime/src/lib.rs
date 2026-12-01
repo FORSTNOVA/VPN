@@ -63,6 +63,10 @@ pub type ProbeJob = Box<dyn FnOnce() -> Result<(u64, u64)> + Send>;
 pub type SpeedJob = Box<dyn FnOnce() -> Result<Value> + Send>;
 
 pub trait TunnelDataPlane: Send {
+    #[cfg(feature = "smartvpn-engine")]
+    fn warp_path(&self, _existing: Option<&Value>) -> Result<smartvpn_engine_core::warp::LivePath> {
+        anyhow::bail!("当前内核无法提供代理出站")
+    }
     fn status(&mut self) -> Result<PlaneStatus>;
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()>;
     fn disconnect(&mut self) -> Result<()>;
@@ -316,7 +320,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
+                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
                     )
                     && req
                         .headers()
@@ -442,6 +446,30 @@ fn prepare_probe<P: TunnelDataPlane>(
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "request exceeds 1 MiB");
     let args: Value = serde_json::from_slice(&bytes)?;
+    if req.url().split('?').next() == Some("/api/nodes/warp") {
+        #[cfg(feature = "smartvpn-engine")]
+        {
+            let request: smartvpn_engine_core::warp::Request = serde_json::from_value(args)?;
+            let existing = store.warp_input(&request)?;
+            let mut plane = plane.lock().unwrap();
+            let path = if request.via_current() {
+                Some(plane.warp_path(existing.as_ref())?)
+            } else {
+                ensure!(existing.is_none() || !plane.status()?.connected, "直连重新优选前请先断开连接");
+                None
+            };
+            let dir = store.dir.clone();
+            return Ok(Box::new(move || {
+                let mut store = Store::background(&dir)?;
+                let summary = smartvpn_engine_core::warp::provision_blocking(existing, path, |prior, node| {
+                    store.save_warp(prior, node).map_err(std::io::Error::other)
+                })?;
+                Ok(serde_json::to_vec(&summary)?)
+            }));
+        }
+        #[cfg(not(feature = "smartvpn-engine"))]
+        anyhow::bail!("WARP 需要原生内核");
+    }
     if req.url().split('?').next() == Some("/api/nodes/chain/stage") {
         #[cfg(feature = "smartvpn-engine")]
         {

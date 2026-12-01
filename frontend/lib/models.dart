@@ -1526,7 +1526,7 @@ String nodeTransportProtocol(ProxyNode node) {
   if (kind == 'hysteria2' || kind == 'hysteria' || kind == 'tuic') {
     return 'QUIC/UDP';
   }
-  if (kind == 'wireguard' || node.network.trim().toLowerCase() == 'udp') {
+  if (kind == 'warp' || kind == 'wireguard' || node.network.trim().toLowerCase() == 'udp') {
     return 'UDP';
   }
   return 'TCP';

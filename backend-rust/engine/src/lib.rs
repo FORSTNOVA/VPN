@@ -2,6 +2,7 @@
 pub mod chain;
 pub mod hop_trace;
 pub mod dialer;
+pub mod warp;
 pub mod ffi;
 pub mod http_connect;
 pub mod protocol;

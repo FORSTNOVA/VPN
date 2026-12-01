@@ -2,6 +2,7 @@
 
 pub mod anytls;
 pub mod ss;
+pub mod warp;
 pub mod trojan;
 pub mod vless;
 pub mod hysteria2;

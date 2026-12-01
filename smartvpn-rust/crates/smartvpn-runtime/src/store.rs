@@ -362,6 +362,24 @@ impl Store {
     pub fn manual_nodes(&self) -> Result<Vec<Value>> {
         self.values("SELECT json_object('name',name,'type',json_extract(config,'$.type'),'server',json_extract(config,'$.server'),'port',json_extract(config,'$.port'),'addedAt',added_at) FROM manual_nodes ORDER BY rowid")
     }
+    #[cfg(feature = "smartvpn-engine")]
+    pub fn warp_input(&self, request: &smartvpn_engine_core::warp::Request) -> Result<Option<Value>> {
+        let rows = self.values("SELECT config FROM manual_nodes WHERE json_extract(config,'$.type')='warp'")?;
+        Ok(request.existing(&rows)?.cloned())
+    }
+
+    #[cfg(feature = "smartvpn-engine")]
+    pub fn save_warp(&mut self, prior: Option<&Value>, node: &Value) -> Result<()> {
+        let name = node["name"].as_str().unwrap();
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(old) = prior {
+            ensure!(tx.execute("UPDATE manual_nodes SET config=? WHERE name=? AND config=?", params![node.to_string(), name, old.to_string()])? == 1, "WARP 节点已修改或删除");
+        } else {
+            ensure!(tx.execute("INSERT INTO manual_nodes(name,uri,config,added_at) SELECT ?1,'',?2,unixepoch() WHERE NOT EXISTS(SELECT 1 FROM active_catalog, json_each(active_catalog.doc,'$.proxies') WHERE json_extract(value,'$.name')=?1)", params![name,node.to_string()])? == 1, "WARP 节点名称冲突");
+        }
+        tx.commit()?;
+        Ok(())
+    }
     pub fn add_node(&self, data: &Value) -> Result<Value> {
         let uri = data["uri"].as_str().context("missing uri")?;
         let n = node::parse(
@@ -473,6 +491,35 @@ pub fn web_url(value: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "smartvpn-engine")]
+    #[test]
+    fn warp_reselection_preserves_identity_and_saved_chain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let original = json!({"name":"warp-fixture","type":"warp","server":"192.0.2.9","port":2408,
+            "ip":"10.8.0.2","ipv6":"fd00::2","public-key":key,"private-key":key,"reserved-bits":[3,2,1],
+            "warp-endpoints":["192.0.2.9:2408"],"udp":true});
+        store.save_warp(None, &original)?;
+        store.select("warp-fixture")?;
+        store.add_node(&json!({"name":"entry","uri":"socks5://127.0.0.1:1080"}))?;
+        let chain = json!({"original":"","name":"test","hops":["entry","warp-fixture"]});
+        store.save_profile(&chain)?;
+        store.set_chain(&chain)?;
+        let mut optimized = original.clone();
+        optimized["port"] = json!(1701);
+        store.save_warp(Some(&original), &optimized)?;
+        assert!(store.save_warp(Some(&original), &original).is_err());
+        drop(store);
+        let store = Store::open(dir.path())?;
+        let request = serde_json::from_value(json!({"action":"optimize","name":"warp-fixture"}))?;
+        assert_eq!(store.warp_input(&request)?, Some(optimized));
+        let public = store.nodes()?;
+        assert_eq!(public["chain"]["hops"], chain["hops"]);
+        assert!(!public.to_string().contains(key));
+        Ok(())
+    }
+
     #[test]
     fn deleting_active_profile_releases_selection() {
         let mut s =

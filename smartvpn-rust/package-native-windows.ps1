@@ -55,6 +55,7 @@ Check-Exit 'Remove native compiler profile paths'
 Copy-Item -LiteralPath "$repo/.tools/gopath/pkg/mod/github.com/metacubex/sing-tun@v0.4.24/internal/wintun/amd64/wintun.dll" -Destination "$stage/wintun.dll"
 New-Item -ItemType Directory "$stage/LICENSES" | Out-Null
 Copy-Item "$PSScriptRoot/vendor/clash-rs/LICENSE" "$stage/LICENSES/Apache-2.0-clash-rs.txt"
+Copy-Item "$repo/frontend/android/app/src/main/assets/licenses/BSD-3-Clause-BoringTun.txt" "$stage/LICENSES/"
 New-Item -ItemType File "$stage/portable.txt" | Out-Null
 [IO.File]::WriteAllLines("$stage/README-rust-pure.txt", @(
     "SmartVPN $version | Windows x64 | smartvpn-engine",
