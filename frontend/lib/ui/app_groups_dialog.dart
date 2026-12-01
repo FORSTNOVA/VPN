@@ -9,7 +9,7 @@ typedef _Group = Map<String, dynamic>;
 
 Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map<String, dynamic>> current,
     List<String> nodes, bool android,
-    {required ProbeBook probes, required SpeedBook speeds, Map<String, String>? chains}) {
+    {required ProbeBook probes, required SpeedBook speeds, Map<String, String> nodeLabels = const {}, Map<String, String>? chains}) {
   final draft = [...current];
   return showDialog<List<_Group>>(
     context: context,
@@ -25,7 +25,7 @@ Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map
                   for (final app in (draft[i]['apps'] as List).cast<String>())
                     app: draft[i]['name'] as String,
             },
-            nodes: nodes,
+            nodes: nodes, nodeLabels: nodeLabels,
             chains: chains, probes: probes, speeds: speeds,
             android: android,
           ),
@@ -56,8 +56,8 @@ Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map
                 ),
                 title: Text(draft[i]['name'] as String),
                 subtitle: Text(switch (draft[i]['targetType']) {
-                  'node' => draft[i]['targetNode'] as String,
-                  'policy' => '自动选优 · ${(draft[i]['targetNodes'] as List).join('、')}',
+                  'node' => nodeLabels[draft[i]['targetNode']] ?? draft[i]['targetNode'] as String,
+                  'policy' => '自动选优 · ${(draft[i]['targetNodes'] as List).map((n) => nodeLabels[n] ?? n).join('、')}',
                   'chain' =>
                     '代理链 · ${chains?[draft[i]['targetChainId']] ?? "链已不可用"}',
                   'direct' => '直连 (DIRECT)',
@@ -92,6 +92,7 @@ class _GroupEditor extends StatefulWidget {
   final _Group? group;
   final Map<String, String> occupied;
   final List<String> nodes;
+  final Map<String,String> nodeLabels;
   final Map<String, String>? chains;
   final ProbeBook probes;
   final SpeedBook speeds;
@@ -99,7 +100,7 @@ class _GroupEditor extends StatefulWidget {
   const _GroupEditor(
       {required this.group,
       required this.occupied,
-      required this.nodes,
+      required this.nodes, required this.nodeLabels,
       required this.chains, required this.probes, required this.speeds,
       required this.android});
 
@@ -259,7 +260,7 @@ class _GroupEditorState extends State<_GroupEditor> {
                     if (type == 'policy')
                       FormField<List<String>>(validator: (_) => members.length < 2 ? '请选择至少两个节点' : null,
                         builder: (field) => Column(children: [
-                          PolicyMembers(probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() { members = v; field.didChange(v); })),
+                          PolicyMembers(nodeLabels: widget.nodeLabels, probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() { members = v; field.didChange(v); })),
                           if (field.errorText != null) Text(field.errorText!),
                         ])),
                     if (type == 'node')
@@ -267,7 +268,7 @@ class _GroupEditorState extends State<_GroupEditor> {
                         validator: (_) => widget.nodes.contains(node) ? null : '请选择可用节点',
                         builder: (field) => InputDecorator(
                           decoration: InputDecoration(labelText: '目标节点', errorText: field.errorText),
-                          child: PolicyMembers(single: true, nodes: widget.nodes,
+                          child: PolicyMembers(nodeLabels: widget.nodeLabels, single: true, nodes: widget.nodes,
                             probes: widget.probes, speeds: widget.speeds,
                             selected: [if (node != null) node!],
                             onChanged: (v) => setState(() { node = v.single; field.didChange(node); })),

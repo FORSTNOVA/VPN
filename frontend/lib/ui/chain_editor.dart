@@ -5,6 +5,7 @@ import 'hop_trace.dart';
 class ChainEditor extends StatefulWidget {
   final List<String> available;
   final Map<String, String> nodeGroups;
+  final Map<String, String> nodeLabels;
   final Map<String, String> nodeTransports;
   final List<String> initialHops;
   final String initialName;
@@ -23,6 +24,7 @@ class ChainEditor extends StatefulWidget {
     required this.available,
     this.nodeGroups = const {},
     this.nodeTransports = const {},
+    this.nodeLabels = const {},
     required this.initialHops,
     required this.initialName,
     this.initialBackups,
@@ -115,6 +117,7 @@ class _ChainEditorState extends State<ChainEditor> {
         current: current,
         nodes: candidates,
         nodeGroups: widget.nodeGroups,
+        nodeLabels: widget.nodeLabels,
         nodeTransports: widget.nodeTransports,
       ),
     );
@@ -151,6 +154,7 @@ class _ChainEditorState extends State<ChainEditor> {
         title: '选择第 ${_hops.length + 1} 跳节点',
         nodes: candidates,
         nodeGroups: widget.nodeGroups,
+        nodeLabels: widget.nodeLabels,
         nodeTransports: widget.nodeTransports,
       ),
     );
@@ -174,6 +178,7 @@ class _ChainEditorState extends State<ChainEditor> {
           title: '选择第 ${index + 1} 跳的候选节点',
           nodes: widget.available.where((n) => !_used.contains(n)).toList(),
           nodeGroups: widget.nodeGroups,
+        nodeLabels: widget.nodeLabels,
           nodeTransports: widget.nodeTransports),
     );
     if (mounted && selected != null) {
@@ -390,7 +395,7 @@ class _ChainEditorState extends State<ChainEditor> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    hopName,
+                    widget.nodeLabels[hopName] ?? hopName,
                     softWrap: true,
                     style: const TextStyle(
                       fontSize: 14,
@@ -418,7 +423,7 @@ class _ChainEditorState extends State<ChainEditor> {
               for (final backup in _backups[hopName] ?? <String>[])
                 ListTile(
                     dense: true,
-                    title: Text(backup),
+                    title: Text(widget.nodeLabels[backup] ?? backup),
                     leading: const Icon(Icons.alt_route),
                     trailing: IconButton(
                         tooltip: '移除候选节点',
@@ -530,6 +535,7 @@ class _NodeSelectionSheet extends StatefulWidget {
   final String? current;
   final List<String> nodes;
   final Map<String, String> nodeGroups;
+  final Map<String, String> nodeLabels;
   final Map<String, String> nodeTransports;
   final ProbeBook book;
   final List<String> prefix;
@@ -540,6 +546,7 @@ class _NodeSelectionSheet extends StatefulWidget {
     required this.nodes,
     required this.nodeGroups,
     this.nodeTransports = const {},
+    this.nodeLabels = const {},
     required this.book,
     required this.prefix,
   });
@@ -579,9 +586,10 @@ class _NodeSelectionSheetState extends State<_NodeSelectionSheet> {
   Widget _nodeTile(String node) {
     final current = node == widget.current;
     final transport = widget.nodeTransports[node] ?? '';
+    final label = widget.nodeLabels[node] ?? node;
     return ListTile(
       dense: true,
-      title: Text(transport.isEmpty ? node : '$node [$transport]',
+      title: Text(transport.isEmpty ? label : '$label [$transport]',
           style: TextStyle(
             fontWeight: current ? FontWeight.bold : FontWeight.normal,
             color: current ? Theme.of(context).colorScheme.primary : null,
@@ -605,7 +613,7 @@ class _NodeSelectionSheetState extends State<_NodeSelectionSheet> {
       final group = _groupOf(node);
       final bucket = matches.putIfAbsent(group, () => []);
       if (group.toLowerCase().contains(query) ||
-          node.toLowerCase().contains(query)) {
+          (widget.nodeLabels[node] ?? node).toLowerCase().contains(query)) {
         bucket.add(node);
         total++;
       }

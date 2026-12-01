@@ -124,6 +124,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _chainName = '';
   List<String> _chainHops = const [];
 
+  Map<String, String> get _warpLabels => {
+    for (final node in _nodes)
+      if (node.type.toLowerCase() == 'warp') node.name: node.displayName,
+  };
+  String _displayPath(String path) {
+    final labels = _warpLabels;
+    return path.split(' → ').map((hop) => labels[hop] ?? hop).join(' → ');
+  }
+
   String _nodeLabel(String name) =>
       name == 'SmartVPNChain' && _chainEnabled ? _chainHops.join(' → ') : name;
   DiagnoseReport? _diagnose;
@@ -395,7 +404,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _pushTrayStatus() async {
     await _invokeLifecycle('setStatus', {
-      'tooltip': trayTooltip(connected: _connected, node: _activeNode),
+      'tooltip': trayTooltip(connected: _connected, node: _displayPath(_activeNode)),
       'connected': _connected,
     });
     await _pushDesktopPetStatus();
@@ -1145,6 +1154,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 final saved =
                     await Navigator.of(context).push<bool>(MaterialPageRoute(
                         builder: (_) => ChainEditor(
+                              nodeLabels: _warpLabels,
                               traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
                               available:
                                   _nodes.map((n) => n.name).toSet().toList(),
@@ -2497,7 +2507,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                                Text(node.name,
+                                                Text(_displayPath(node.name),
                                                     overflow:
                                                         TextOverflow.ellipsis,
                                                     style: const TextStyle(
@@ -2531,7 +2541,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                   : Tokens.warn)),
                                     ),
                                     Expanded(
-                                        child: Text(node.name,
+                                        child: Text(_displayPath(node.name),
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                                 fontSize: 12.5))),

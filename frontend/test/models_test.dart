@@ -8,6 +8,17 @@ import 'package:smartvpn_windows/tokens.dart';
 
 void main() {
   group('ProxyNode.fromJson', () {
+    test('WARP labels show measured exit countries and keep selection IDs stable', () {
+      final data = {'type': 'warp', 'name': 'Cloudflare WARP 12345678'};
+      expect(ProxyNode.fromJson(data).displayName, '【地区待测】Cloudflare WARP 12345678');
+      final node = ProxyNode.fromJson({...data, 'warpRankings': {
+        'direct': {'entries': [{'exitCountry': 'CN'}, {'exitCountry': 'SG'}]},
+        'relay': {'entries': [{'exitCountry': 'US'}]},
+        'legacy': {'entries': [{'warmMs': 42}]},
+      }});
+      expect(node.name, data['name']);
+      expect(node.displayName, '【中国大陆 CN / 美国 US】Cloudflare WARP 12345678');
+    });
     test('reads every field the local service sends', () {
       final node = ProxyNode.fromJson(const {
         'name': '香港 01',

@@ -36,16 +36,17 @@ String siteHost(String input) {
 
 Future<List<Map<String, dynamic>>?> editSiteRoutes(
   BuildContext context,
-  List<Map<String, dynamic>> rules, List<String> nodes, ProbeBook probes, SpeedBook speeds
+  List<Map<String, dynamic>> rules, List<String> nodes, ProbeBook probes, SpeedBook speeds, {Map<String,String> nodeLabels = const {}}
 ) {
   return showDialog<List<Map<String, dynamic>>>(
     context: context,
-    builder: (_) => _SiteRoutesDialog(rules, nodes, probes, speeds),
+    builder: (_) => _SiteRoutesDialog(rules, nodes, probes, speeds, nodeLabels),
   );
 }
 
 class _SiteRoutesDialog extends StatefulWidget {
-  const _SiteRoutesDialog(this.rules, this.nodes, this.probes, this.speeds);
+  const _SiteRoutesDialog(this.rules, this.nodes, this.probes, this.speeds, this.nodeLabels);
+  final Map<String,String> nodeLabels;
   final ProbeBook probes;
   final SpeedBook speeds;
   final List<String> nodes;
@@ -145,7 +146,7 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
                   selected: {action},
                   onSelectionChanged: (s) => setState(() => action = s.single),
                 ),
-                if (action == 'policy') PolicyMembers(probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() => members = v)),
+                if (action == 'policy') PolicyMembers(nodeLabels: widget.nodeLabels, probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() => members = v)),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('包含子域名'),
@@ -162,7 +163,7 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
                     contentPadding: EdgeInsets.zero,
                     title: Text(rule['host'] as String),
                     subtitle: Text(
-                      '${rule['action'] == 'policy' ? '自动选优 · ${(rule['targetNodes'] as List).join('、')}' : rule['action'] == 'direct' ? '直连' : '走代理'} · ${rule['includeSubdomains'] == true ? '含子域名' : '仅此主机'}',
+                      '${rule['action'] == 'policy' ? '自动选优 · ${(rule['targetNodes'] as List).map((n) => widget.nodeLabels[n] ?? n).join('、')}' : rule['action'] == 'direct' ? '直连' : '走代理'} · ${rule['includeSubdomains'] == true ? '含子域名' : '仅此主机'}',
                     ),
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                       IconButton(

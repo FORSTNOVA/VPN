@@ -499,13 +499,13 @@ fn prepare_probe<P: TunnelDataPlane>(
         }
     }
     let chain = if backups.is_empty() {
-        config::chain_nodes(catalog, &hops)?
+        config::chain_nodes(catalog, &hops)
     } else {
-        config::compile_chain(&store.dir, &catalog, &hops, &backups, config::ROUTE_PREFIX)?
+        config::compile_chain(&store.dir, &catalog, &hops, &backups, config::ROUTE_PREFIX)
     };
     if req.url().split('?').next() == Some("/api/nodes/ip") {
         ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
-        let job = plane.lock().unwrap().ip_job(chain)?;
+        let job = plane.lock().unwrap().ip_job(chain?)?;
         return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
     }
     let measured = chrono::Utc::now().timestamp_millis();
@@ -517,7 +517,7 @@ fn prepare_probe<P: TunnelDataPlane>(
                 .filter(|n| matches!(n, 10 | 30 | 100))
                 .context("invalid speed test size")?,
         };
-        let job = plane.lock().unwrap().speed_job(chain, mb)?;
+        let job = plane.lock().unwrap().speed_job(chain?, mb)?;
         return Ok(Box::new(move || {
             let mut row = match job() {
                 Ok(sample) => sample,
@@ -533,10 +533,10 @@ fn prepare_probe<P: TunnelDataPlane>(
         Some(url) => store::web_url(url.as_str().context("invalid probe URL")?)?.to_string(),
         None => checks::target(&store.dir)?,
     };
-    let job = plane.lock().unwrap().probe_job(chain, target.clone())?;
+    let job = chain.and_then(|nodes| plane.lock().unwrap().probe_job(nodes, target.clone()));
     let db = store::existing_connection(&store.dir, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Ok(Box::new(move || {
-        let result = job();
+        let result = job.and_then(|run| run());
         let key = if backups.is_empty() {
             json!(hops)
         } else {
@@ -548,7 +548,14 @@ fn prepare_probe<P: TunnelDataPlane>(
                 row["delay"] = json!(first);
                 row["warmDelay"] = json!(warm);
             }
-            Err(e) => row["error"] = json!(http::redact(&e.to_string())),
+            Err(e) => {
+                row["error"] = json!(http::redact(&e.to_string()));
+                #[cfg(feature = "smartvpn-engine")]
+                {
+                    row["failureStage"] = json!(e.downcast_ref::<smartvpn_engine_core::LatencyError>()
+                        .map_or("准备代理路径", |failure| failure.stage));
+                }
+            }
         }
         db.execute("INSERT OR REPLACE INTO probe_results(name,latency_ms,error,timestamp,report) VALUES(?,?,?,?,?)",rusqlite::params![serde_json::to_vec(&key)?,row["delay"].as_i64(),row["error"].as_str(),measured/1000,row.to_string()])?;
         Ok(serde_json::to_vec(&row)?)

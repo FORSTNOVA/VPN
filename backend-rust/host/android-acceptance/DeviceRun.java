@@ -17,6 +17,8 @@ public final class DeviceRun extends Instrumentation {
     private boolean requireReadHost;
     private boolean requireWriteHost;
     private boolean testLiveMerge;
+    private boolean physicalRegression;
+    private File isolatedProfile;
     private String nodeLink;
     private String sessionMode;
     private boolean secondHop, tunPackets;
@@ -32,6 +34,7 @@ public final class DeviceRun extends Instrumentation {
         if (args != null) {
             requireWriteHost = "1".equals(args.getString("writeHost"));
             testLiveMerge = "1".equals(args.getString("liveMerge"));
+            physicalRegression = "1".equals(args.getString("physicalRegression"));
             requireReadHost = "1".equals(args.getString("readHost"));
             tunPackets = "true".equals(args.getString("tunPackets"));
             packetRun = args.getString("packetRun");
@@ -330,7 +333,8 @@ public final class DeviceRun extends Instrumentation {
         Bundle result = new Bundle();
         boolean passed = false, added = false;
         String subscriptionId = null;
-        try (Fixture node = storeStep == null && nodeLink == null ? new Fixture() : null) {
+        try (Fixture node = storeStep == null && nodeLink == null ? new Fixture() : null;
+             Fixture entry = physicalRegression ? new Fixture() : null) {
             app = getTargetContext();
             if ("profile-history".equals(storeStep)) {
                 // Populate one deterministic row in the previous APK's closed database.
@@ -349,8 +353,15 @@ public final class DeviceRun extends Instrumentation {
                 bootstrap = new JSONObject((String)bridge.getMethod("start", String.class, String.class)
                     .invoke(null, app.getFilesDir().getAbsolutePath(), "com/smartvpn/client/CoreBridge"));
             } else {
+                Context startup = app;
+                if (physicalRegression) {
+                    isolatedProfile = java.nio.file.Files.createTempDirectory(app.getCacheDir().toPath(), "acceptance-").toFile();
+                    startup = new ContextWrapper(app) {
+                        @Override public File getFilesDir() { return isolatedProfile; }
+                    };
+                }
                 bootstrap = new JSONObject(
-                    (String) bridge.getMethod("startConfigured", Context.class).invoke(null, app));
+                    (String) bridge.getMethod("startConfigured", Context.class).invoke(null, startup));
             }
             check(bootstrap.has("port"), "bootstrap failed: " + bootstrap.optString("error"));
             if (nodeLink != null) {
@@ -397,8 +408,28 @@ public final class DeviceRun extends Instrumentation {
             }
             check(hasNode("nodes", NAME),
                 "new manual node missing from node catalog");
-            for (boolean revoke : new boolean[] {false, true, false}) {
-                api("PUT", "nodes/select", new JSONObject().put("name", NAME));
+            if (physicalRegression) {
+                JSONObject query = new JSONObject().put("hops", new org.json.JSONArray().put("missing"));
+                JSONObject failure = api("POST", "nodes/chain/probe", query);
+                check("准备代理路径".equals(failure.getString("failureStage")), "incorrect path error stage");
+                failure = api("POST", "nodes/chain/probe", new JSONObject()
+                        .put("hops", new org.json.JSONArray().put(NAME)));
+                check("TLS 握手".equals(failure.getString("failureStage")), "incorrect TLS error stage: " + failure);
+                report("probe distinguished unknown node from a TLS failure through VLESS");
+            }
+            int cycle = 0;
+            for (boolean revoke : physicalRegression ? new boolean[] {false, false} : new boolean[] {false, true, false}) {
+                boolean chained = physicalRegression && ++cycle == 2;
+                if (chained) {
+                    entry.allowedExitPort = node.server.getLocalPort();
+                    String entryName = NAME + "-entry";
+                    api("POST", "nodes/manual", new JSONObject().put("name", entryName).put("uri",
+                        "vless://" + entry.id + "@127.0.0.1:" + entry.server.getLocalPort() + "?type=tcp#" + entryName));
+                    api("PUT", "nodes/chain/profile", new JSONObject().put("name", "fixture-chain")
+                        .put("hops", new org.json.JSONArray().put(entryName).put(NAME)));
+                } else {
+                    api("PUT", "nodes/select", new JSONObject().put("name", NAME));
+                }
                 startAndConnect();
                 check(api("GET", "state", null).getBoolean("connected"), "kernel idle");
                 check(read(new FileInputStream("/proc/self/maps")).contains("libsmartvpn_host.so"),
@@ -409,7 +440,7 @@ public final class DeviceRun extends Instrumentation {
                 NetworkInterface link = NetworkInterface.getByInetAddress(InetAddress.getByName("172.16.0.1"));
                 check(link != null && link.isUp(), "VPN interface missing");
                 String iface = link.getName();
-                if (testLiveMerge) {
+                if (testLiveMerge && !chained) {
                     api("POST", "subscriptions/merge", null);
                     api("PUT", "nodes/select", new JSONObject().put("name", mergedNode));
                     check(NetworkInterface.getByName(iface).getIndex() == link.getIndex(),
@@ -417,6 +448,10 @@ public final class DeviceRun extends Instrumentation {
                     report("live merge selected subscription node on original interface");
                 }
                 peer(node, "probe");
+                if (chained) {
+                    check(entry.relayed.get() > 0, "entry did not relay the cross-UID challenge to the exit");
+                    report("two-hop VLESS chain carried the cross-UID TCP challenge");
+                }
                 for (int i=0; !api("GET", "traffic", null).getBoolean("available"); i++) {
                     check(i < 50, "traffic monitor unavailable");
                     Thread.sleep(100);
@@ -480,6 +515,18 @@ public final class DeviceRun extends Instrumentation {
                     result.putString("cleanup", e.toString());
                     passed = false;
                 }
+            if (isolatedProfile != null) {
+                try {
+                    bridge.getMethod("stop").invoke(null);
+                    try (java.util.stream.Stream<java.nio.file.Path> paths = java.nio.file.Files.walk(isolatedProfile.toPath())) {
+                        for (java.nio.file.Path path : paths.sorted(java.util.Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new))
+                            java.nio.file.Files.delete(path);
+                    }
+                } catch (Exception e) {
+                    result.putString("isolatedCleanup", e.toString());
+                    passed = false;
+                }
+            }
             finish(passed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
         }
     }

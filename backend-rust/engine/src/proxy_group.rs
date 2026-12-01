@@ -82,57 +82,83 @@ pub async fn probe_delay(node: &Arc<dyn OutboundDialer>, endpoint: &str, timeout
 
 pub const DEFAULT_LATENCY_URL: &str = "https://cp.cloudflare.com/generate_204";
 
+#[derive(Debug)]
+pub struct LatencyError {
+    pub stage: &'static str,
+    source: io::Error,
+}
+
+impl LatencyError {
+    pub fn new(stage: &'static str, source: io::Error) -> Self {
+        Self { stage, source }
+    }
+}
+
+impl std::fmt::Display for LatencyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for LatencyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// The first sample includes dialing and TLS. The second starts on the same HTTP connection.
-pub async fn probe_latency_pair(node: &Dialer, endpoint: &str, timeout_ms: u64) -> io::Result<(u64, u64)> {
-    let url = endpoint.parse::<http::Uri>().map_err(io::Error::other)?;
+pub async fn probe_latency_pair(node: &Dialer, endpoint: &str, timeout_ms: u64) -> Result<(u64, u64), LatencyError> {
+    let mut stage = "校验测速网址";
+    let url = endpoint.parse::<http::Uri>().map_err(|e| LatencyError::new(stage, io::Error::other(e)))?;
     if !matches!(url.scheme_str(), Some("http" | "https")) || url.host().is_none() {
-        return Err(io::Error::other("invalid probe URL"));
+        return Err(LatencyError::new(stage, io::Error::other("invalid probe URL")));
     }
     timeout(Duration::from_millis(timeout_ms), async {
         let start = Instant::now();
-        let stream = open_probe_stream(node, &url).await?;
+        let stream = open_probe_stream(node, &url, &mut stage).await?;
+        stage = "HTTP 握手";
         let (mut sender, connection) = hyper::client::conn::http1::handshake(
             hyper_util::rt::TokioIo::new(stream)
         ).await.map_err(io::Error::other)?;
-        let requests = async move {
-            let mut elapsed = [0; 2];
-            for (i, label) in ["first", "unified"].iter().enumerate() {
-                let request = http::Request::head(url.path_and_query().map_or("/", |p| p.as_str()))
-                    .header(http::header::HOST, url.authority().unwrap().as_str())
-                    .body(http_body_util::Empty::<bytes::Bytes>::new()).map_err(io::Error::other)?;
-                let since = if i == 0 { start } else { Instant::now() };
-                let response = sender.send_request(request).await
-                    .map_err(|e| io::Error::other(format!("{label} latency request: {e}")))?;
-                if !response.status().is_success() {
-                    return Err(io::Error::other(format!("{label} latency HTTP {}", response.status())));
-                }
-                elapsed[i] = since.elapsed().as_millis().max(1) as u64;
+        let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        let mut elapsed = [0; 2];
+        for (i, label) in ["first", "unified"].iter().enumerate() {
+            stage = if i == 0 { "首次 HTTP 请求" } else { "复用连接请求" };
+            let request = http::Request::head(url.path_and_query().map_or("/", |p| p.as_str()))
+                .header(http::header::HOST, url.authority().unwrap().as_str())
+                .body(http_body_util::Empty::<bytes::Bytes>::new()).map_err(io::Error::other)?;
+            let since = if i == 0 { start } else { Instant::now() };
+            let response = sender.send_request(request).await
+                .map_err(|e| io::Error::other(format!("{label} latency request: {e}")))?;
+            if !response.status().is_success() {
+                return Err(io::Error::other(format!("{label} latency HTTP {}", response.status())));
             }
-            Ok((elapsed[0], elapsed[1]))
-        };
-        let (sample, driver) = tokio::join!(requests, connection);
-        let pair = sample?;
-        driver.map_err(io::Error::other)?;
-        Ok(pair)
-    }).await.map_err(io::Error::other)?
+            elapsed[i] = since.elapsed().as_millis().max(1) as u64;
+        }
+        Ok((elapsed[0], elapsed[1]))
+    }).await.map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e)).and_then(|result| result)
+        .map_err(|source| LatencyError::new(stage, source))
 }
 
-async fn open_probe_stream(node: &Dialer, url: &http::Uri) -> io::Result<BoxedStream> {
+async fn open_probe_stream(node: &Dialer, url: &http::Uri, stage: &mut &'static str) -> io::Result<BoxedStream> {
     let host = url
         .host()
         .expect("validated probe URI")
         .trim_matches(['[', ']']);
     let tls = url.scheme_str() == Some("https");
     let target = TargetAddr::domain(host, url.port_u16().unwrap_or(if tls { 443 } else { 80 }));
+    *stage = "建立代理连接";
     let mut stream = node.dial_tcp(&target).await?;
     if tls {
+        *stage = "TLS 握手";
         stream = connect_tls(stream, host, &TlsConfig::default()).await?;
     }
     Ok(stream)
 }
 
 async fn probe(node: &Dialer, url: &http::Uri) -> io::Result<()> {
-    let mut stream = open_probe_stream(node, url).await?;
+    let mut stage = "建立代理连接";
+    let mut stream = open_probe_stream(node, url, &mut stage).await?;
     let path = url.path_and_query().map_or("/", |p| p.as_str());
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -354,9 +380,31 @@ mod failover_test {
     }
 
     #[tokio::test]
+    async fn second_http_failure_is_reported_as_a_warm_request_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for status in ["204 No Content", "503 Service Unavailable"] {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let node: Dialer = Arc::new(DirectDialer);
+        let error = probe_latency_pair(&node, &url, 2000).await.unwrap_err();
+        assert_eq!(error.stage, "复用连接请求");
+        assert!(error.to_string().contains("503"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn latency_pair_uses_two_heads_on_one_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/check?id=1", listener.local_addr().unwrap());
+        let (release, keep_alive) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             for delay in [100, 5] {
@@ -368,10 +416,13 @@ mod failover_test {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
             }
+            // The remote may keep the successful HTTP connection open indefinitely.
+            keep_alive.await.unwrap();
         });
         let node: Dialer = Arc::new(DirectDialer);
         let (first, unified) = probe_latency_pair(&node, &url, 2000).await.unwrap();
         assert!(first >= 100 && unified >= 5 && unified < first);
+        release.send(()).unwrap();
         server.await.unwrap();
     }
 

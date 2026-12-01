@@ -354,7 +354,7 @@ impl Store {
         )?;
         let (backups,names,sessions):(String,String,String)=self.db.query_row("SELECT json_group_object(name,json(backups)),json_group_object(name,name),json_group_object(name,json(sessions)) FROM chain_profiles",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let active_label:Option<String>=self.db.query_row("SELECT (SELECT name FROM subscriptions WHERE url=(SELECT json_extract(value,'$') FROM settings WHERE key='subscriptionUrl'))",[],|r|r.get(0))?;
-        let nodes=self.configs()?.into_iter().map(|n|json!({"name":n["name"],"type":n["type"],"network":n["network"],"tls":n["tls"],"sourceLabel":if manual.contains(&n["name"]){Some("手动节点")}else{n["smartvpn-source"].as_str().or(active_label.as_deref())},"manual":manual.contains(&n["name"]),"selected":n["name"].as_str()==selected.as_deref()})).collect::<Vec<_>>();
+        let nodes=self.configs()?.into_iter().map(|n|json!({"name":n["name"],"type":n["type"],"warpRankings":n["warp-rankings"],"network":n["network"],"tls":n["tls"],"sourceLabel":if manual.contains(&n["name"]){Some("手动节点")}else{n["smartvpn-source"].as_str().or(active_label.as_deref())},"manual":manual.contains(&n["name"]),"selected":n["name"].as_str()==selected.as_deref()})).collect::<Vec<_>>();
         Ok(
             json!({"nodes":nodes,"selectedNode":selected,"selectionMode":"manual","chain":chain,"chains":serde_json::from_str::<Value>(&profiles)?,"chainSessions":serde_json::from_str::<Value>(&sessions)?,"wsEarlyDataSupported":true,"chainBackups":serde_json::from_str::<Value>(&backups)?,"appGroupChains":serde_json::from_str::<Value>(&names)?}),
         )

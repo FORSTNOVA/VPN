@@ -180,21 +180,58 @@ async fn register() -> io::Result<Value> {
 
 pub type Underlay = Arc<dyn OutboundDialer>;
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Measurement {
+    pub endpoint: SocketAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_country: Option<String>,
+    pub cold_ms: u64,
+    pub warm_ms: u64,
+    pub udp_ms: u64,
+    pub successes: usize,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+pub struct Ranking {
+    pub label: String,
+    pub entries: Vec<Measurement>,
+}
+
+pub type Rankings = std::collections::BTreeMap<String, Ranking>;
+
+#[derive(Clone)]
+pub struct PathId {
+    pub key: String,
+    pub label: String,
+}
+
+impl PathId {
+    pub fn direct() -> Self {
+        Self { key: "direct".into(), label: "直连".into() }
+    }
+}
+
+pub struct ProbePath {
+    pub id: PathId,
+    pub dialer: Underlay,
+}
+
 pub struct LivePath {
     pub runtime: tokio::runtime::Handle,
-    pub dialer: Underlay,
+    pub path: ProbePath,
 }
 
 pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
     existing: Option<Value>,
-    underlay: Option<Underlay>,
+    path: Option<ProbePath>,
     mut save: impl FnMut(Option<Value>, Value) -> F + Send,
 ) -> io::Result<Value> {
     static SELECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = SELECTION
         .try_lock()
         .map_err(|_| io::Error::other("WARP 入口优选正在进行"))?;
-    if underlay.as_ref().is_some_and(|out| out.udp().is_none()) {
+    if path.as_ref().is_some_and(|p| p.dialer.udp().is_none()) {
         return Err(io::Error::other("当前节点不支持 UDP 转发，无法测试 WARP 入口"));
     }
     let node = match existing {
@@ -210,7 +247,7 @@ pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
             node
         }
     };
-    let (optimized, summary) = select(&node, underlay).await.map_err(|e| {
+    let (optimized, summary) = select(&node, path).await.map_err(|e| {
         io::Error::other(format!(
             "节点「{}」已保存。所选路径优选失败：{e}",
             node["name"].as_str().unwrap()
@@ -220,8 +257,74 @@ pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
     Ok(summary)
 }
 
-async fn select(prior: &Value, underlay: Option<Underlay>) -> io::Result<(Value, Value)> {
-    let mut node = prior.clone();
+async fn udp_delay(dialer: &Underlay) -> io::Result<u64> {
+    let start = std::time::Instant::now();
+    let resolver = TargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 53)));
+    let mut query = *b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01";
+    query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+    timeout(Duration::from_millis(3500), async {
+        let socket = dialer.udp().expect("WARP has a UDP transport").dial_udp().await?;
+        socket.send_to(&query, &resolver).await?;
+        let mut reply = [0; 1500];
+        let (n, from) = socket.recv_from(&mut reply).await?;
+        if from != resolver || n <= query.len() || reply[..2] != query[..2]
+            || reply[2] & 0xfa != 0x80 || reply[3] & 15 != 0 || reply[4..6] != [0, 1]
+            || reply[6..8] == [0, 0] || reply[12..query.len()] != query[12..]
+        {
+            return Err(io::Error::other("UDP DNS 应答与查询不匹配"));
+        }
+        Ok(start.elapsed().as_millis() as u64)
+    }).await.map_err(|_| io::Error::other("UDP DNS 超时"))?
+}
+
+async fn trace_request(sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Empty<Bytes>>) -> io::Result<String> {
+    let request = http::Request::get("/cdn-cgi/trace")
+        .header("Host", "1.1.1.1")
+        .body(http_body_util::Empty::new()).map_err(io::Error::other)?;
+    sender.ready().await.map_err(io::Error::other)?;
+    let response = sender.send_request(request).await.map_err(io::Error::other)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(io::Error::other(format!("trace HTTP {}", response.status())));
+    }
+    let bytes = Limited::new(response.into_body(), 16 * 1024)
+        .collect().await.map_err(|e| io::Error::other(e.to_string()))?.to_bytes();
+    let trace = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+    if !trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")) {
+        return Err(io::Error::other("trace 未确认 WARP 出口"));
+    }
+    let country = trace.lines().find_map(|line| line.strip_prefix("loc="))
+        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
+        .ok_or_else(|| io::Error::other("trace 缺少有效出口地区"))?;
+    Ok(country.to_owned())
+}
+
+async fn trace_pair(dialer: &Underlay) -> io::Result<(u64, u64, String)> {
+    let cold = std::time::Instant::now();
+    let (mut sender, _driver) = timeout(Duration::from_secs(6), async {
+        let stream = dialer.dial_tcp(&TargetAddr::Ip(SocketAddr::from(([1,1,1,1],443)))).await?;
+        let tls = crate::transport::tls::connect_tls(stream, "1.1.1.1", &Default::default()).await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await.map_err(io::Error::other)?;
+        let driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
+        trace_request(&mut sender).await?;
+        Ok::<_, io::Error>((sender, driver))
+    }).await.map_err(|_| io::Error::other("TCP/HTTPS 冷连接超时"))??;
+    let cold_ms = cold.elapsed().as_millis() as u64;
+    let warm = std::time::Instant::now();
+    let country = timeout(Duration::from_millis(3500), trace_request(&mut sender))
+        .await.map_err(|_| io::Error::other("TCP/HTTPS 热请求超时"))??;
+    Ok((cold_ms, warm.elapsed().as_millis() as u64, country))
+}
+
+async fn measure(dialer: &Underlay) -> io::Result<(u64, u64, u64, String)> {
+    let (cold, warm, country) = trace_pair(dialer)
+        .await.map_err(|e| io::Error::other(format!("TCP/HTTPS: {e}")))?;
+    let udp = udp_delay(dialer).await.map_err(|e| io::Error::other(format!("UDP: {e}")))?;
+    Ok((cold, warm, udp, country))
+}
+
+async fn select(prior: &Value, path: Option<ProbePath>) -> io::Result<(Value, Value)> {
+    let node = prior.clone();
     let bases: Vec<SocketAddr> = serde_json::from_value(node["warp-endpoints"].clone())?;
     let mut candidates = Vec::new();
     for base in bases {
@@ -242,7 +345,11 @@ async fn select(prior: &Value, underlay: Option<Underlay>) -> io::Result<(Value,
     let ip = serde_json::from_value(node["ip"].clone())?;
     let ipv6 = serde_json::from_value(node["ipv6"].clone())?;
     let reserved = serde_json::from_value(node["reserved-bits"].clone())?;
-    let mut best = None;
+    let (id, underlay) = match path {
+        Some(path) => (path.id, Some(path.dialer)),
+        None => (PathId::direct(), None),
+    };
+    let mut entries = Vec::new();
     let mut failures = Vec::new();
     // One identity can roam between endpoints. Concurrent handshakes would steal each other's replies.
     for peer in candidates {
@@ -257,28 +364,39 @@ async fn select(prior: &Value, underlay: Option<Underlay>) -> io::Result<(Value,
         let mut samples = Vec::new();
         for _ in 0..2 {
             let dialer: Arc<dyn OutboundDialer> = Arc::new(Dialer::new(cfg.clone(), underlay.clone())?);
-            match crate::probe_delay(&dialer, "https://1.1.1.1/cdn-cgi/trace", 3500).await {
-                Ok(ms) => samples.push(ms),
+            match measure(&dialer).await {
+                Ok(times) => samples.push(times),
                 Err(e) => failures.push(format!("{peer}: {e}")),
             }
         }
-        if !samples.is_empty() {
-            let mean = samples.iter().sum::<u64>() / samples.len() as u64;
-            let score = (2 - samples.len(), mean, peer);
-            if best.is_none_or(|old| score < old) {
-                best = Some(score);
-            }
+        let successes = samples.len();
+        if successes > 0 {
+            let count = successes as u64;
+            entries.push(Measurement {
+                endpoint: peer, successes,
+                exit_country: samples.last().map(|s| s.3.clone()),
+                cold_ms: samples.iter().map(|s| s.0).sum::<u64>() / count,
+                warm_ms: samples.iter().map(|s| s.1).sum::<u64>() / count,
+                udp_ms: samples.iter().map(|s| s.2).sum::<u64>() / count,
+            });
         }
     }
-    let (missed, delay, peer) = best.ok_or_else(|| {
-        io::Error::other(format!(
-            "WARP 入口均未通过隧道 HTTPS 测试：{}",
-            failures.join(", ")
-        ))
-    })?;
-    node["server"] = json!(peer.ip());
-    node["port"] = json!(peer.port());
-    let summary = json!({"node":{"name":node["name"],"type":"warp","server":peer.ip(),"port":peer.port()},"latencyMs":delay,"successfulProbes":2-missed});
+    save_ranking(node, id, entries, failures)
+}
+
+fn save_ranking(mut node: Value, id: PathId, mut entries: Vec<Measurement>, failures: Vec<String>) -> io::Result<(Value, Value)> {
+    entries.sort_by_key(|e| (std::cmp::Reverse(e.successes), e.warm_ms, e.udp_ms, e.cold_ms, e.endpoint));
+    entries.truncate(3);
+    let best = entries.first().ok_or_else(|| io::Error::other(format!(
+        "没有入口同时通过 TCP 和 UDP：{}", failures.join(", ")
+    )))?.endpoint;
+    if id.key == "direct" {
+        node["server"] = json!(best.ip());
+        node["port"] = json!(best.port());
+    }
+    let ranking = json!(Ranking { label: id.label, entries });
+    node["warp-rankings"][id.key] = ranking.clone();
+    let summary = json!({"node":{"name":node["name"],"type":"warp","server":best.ip(),"port":best.port()},"ranking":ranking});
     Ok((node, summary))
 }
 pub fn provision_blocking(
@@ -288,7 +406,7 @@ pub fn provision_blocking(
 ) -> io::Result<Value> {
     let persist = |prior: Option<Value>, node: Value| std::future::ready(save(prior.as_ref(), &node));
     if let Some(path) = path {
-        return path.runtime.block_on(provision(existing, Some(path.dialer), persist));
+        return path.runtime.block_on(provision(existing, Some(path.path), persist));
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -322,6 +440,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_reads_two_get_bodies_on_one_connection_and_rejects_non_warp() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut stream = BufReader::new(server);
+            for result in ["on", "off"] {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /cdn-cgi/trace HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                }
+                let body = format!("colo=LAX\nloc=JP\nwarp={result}\n");
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client)).await.unwrap();
+        let driver = tokio::spawn(conn);
+        assert_eq!(trace_request(&mut sender).await.unwrap(), "JP");
+        assert!(trace_request(&mut sender).await.unwrap_err().to_string().contains("WARP"));
+        drop(sender);
+        server.await.unwrap();
+        driver.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn rankings_are_independent_and_only_the_matching_prefix_changes_the_peer() {
+        use crate::router::NodeSpec;
+        fn entries(port: u16) -> Vec<Measurement> {
+            [4, 1, 3, 2].map(|n| Measurement {
+                endpoint: SocketAddr::from(([192, 0, 2, n], port)),
+                exit_country: Some("JP".into()), cold_ms: 100, warm_ms: n.into(), udp_ms: 10, successes: 2,
+            }).to_vec()
+        }
+        let base = json!({"name":"W","server":"192.0.2.99","port":2408});
+        let direct = PathId::direct();
+        let (node, _) = save_ranking(base, direct.clone(), entries(500), vec![]).unwrap();
+        let mut relay = NodeSpec::Profiled {
+            node: Box::new(NodeSpec::Socks5(TargetAddr::domain("example.test", 1080), None)),
+            identity: PathId { key: "relay".into(), label: "Relay".into() },
+            rankings: Rankings::new(),
+        };
+        let prefix = relay.apply_warp_path(&direct);
+        let (node, _) = save_ranking(node, prefix.clone(), entries(1701), vec![]).unwrap();
+        assert_eq!(node["port"], 500);
+        let rankings: Rankings = serde_json::from_value(node["warp-rankings"].clone()).unwrap();
+        assert_eq!(rankings.len(), 2);
+        assert_eq!(rankings[&prefix.key].entries.iter().map(|e| e.warm_ms).collect::<Vec<_>>(), [1, 2, 3]);
+        let cfg = Config { peer: "192.0.2.99:2408".parse().unwrap(), ip: [10,0,0,2].into(),
+            ipv6: "::1".parse().unwrap(), secret: [1;32], public: [2;32], reserved:[0;3] };
+        let warp = NodeSpec::Profiled { node: Box::new(NodeSpec::Warp(cfg)), rankings,
+            identity: PathId { key: "warp".into(), label: "W".into() } };
+        let mut chain = NodeSpec::Chain(vec![relay, warp]);
+        chain.apply_warp_path(&direct);
+        let NodeSpec::Chain(nodes) = chain else { unreachable!() };
+        let NodeSpec::Profiled { node, .. } = &nodes[1] else { unreachable!() };
+        let NodeSpec::Warp(cfg) = node.as_ref() else { unreachable!() };
+        assert_eq!(cfg.peer, "192.0.2.1:1701".parse().unwrap());
+    }
+
+    #[tokio::test]
     async fn every_endpoint_probe_uses_the_selected_udp_relay() {
         let relay = Arc::new(FailedRelay(AtomicUsize::new(0)));
         let node = json!({
@@ -329,7 +511,7 @@ mod tests {
             "ip":"10.0.0.2", "ipv6":"fd00::2", "reserved-bits":[0,0,0],
             "warp-endpoints":["192.0.2.1:2408"]
         });
-        let err = select(&node, Some(relay.clone())).await.unwrap_err();
+        let err = select(&node, Some(ProbePath { id: PathId::direct(), dialer: relay.clone() })).await.unwrap_err();
         assert!(err.to_string().contains("test relay unavailable"));
         assert_eq!(relay.0.load(Ordering::SeqCst), 8);
     }

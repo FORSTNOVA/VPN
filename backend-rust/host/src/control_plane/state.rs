@@ -106,6 +106,8 @@ pub struct SavedSubscription {
     pub raw_proxies: Vec<Value>,
     #[serde(default)]
     pub rules: Vec<String>,
+    #[serde(default)]
+    pub rule_providers: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

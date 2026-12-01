@@ -19,6 +19,11 @@ use std::{
 
 #[derive(Clone)]
 pub enum NodeSpec {
+    Profiled {
+        node: Box<NodeSpec>,
+        identity: crate::warp::PathId,
+        rankings: crate::warp::Rankings,
+    },
     Warp(crate::protocol::warp::Config),
     Mux(Box<NodeSpec>),
     Direct,
@@ -41,10 +46,44 @@ pub enum NodeSpec {
 }
 
 impl NodeSpec {
+    // Resolve a saved WARP endpoint against the same prefix that a live probe uses.
+    pub(crate) fn apply_warp_path(&mut self, parent: &crate::warp::PathId) -> crate::warp::PathId {
+        use crate::warp::PathId;
+        use sha2::{Digest, Sha256};
+        match self {
+            Self::Profiled { node, identity, rankings } => {
+                if let Self::Warp(cfg) = node.as_mut() {
+                    if let Some(first) = rankings.get(&parent.key).and_then(|r| r.entries.first()) {
+                        cfg.peer = first.endpoint;
+                    }
+                }
+                let key = format!("{:x}", Sha256::digest(format!("{}/{}", parent.key, identity.key)));
+                let label = if parent.key == "direct" { identity.label.clone() }
+                    else { format!("{} → {}", parent.label, identity.label) };
+                PathId { key, label }
+            }
+            Self::Chain(nodes) => nodes.iter_mut().fold(parent.clone(), |path, node| node.apply_warp_path(&path)),
+            Self::OrderedFailover { members, .. } | Self::Tested(_, members) => {
+                let paths: Vec<_> = members.iter_mut().map(|n| n.apply_warp_path(parent)).collect();
+                if paths.len() == 1 { return paths.into_iter().next().unwrap(); }
+                let mode = match self {
+                    Self::OrderedFailover { .. } => "ordered",
+                    Self::Tested(cfg, _) if cfg.fastest => "fastest",
+                    _ => "fallback",
+                };
+                let keys = paths.iter().map(|p| p.key.as_str()).collect::<Vec<_>>().join("/");
+                PathId {
+                    key: format!("{:x}", Sha256::digest(format!("{mode}/{keys}"))),
+                    label: paths.iter().map(|p| p.label.as_str()).collect::<Vec<_>>().join(" / "),
+                }
+            }
+            _ => parent.clone(),
+        }
+    }
     pub(crate) fn warp_keys(&self, keys: &mut Vec<[u8; 32]>) {
         match self {
             Self::Warp(cfg) => keys.push(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(cfg.secret)).to_bytes()),
-            Self::Mux(node) => node.warp_keys(keys),
+            Self::Mux(node) | Self::Profiled {node, ..} => node.warp_keys(keys),
             Self::Tested(_, nodes) | Self::Chain(nodes) | Self::OrderedFailover { members: nodes, .. } => {
                 for node in nodes { node.warp_keys(keys); }
             }
@@ -62,6 +101,7 @@ pub fn build_dialer(spec: &NodeSpec) -> io::Result<Dialer> {
 fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer>> {
     let under_tcp = || underlay.clone().unwrap_or_else(|| Arc::new(DirectDialer));
     let dialer: Dialer = match spec {
+        NodeSpec::Profiled { node, .. } => return extend(node, underlay),
         NodeSpec::Warp(cfg) => Arc::new(crate::protocol::warp::Dialer::new(cfg.clone(), underlay)?),
         NodeSpec::Mux(node) => Arc::new(crate::protocol::mux::Mux::new(extend(node, underlay)?.ok_or_else(|| io::Error::other("Mux requires a proxy outbound"))?)),
         NodeSpec::Reject => Arc::new(crate::proxy_group::Reject),
@@ -163,6 +203,7 @@ pub trait ProcessResolver: Send + Sync {
 pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send + Sync>;
 
 pub struct Router {
+    pub(crate) warp_paths: HashMap<String, crate::warp::PathId>,
     pub(crate) warp_keys: HashMap<String, Vec<[u8;32]>>,
     pub traffic: Arc<crate::traffic::Traffic>,
     pub(crate) block_stun: bool,
@@ -183,7 +224,7 @@ pub enum RouteResult {
     Reject,
 }
 impl Router {
-    pub fn warp_underlay(&self, name: &str, existing: Option<&serde_json::Value>) -> io::Result<Dialer> {
+    pub fn warp_underlay(&self, name: &str, existing: Option<&serde_json::Value>) -> io::Result<crate::warp::ProbePath> {
         if let (Some(node), Some(keys)) = (existing, self.warp_keys.get(name)) {
             let secret = node["private-key"].as_str().ok_or_else(|| io::Error::other("缺少 WARP 私钥"))?;
             let public = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(crate::warp::key(secret)?));
@@ -191,10 +232,12 @@ impl Router {
                 return Err(io::Error::other("当前代理路径使用了这个 WARP 节点，请先切换到其他节点"));
             }
         }
-        self.outbounds.get(name).cloned().ok_or_else(|| io::Error::other("当前出站不可用"))
+        let id = self.warp_paths.get(name).ok_or_else(|| io::Error::other("当前节点没有代理路径"))?;
+        Ok(crate::warp::ProbePath { id: id.clone(), dialer: self.outbounds[name].clone() })
     }
     pub fn new(rules: RuleSet, outbounds: HashMap<String, Dialer>) -> Self {
         Self {
+            warp_paths: HashMap::new(),
             warp_keys: HashMap::new(),
             traffic: Default::default(),
             block_stun: false,
@@ -245,6 +288,7 @@ impl Router {
 
     fn clone_for_probe(&self) -> Self {
         Self {
+            warp_paths: self.warp_paths.clone(),
             warp_keys: self.warp_keys.clone(),
             traffic: self.traffic.clone(),
             block_stun: self.block_stun,

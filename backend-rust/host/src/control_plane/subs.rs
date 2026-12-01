@@ -1,5 +1,10 @@
 use super::state::{QuotaInfo, SavedSubscription};
-use base64::Engine;
+use super::node_uri as node;
+use hyper::http as http_uri;
+use serde_yaml_ng as yaml_serde;
+#[path = "../../../../shared/subscription_catalog.rs"]
+mod catalog;
+pub use catalog::Catalog;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, Request};
 use hyper_util::rt::TokioIo;
@@ -278,14 +283,12 @@ where
     Ok((status, location, user_info, body))
 }
 
-pub fn parse_catalog(payload: &str) -> Result<(Vec<Value>, Vec<String>), String> {
-    let nodes = parse_proxies_from_payload(payload)?;
-    let rules = match serde_yaml_ng::from_str::<Value>(payload) {
-        Ok(doc) if doc.get("rules").is_some() => serde_json::from_value(doc["rules"].clone())
-            .map_err(|e| format!("invalid subscription rules: {e}"))?,
-        _ => Vec::new(), // URI lists have no rules section.
-    };
-    Ok((nodes, rules))
+pub fn parse_catalog(payload: &str) -> Result<Catalog, String> {
+    catalog::parse(payload, true, |n| {
+        let n = catalog::normalize_node(n)?;
+        smartvpn_engine::config_bridge::validate_node(&n)?;
+        Ok(n)
+    }).map_err(|e| e.to_string())
 }
 
 pub fn active_rules(state: &super::state::PersistedState) -> impl Iterator<Item = &String> {
@@ -331,53 +334,7 @@ pub fn applied_rule(settings: &super::state::PersistedState, source: &str) -> Op
 }
 
 pub fn parse_proxies_from_payload(payload: &str) -> Result<Vec<Value>, String> {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
-        return Err("empty subscription payload".to_owned());
-    }
-    // 1. Try Mihomo YAML (`proxies:` list)
-    if let Ok(yaml_val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed) {
-        if let Some(proxies) = yaml_val.get("proxies").and_then(|v| v.as_sequence()) {
-            let mut out = Vec::new();
-            for p in proxies {
-                if let Ok(json_v) = serde_json::to_value(p) {
-                    if json_v.get("name").and_then(|n| n.as_str()).is_some() {
-                        out.push(json_v);
-                    }
-                }
-            }
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-    }
-    // 2. Try Base64 decode -> URI lines
-    let decoded = if trimmed.contains("://") {
-        trimmed.to_owned()
-    } else if let Ok(bytes) = base64::engine::general_purpose::STANDARD
-        .decode(trimmed.replace(['\r', '\n', ' '], ""))
-        .or_else(|_| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(trimmed.replace(['\r', '\n', ' ', '='], ""))
-        })
-    {
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        trimmed.to_owned()
-    };
-
-    let mut out = Vec::new();
-    for line in decoded.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        out.push(super::node_uri::parse(line, None).map_err(|e| format!("invalid node URI: {e}"))?);
-    }
-    if out.is_empty() {
-        return Err("no supported proxy nodes found in subscription".to_owned());
-    }
-    Ok(out)
+    Ok(parse_catalog(payload)?.proxies)
 }
 
 pub fn merge_enabled_subscriptions(subs: &[SavedSubscription]) -> Vec<Value> {
@@ -412,7 +369,7 @@ mod rule_tests {
     async fn inline_node_source_needs_no_network() {
         let uri = "hy2://test@127.0.0.1:1?sni=test.invalid#fixture";
         let (text, quota) = super::fetch_subscription_text(uri, None).await.unwrap();
-        let (nodes, rules) = parse_catalog(&text).unwrap();
+        let super::Catalog { proxies: nodes, rules, .. } = parse_catalog(&text).unwrap();
         assert!(quota.is_none() && rules.is_empty());
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0]["name"], "fixture");
@@ -484,8 +441,10 @@ mod rule_tests {
     #[test]
     fn validates_rule_list_and_applies_supported_policies() {
         let catalog = "proxies: [{name: example, type: socks5, server: localhost, port: 1080}]\n";
-        let (_, rules) = parse_catalog(&format!("{catalog}rules: ['DOMAIN,example.org,DIRECT', 'DOMAIN,blocked.example,REJECT', 'DOMAIN,proxy.example,Group']")).unwrap();
+        let super::Catalog { rules, .. } = parse_catalog(&format!("{catalog}rules: ['DOMAIN,example.org,DIRECT', 'DOMAIN,blocked.example,REJECT', 'DOMAIN,proxy.example,Group']")).unwrap();
         assert!(parse_catalog(&format!("{catalog}rules: true")).is_err());
+        assert!(parse_catalog(&format!("{catalog}rules: [null]")).is_err());
+        assert!(parse_catalog("trojan://test@example.org:443#one\ninvalid-link").is_err());
         let mut settings = PersistedState::default();
         settings.domestic_web = false;
         settings.dns_protection = true;

@@ -10,6 +10,14 @@ const fallbackGroup = 'SmartVPNFallback';
 // Payload models. Field names mirror the JSON keys the local service sends.
 // ---------------------------------------------------------------------------
 
+String warpCountryLabel(String code) {
+  const names = {'CN': '中国大陆', 'HK': '香港', 'MO': '澳门', 'TW': '台湾',
+    'JP': '日本', 'US': '美国', 'SG': '新加坡', 'KR': '韩国', 'GB': '英国',
+    'DE': '德国', 'FR': '法国', 'CA': '加拿大', 'AU': '澳大利亚', 'NL': '荷兰'};
+  final name = names[code];
+  return name == null ? code : '$name $code';
+}
+
 class ProxyNode {
   const ProxyNode({
     required this.name,
@@ -21,6 +29,7 @@ class ProxyNode {
     required this.wsHostConfigured,
     required this.wsPathConfigured,
     this.manual = false,
+    this.warpRankings = const {},
     this.sourceLabel = "",
   });
 
@@ -33,7 +42,21 @@ class ProxyNode {
   final bool wsHostConfigured;
   final bool wsPathConfigured;
   final bool manual;
+  final Map<String, dynamic> warpRankings;
   final String sourceLabel;
+
+  String get displayName {
+    if (type.toLowerCase() != 'warp') return name;
+    final regions = <String>{};
+    for (final ranking in warpRankings.values) {
+      final entries = ranking['entries'] as List;
+      if (entries.isNotEmpty && entries.first['exitCountry'] is String) {
+        regions.add(warpCountryLabel(entries.first['exitCountry'] as String));
+      }
+    }
+    final label = regions.isEmpty ? '地区待测' : (regions.toList()..sort()).join(' / ');
+    return '【$label】$name';
+  }
 
   factory ProxyNode.fromJson(Map<String, dynamic> json) => ProxyNode(
         name: json['name'] as String? ?? '',
@@ -47,6 +70,7 @@ class ProxyNode {
         // True for a node the user pasted rather than one the subscription lists.
         sourceLabel: json['sourceLabel'] as String? ?? '',
         manual: json['manual'] as bool? ?? false,
+        warpRankings: json['warpRankings'] as Map<String, dynamic>? ?? const {},
       );
 }
 
@@ -1467,7 +1491,7 @@ List<NodeGroup> groupNodes({
 bool nodeMatchesQuery(ProxyNode node, String query) {
   final needle = query.trim().toLowerCase();
   if (needle.isEmpty) return true;
-  return node.name.toLowerCase().contains(needle);
+  return node.displayName.toLowerCase().contains(needle);
 }
 
 // ---------------------------------------------------------------------------

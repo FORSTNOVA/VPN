@@ -605,6 +605,7 @@ impl ControlPlane {
                     "tls": tls,
                     "delay": delay,
                     "firstDelay": first_delay,
+                    "warpRankings": p["warp-rankings"],
                     "region": region,
                     "manual": st.persisted.manual_nodes.iter().any(|m| m.name == name),
                     "sourceLabel": source_label,
@@ -641,12 +642,13 @@ impl ControlPlane {
         }
         match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, _)) => match subs::parse_catalog(&text) {
-                Ok((proxies, rules)) => {
+                Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
                     let mut st = self.state.lock().await;
                     if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.url == url)
                     {
                         sub.raw_proxies = proxies.clone();
                         sub.rules = rules;
+                        sub.rule_providers = rule_providers;
                         sub.node_count = proxies.len();
                     }
                     st.persisted.merged_proxies = proxies;
@@ -997,7 +999,7 @@ impl ControlPlane {
         let key = if backups.is_empty() { hops.join(" → ") } else { json!([hops,backups]).to_string() };
         let measured = chrono::Utc::now().timestamp_millis();
         let timeout_ms = if hops.len() > 1 { 12000 } else { 6000 };
-        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms).await, Err(error) => Err(error) };
+        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms).await, Err(error) => Err(smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other(error))) };
         match sample {
             Ok((first_ms, steady_ms)) => {
                 let mut st = self.state.lock().await;
@@ -1029,8 +1031,9 @@ impl ControlPlane {
                 let probe_val = json!({
                     "hops": hops,
                     "backups": backups,
-                    "error": e,
-                    "failureStage": "建立代理连接",
+                    "error": e.to_string(),
+                    "failureStage": e.stage,
+                    "target": smartvpn_engine::DEFAULT_LATENCY_URL,
                     "measured": measured
                 });
                 let mut st = self.state.lock().await;
@@ -1103,7 +1106,7 @@ impl ControlPlane {
             .filter(|s| !s.trim().is_empty())
             .map(str::trim);
         let tunnel = self.state.lock().await.tun_handle;
-        let ((proxies, rules), user_info) = match subs::fetch_subscription_text(&url, tunnel).await
+        let (subs::Catalog { proxies, rules, rule_providers, .. }, user_info) = match subs::fetch_subscription_text(&url, tunnel).await
         {
             Ok((text, uinfo)) => {
                 let proxies = subs::parse_catalog(&text)
@@ -1140,6 +1143,7 @@ impl ControlPlane {
             quota_error: String::new(),
             user_info,
             raw_proxies: proxies,
+            rule_providers,
             rules,
         });
         let _ = st.save();
@@ -1280,8 +1284,9 @@ impl ControlPlane {
             if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
                 match res {
                     Ok((text, uinfo)) => match subs::parse_catalog(&text) {
-                        Ok((proxies, rules)) => {
+                        Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
                             sub.rules = rules;
+                            sub.rule_providers = rule_providers;
                             sub.node_count = proxies.len();
                             sub.raw_proxies = proxies;
                             sub.updated_at = now;
@@ -1382,7 +1387,7 @@ impl ControlPlane {
         };
         match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, uinfo)) => match subs::parse_catalog(&text) {
-                Ok((proxies, rules)) => {
+                Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
                     let now = chrono::Utc::now().timestamp();
                     let mut st = self.state.lock().await;
                     let mut updated_sub = None;
@@ -1390,6 +1395,7 @@ impl ControlPlane {
                         sub.node_count = proxies.len();
                         sub.raw_proxies = proxies;
                         sub.rules = rules;
+                        sub.rule_providers = rule_providers;
                         sub.updated_at = now;
                         sub.last_error.clear();
                         if uinfo.is_some() {
@@ -1762,7 +1768,7 @@ mod tests {
         assert_eq!(res3.status(), 200);
         let body3 = res3.into_body().collect().await.unwrap().to_bytes();
         let json3: Value = serde_json::from_slice(&body3).unwrap();
-        assert_eq!(json3["failureStage"], "建立代理连接");
+        assert_eq!(json3["failureStage"], "准备代理路径");
 
         cp.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);

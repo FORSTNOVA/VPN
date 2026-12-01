@@ -593,7 +593,7 @@ pub fn build_router_from_clash_yaml(
     for row in config.proxies {
         // Providers can mix protocols and incomplete rows. Keep only nodes the
         // engine can construct, before resolving group and dialer-proxy edges.
-        let Ok(mut proxy) = serde_yaml_ng::from_value::<Proxy>(row) else {
+        let Ok(mut proxy) = serde_yaml_ng::from_value::<Proxy>(row.clone()) else {
             continue;
         };
         if proxy.name.trim().is_empty() {
@@ -601,6 +601,25 @@ pub fn build_router_from_clash_yaml(
         }
         let name = std::mem::take(&mut proxy.name);
         let parent = proxy.dialer_proxy.take();
+        let mut value = serde_json::to_value(row).map_err(io::Error::other)?;
+        let fields = value.as_object_mut().expect("parsed proxy object");
+        let rankings = match fields.remove("warp-rankings") {
+            Some(v) => serde_json::from_value(v).map_err(io::Error::other)?,
+            None => crate::warp::Rankings::new(),
+        };
+        for k in ["name", "dialer-proxy", "smartvpn-source"] { fields.remove(k); }
+        if fields["type"] == "warp" {
+            // An endpoint refresh does not change a WARP identity.
+            fields.remove("server");
+            fields.remove("port");
+        }
+        value.sort_all_objects();
+        use sha2::{Digest, Sha256};
+        let identity = crate::warp::PathId {
+            key: format!("{:x}", Sha256::digest(value.to_string())),
+            label: if name.starts_with("__smartvpn_") { proxy.server.clone() } else { name.clone() },
+        };
+        let profiled = |spec| NodeSpec::Profiled { node: Box::new(spec), identity, rankings };
         if let Some(mode) = proxy.smartvpn_session.take() {
             let spec = match (mode.as_str(), proxy.into_spec()?) {
                 ("ws-early-data", NodeSpec::Vless(mut cfg)) if matches!(cfg.security, VlessSecurity::Tls(_)) => {
@@ -615,9 +634,9 @@ pub fn build_router_from_clash_yaml(
                 ("keepalive", NodeSpec::Tuic(mut cfg)) => { cfg.heartbeat = cfg.heartbeat.min(Duration::from_secs(3)); NodeSpec::Tuic(cfg) }
                 _ => return Err(invalid(format!("unsupported session mode {mode} for {name}"))),
             };
-            insert(name, Definition::Node(spec, parent))?;
+            insert(name, Definition::Node(profiled(spec), parent))?;
         } else if let Ok(spec) = proxy.into_spec() {
-            insert(name, Definition::Node(spec, parent))?;
+            insert(name, Definition::Node(profiled(spec), parent))?;
         }
     }
     for g in config.proxy_groups {
@@ -643,8 +662,10 @@ pub fn build_router_from_clash_yaml(
     })?;
     let mut outbounds = HashMap::new();
     let mut warp_keys = HashMap::new();
+    let mut warp_paths = HashMap::new();
     for (name, spec) in specs {
-        let Some(spec) = spec else { continue };
+        let Some(mut spec) = spec else { continue };
+        warp_paths.insert(name.clone(), spec.apply_warp_path(&crate::warp::PathId::direct()));
         let mut keys = Vec::new();
         spec.warp_keys(&mut keys);
         if !keys.is_empty() { warp_keys.insert(name.clone(), keys); }
@@ -655,6 +676,7 @@ pub fn build_router_from_clash_yaml(
     }
     let fake_ip_pool = Arc::new(FakeIpPool::default());
     let mut router = Router::new(rules, outbounds);
+    router.warp_paths = warp_paths;
     router.warp_keys = warp_keys;
     router.block_stun = config.smartvpn_block_stun;
     if config.dns.enable && !config.smartvpn_china_ranges.is_empty() {

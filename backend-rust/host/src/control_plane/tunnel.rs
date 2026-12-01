@@ -1,3 +1,5 @@
+#[path = "../../../../shared/chain_plan.rs"]
+mod chain_plan;
 use super::state::{PersistedState, RuntimeState, TunnelReport};
 use serde_json::{json, Value};
 use std::ffi::CString;
@@ -29,79 +31,20 @@ fn engine_yaml(
         if !(2..=8).contains(&chain.hops.len()) {
             return Err(format!("代理链「{}」需要 2 至 8 跳", chain.name));
         }
-        if !chain.backups.is_empty() || !chain.sessions.is_empty() {
-            let mut stages = Vec::new();
-            // A later hop's first check may need to wait for earlier candidates to time out.
-            let mut budget = 6;
-            for (hop, name) in chain.hops.iter().enumerate() {
-                let available: Vec<_> = std::iter::once(name)
-                    .chain(chain.backups.get(name).into_iter().flatten())
-                    .filter(|n| {
-                        proxies
-                            .iter()
-                            .any(|p| p["name"].as_str() == Some(n.as_str()))
-                    })
-                    .collect();
-                if available.is_empty() {
-                    return Err(format!(
-                        "代理链「{}」第 {} 跳没有可用节点",
-                        chain.name,
-                        hop + 1
-                    ));
-                }
-                let mut candidates = Vec::new();
-                for (slot, node) in available.into_iter().enumerate() {
-                    if let Some(mode) = chain.sessions.get(node) {
-                        let alias = format!("__smartvpn_session_{index}_{hop}_{slot}");
-                        if active_proxies.iter().any(|p| p["name"] == alias) {
-                            return Err(format!("代理链内部节点名冲突：{alias}"));
-                        }
-                        let mut copy = proxies.iter().find(|p| p["name"] == node.as_str()).unwrap().clone();
-                        copy["name"] = json!(alias);
-                        copy["smartvpn-session"] = json!(mode);
-                        active_proxies.push(copy);
-                        candidates.push(alias);
-                    } else {
-                        candidates.push(node.clone());
-                    }
-                }
-                if chain.backups.is_empty() {
-                    stages.push(candidates.remove(0));
-                    continue;
-                }
-                let stage = format!("__smartvpn_policy_{index}_{hop}");
-                policy_groups.push(json!({"name":stage,"type":"ordered-failover","proxies":candidates,"hop-timeout":budget}));
-                budget += 8 * candidates.len();
-                stages.push(stage);
+        let mut catalog = proxies.to_vec();
+        chain_plan::apply_sessions(&mut catalog, &chain.sessions, true).map_err(|e| e.to_string())?;
+        let reuse_first = chain.backups.is_empty() && chain.sessions.is_empty();
+        let (generated, previous) = chain_plan::compile_chain(
+            |name, members, timeout| Ok(chain_plan::native_group(name, members, timeout, "https://www.gstatic.com/generate_204")),
+            |_, _| Ok(()), reuse_first, &catalog, &chain.hops, &chain.backups,
+            &format!("__smartvpn_chain_{index}"),
+        ).map_err(|e| format!("代理链「{}」: {e}", chain.name))?;
+        for node in generated {
+            if active_proxies.iter().chain(policy_groups.iter()).any(|p| p["name"] == node["name"]) {
+                return Err(format!("代理链内部节点名冲突：{}", node["name"]));
             }
-            let exit = format!("__smartvpn_relay_{index}");
-            policy_groups.push(json!({"name":exit,"type":"relay","proxies":stages}));
-            chain_exits.insert(id.to_owned(), exit.clone());
-            return Ok(exit);
-        }
-        let mut previous = chain.hops[0].clone();
-        for (hop, name) in chain.hops.iter().enumerate() {
-            let base = proxies
-                .iter()
-                .find(|p| p["name"].as_str() == Some(name))
-                .ok_or_else(|| {
-                    format!(
-                        "代理链「{}」缺少第 {} 跳节点「{name}」",
-                        chain.name,
-                        hop + 1
-                    )
-                })?;
-            if hop > 0 {
-                let alias = format!("__smartvpn_chain_{index}_hop_{hop}");
-                if active_proxies.iter().any(|p| p["name"] == alias) {
-                    return Err(format!("代理链内部节点名冲突：{alias}"));
-                }
-                let mut copy = base.clone();
-                copy["name"] = json!(alias);
-                copy["dialer-proxy"] = json!(previous);
-                active_proxies.push(copy);
-                previous = alias;
-            }
+            if node["type"] == "ordered-failover" { policy_groups.push(node); }
+            else { active_proxies.push(node); }
         }
         chain_exits.insert(id.to_owned(), previous.clone());
         Ok(previous)
@@ -373,20 +316,14 @@ mod tests {
         let yaml = build_engine_yaml(&restored, &proxies).unwrap();
         let doc: Value = serde_yaml_ng::from_str(&yaml).unwrap();
         let groups = &doc["proxy-groups"];
-        assert_eq!(groups[1]["proxies"], json!(["A", "C"]));
-        assert_eq!(groups[2]["proxies"], json!(["B", "D"]));
-        assert_eq!(
-            groups[3]["proxies"],
-            json!([groups[1]["name"], groups[2]["name"]])
-        );
-        assert_eq!(groups[0]["proxies"], json!([groups[3]["name"]]));
-        assert_eq!(
-            doc["rules"][0],
-            format!(
-                "PROCESS-NAME,app.test,{}",
-                groups[3]["name"].as_str().unwrap()
-            )
-        );
+        let nodes = doc["proxies"].as_array().unwrap();
+        // Both candidates of the exit stage must dial through the entry policy.
+        assert_eq!(groups[1]["proxies"], json!([nodes[4]["name"],nodes[5]["name"]]));
+        assert_eq!(groups[2]["proxies"], json!([nodes[6]["name"],nodes[7]["name"]]));
+        assert_eq!(nodes[6]["dialer-proxy"], groups[1]["name"]);
+        assert_eq!(nodes[7]["dialer-proxy"], groups[1]["name"]);
+        assert_eq!(groups[0]["proxies"], json!([groups[2]["name"]]));
+        assert_eq!(doc["rules"][0], format!("PROCESS-NAME,app.test,{}", groups[2]["name"].as_str().unwrap()));
         smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
         assert!(build_engine_yaml(&restored, &proxies[..1]).is_err());
     }
@@ -404,8 +341,8 @@ mod tests {
         })).collect();
         let yaml = build_engine_yaml(&state, &proxies).unwrap();
         let doc: Value = serde_yaml_ng::from_str(&yaml).unwrap();
-        assert_eq!(doc["proxies"][3]["smartvpn-session"], "mux");
-        assert_eq!(doc["proxy-groups"][1]["proxies"][1], doc["proxies"][3]["name"]);
+        assert_eq!(doc["proxies"][4]["smartvpn-session"], "mux");
+        assert_eq!(doc["proxy-groups"][1]["proxies"][1], doc["proxies"][4]["name"]);
         for original in &doc["proxies"].as_array().unwrap()[..3] {
             assert!(original.get("smartvpn-session").is_none());
         }

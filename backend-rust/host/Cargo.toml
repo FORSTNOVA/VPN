@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+ipnet = "2"
+sha2 = "0.10"
 percent-encoding = "2"
 url = "2"
 smartvpn-engine = { path = "../engine" }

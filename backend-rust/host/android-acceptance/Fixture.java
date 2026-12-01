@@ -11,6 +11,8 @@ final class Fixture implements AutoCloseable {
     final UUID id = UUID.randomUUID();
     final ServerSocket server = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
     volatile String nonce;
+    volatile int allowedExitPort;
+    final java.util.concurrent.atomic.AtomicInteger relayed = new java.util.concurrent.atomic.AtomicInteger();
     Fixture() throws IOException {
         new Thread(() -> {
             while (!server.isClosed()) {
@@ -31,8 +33,27 @@ final class Fixture implements AutoCloseable {
                 || in.readLong() != id.getLeastSignificantBits())
                 return;
             in.readFully(new byte[in.readUnsignedByte()]);
-            if (in.readUnsignedByte() != 1 || in.readUnsignedShort() != 18061
-                || in.readUnsignedByte() != 1 || in.readInt() != 0xc633643d)
+            if (in.readUnsignedByte() != 1)
+                return;
+            int port = in.readUnsignedShort();
+            int addressType = in.readUnsignedByte();
+            int address = addressType == 1 ? in.readInt() : 0;
+            boolean local = addressType == 1 ? address == 0x7f000001
+                : addressType == 2 && "127.0.0.1".equals(new String(readDomain(in), StandardCharsets.US_ASCII));
+            if (allowedExitPort != 0 && local && port == allowedExitPort) {
+                try (Socket exit = new Socket(InetAddress.getByName("127.0.0.1"), port)) {
+                    exit.setSoTimeout(5000);
+                    s.getOutputStream().write(new byte[] {0, 0});
+                    // This fixture accepts only an inner VLESS IPv4 request and the UUID challenge.
+                    byte[] request = new byte[26 + 37];
+                    in.readFully(request);
+                    exit.getOutputStream().write(request);
+                    copy(exit.getInputStream(), s.getOutputStream());
+                    relayed.incrementAndGet();
+                }
+                return;
+            }
+            if (port != 18061 || addressType != 1 || address != 0xc633643d)
                 return;
             String expected = nonce;
             if (expected == null)
@@ -47,6 +68,15 @@ final class Fixture implements AutoCloseable {
             out.write(("TUN " + expected + "\n").getBytes(StandardCharsets.US_ASCII));
         } catch (IOException ignored) {
         }
+    }
+    private static byte[] readDomain(DataInputStream in) throws IOException {
+        byte[] bytes = new byte[in.readUnsignedByte()];
+        in.readFully(bytes);
+        return bytes;
+    }
+    private static void copy(InputStream in, OutputStream out) throws IOException {
+        byte[] buffer = new byte[2048];
+        for (int n; (n = in.read(buffer)) != -1;) out.write(buffer, 0, n);
     }
     public void close() throws IOException {
         server.close();

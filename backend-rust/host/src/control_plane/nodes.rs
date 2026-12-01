@@ -11,17 +11,17 @@ async fn dial_and_measure_yaml(
     }
     let bundle =
         build_router_from_clash_yaml(yaml, None).map_err(|e| format!("proxy config error: {e}"))?;
-    measure(&bundle.router, timeout_ms).await
+    measure(&bundle.router, timeout_ms).await.map_err(|e| format!("{}: {e}", e.stage))
 }
 
 pub async fn measure(
     router: &smartvpn_engine::router::Router,
     timeout_ms: u64,
-) -> Result<(i64, i64), String> {
-    let dialer = router.outbounds.get("SmartVPN").ok_or("missing SmartVPN probe outbound")?;
+) -> Result<(i64, i64), smartvpn_engine::LatencyError> {
+    let dialer = router.outbounds.get("SmartVPN").ok_or_else(|| smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other("missing SmartVPN probe outbound")))?;
     let (first, unified) = smartvpn_engine::probe_latency_pair(
         dialer, smartvpn_engine::DEFAULT_LATENCY_URL, timeout_ms,
-    ).await.map_err(|e| format!("probe failed: {e}"))?;
+    ).await?;
     Ok((first as i64, unified as i64))
 }
 

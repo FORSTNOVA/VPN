@@ -20,7 +20,7 @@ pub mod process_win;
 #[cfg(windows)]
 mod windows_routes;
 mod proxy_group;
-pub use proxy_group::{probe_delay, probe_latency_pair, DEFAULT_LATENCY_URL};
+pub use proxy_group::{probe_delay, probe_latency_pair, LatencyError, DEFAULT_LATENCY_URL};
 pub mod traffic;
 pub mod tun;
 

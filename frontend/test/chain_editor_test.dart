@@ -7,6 +7,26 @@ import 'package:smartvpn_windows/ui/probe_book.dart';
 import 'package:smartvpn_windows/ui/hop_trace.dart';
 
 void main() {
+  testWidgets('two hops can swap and save on a phone', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    List<String>? saved;
+    await tester.pumpWidget(MaterialApp(home: ChainEditor(
+      available: const ['A', 'B'], initialHops: const ['A', 'B'], initialName: 'chain',
+      speeds: SpeedBook((_, __) => throw StateError('unexpected speed test')),
+      book: ProbeBook((_) => throw StateError('unexpected probe')),
+      save: (_, hops, backups, sessions) async { saved = hops; },
+    )));
+    final down = find.byTooltip('下移').first;
+    await tester.ensureVisible(down);
+    await tester.tap(down);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('保存'));
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(saved, ['B', 'A']);
+  });
+
   testWidgets('stage trace pins the successful prefix, forwards draft sessions and stops on failure', (tester) async {
     final calls = <Map<String,dynamic>>[];
     await tester.pumpWidget(MaterialApp(home: HopTrace(hops: const ['A','B','C'],

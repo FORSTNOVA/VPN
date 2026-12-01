@@ -18,7 +18,7 @@ Push-Location -LiteralPath $out
 try {
     $env:JAVA_HOME = $Jdk
     $sources = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.java' | ForEach-Object FullName)
-    & "$Jdk/bin/javac.exe" --release 8 -cp $platform -d $classes $sources
+    & "$Jdk/bin/javac.exe" -encoding UTF-8 --release 8 -cp $platform -d $classes $sources
     RequireSuccess 'javac'
     & "$Jdk/bin/jar.exe" cf runner.jar -C $classes .
     RequireSuccess 'jar'

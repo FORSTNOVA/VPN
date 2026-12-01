@@ -123,7 +123,7 @@ extension _NodesPage on _HomePageState {
                       ),
                       if (_chainEnabled)
                         Text(_chainName.isEmpty
-                            ? _chainHops.join(' → ')
+                            ? _displayPath(_chainHops.join(' → '))
                             : _chainName),
                       TextButton(
                           onPressed: _openPolicy, child: const Text('订阅分组与分流')),
@@ -378,7 +378,21 @@ extension _NodesPage on _HomePageState {
     );
   }
 
-  Future<void> _showWarp([String? name]) async {
+  String _warpRankingText(Map<String, dynamic> ranking) {
+    final rows = <String>[ranking['label'] as String];
+    final entries = ranking['entries'] as List;
+    for (var i = 0; i < entries.length; i++) {
+      final e = entries[i];
+      final country = e['exitCountry'] as String?;
+      final region = country == null ? '地区待测' : warpCountryLabel(country);
+      rows.add('${i + 1}. 【$region】${e['endpoint']}  ·  TCP + UDP ${e['successes']}/2\n'
+          '冷 ${e['coldMs']} ms  ·  热 ${e['warmMs']} ms  ·  UDP ${e['udpMs']} ms');
+    }
+    return rows.join('\n');
+  }
+
+  Future<void> _showWarp([ProxyNode? node]) async {
+    final name = node?.name;
     final generating = name == null;
     var viaCurrent = !generating && _connected;
     final accepted = await showDialog<bool>(
@@ -388,7 +402,12 @@ extension _NodesPage on _HomePageState {
         content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
           SelectableText(generating
             ? 'SmartVPN 会向 Cloudflare 注册设备公钥，并通过实际隧道测试入口。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'
-            : '使用「$name」已有的密钥测试入口，最快的可用入口将自动保存。'),
+            : '使用「${node!.displayName}」已有的密钥测试入口，按前置路径保存最多三个 TCP 和 UDP 双验证通过的入口，连接时使用对应路径的第一名。'),
+          if (node != null && node.warpRankings.isNotEmpty)
+            ExpansionTile(title: const Text('已保存的入口排名'), children: [
+              for (final ranking in node.warpRankings.values)
+                ListTile(title: SelectableText(_warpRankingText(ranking as Map<String, dynamic>))),
+            ]),
           CheckboxListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('通过当前节点优选 WARP 入口'),
@@ -425,7 +444,7 @@ extension _NodesPage on _HomePageState {
                   ? const LinearProgressIndicator()
                   : snapshot.hasError
                       ? SelectableText(snapshot.error.toString())
-                      : SelectableText('${result!['node']['name']}\n${result['node']['server']} · UDP ${result['node']['port']}\n隧道 HTTPS 成功 ${result['successfulProbes']}/2 次，平均 ${result['latencyMs']} ms')),
+                      : SelectableText(_warpRankingText(result!['ranking'] as Map<String, dynamic>))),
               actions: [if (done) TextButton(
                 onPressed: () => Navigator.pop(dialog, !snapshot.hasError), child: const Text('关闭'))],
             ),
@@ -455,7 +474,7 @@ extension _NodesPage on _HomePageState {
       PathSpeedButton(book: _speeds, hops: [node.name]),
       if (node.manual && node.type.toLowerCase() == 'warp')
         TextButton(
-          onPressed: _busy ? null : () => _showWarp(node.name),
+          onPressed: _busy ? null : () => _showWarp(node),
           child: const Text('重新优选入口'),
         ),
       TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
@@ -554,7 +573,7 @@ extension _NodesPage on _HomePageState {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  node.name,
+                  node.displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(

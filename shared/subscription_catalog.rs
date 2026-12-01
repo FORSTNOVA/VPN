@@ -1,0 +1,405 @@
+use super::{http_uri, node, yaml_serde};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Catalog {
+    pub proxies: Vec<Value>,
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub rule_providers: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub applied_format: String,
+}
+const NOTICES: [&str; 7] = [
+    "剩余流量",
+    "过期时间",
+    "官网",
+    "通知",
+    "到期",
+    "公告",
+    "永久网址",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clash_singbox_and_encoded_links_produce_the_same_endpoint() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let uri = "trojan://secret@example.org:443#fixture";
+        let clash = "proxies:\n  - {name: fixture, type: trojan, server: example.org, port: 443, password: secret}";
+        let singbox = json!({"outbounds":[{"type":"trojan","tag":"fixture","server":"example.org","server_port":443,"password":"secret"}]}).to_string();
+        for (input, format) in [
+            (clash, "clash"),
+            (singbox.as_str(), "sing-box"),
+            (uri, "uri"),
+            (&STANDARD.encode(uri), "uri"),
+        ] {
+            let catalog = parse(input, true, normalize_node).unwrap();
+            assert_eq!(catalog.applied_format, format);
+            assert_eq!(catalog.skipped, 0);
+            assert_eq!(catalog.proxies.len(), 1);
+            let node = &catalog.proxies[0];
+            assert_eq!(
+                (&node["name"], &node["port"], &node["password"]),
+                (&json!("fixture"), &json!(443), &json!("secret"))
+            );
+        }
+    }
+}
+fn notice(text: &str) -> bool {
+    NOTICES.iter().any(|mark| text.contains(mark))
+}
+#[derive(Debug)]
+pub(crate) struct Announcement;
+impl std::fmt::Display for Announcement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("subscription contains only announcements")
+    }
+}
+impl std::error::Error for Announcement {}
+fn singbox(v: &Value) -> Result<Value> {
+    let kind = match v["type"].as_str().context("missing outbound type")? {
+        "shadowsocks" => "ss",
+        "socks" => "socks5",
+        k => k,
+    };
+    let mut n = json!({"type":kind,"name":v["tag"],"server":v["server"],"port":v["server_port"]});
+    for (source, target) in [
+        ("uuid", "uuid"),
+        ("method", "cipher"),
+        ("security", "cipher"),
+        ("password", "password"),
+        ("username", "username"),
+        ("flow", "flow"),
+        ("alter_id", "alter-id"),
+        ("up_mbps", "up"),
+        ("down_mbps", "down"),
+        ("congestion_control", "congestion-controller"),
+        ("udp_relay_mode", "udp-relay-mode"),
+        ("private_key", "private-key"),
+        ("peer_public_key", "public-key"),
+        ("pre_shared_key", "pre-shared-key"),
+        ("mtu", "mtu"),
+        ("reserved", "reserved-bits"),
+        ("min_idle_session", "min-idle-session"),
+        ("idle_session_check_interval", "idle-session-check-interval"),
+        ("idle_session_timeout", "idle-session-timeout"),
+        ("plugin", "plugin"),
+    ] {
+        if let Some(x) = v.get(source) {
+            n[target] = x.clone();
+        }
+    }
+    if let Some(plugin) = v["plugin"].as_str() {
+        let opts = v["plugin_opts"].as_str().unwrap_or("");
+        node::ss_plugin(&mut n, &format!("{plugin};{opts}"))?;
+    }
+    if kind == "wireguard" {
+        for addr in v["local_address"]
+            .as_array()
+            .context("missing wireguard addresses")?
+        {
+            let cidr = addr
+                .as_str()
+                .context("invalid WireGuard CIDR")?
+                .parse::<ipnet::IpNet>()?;
+            n[if cidr.addr().is_ipv4() { "ip" } else { "ipv6" }] = json!(cidr.to_string());
+        }
+    }
+    if let Some(obfs) = v.get("obfs") {
+        n["obfs"] = obfs["type"].clone();
+        n["obfs-password"] = obfs["password"].clone();
+    }
+    if let Some(tls) = v.get("tls") {
+        for (source, target) in [
+            ("enabled", "tls"),
+            (
+                "server_name",
+                if matches!(kind, "vless" | "vmess") {
+                    "servername"
+                } else {
+                    "sni"
+                },
+            ),
+            ("insecure", "skip-cert-verify"),
+            ("alpn", "alpn"),
+        ] {
+            if let Some(x) = tls.get(source) {
+                n[target] = x.clone();
+            }
+        }
+        if tls
+            .pointer("/reality/enabled")
+            .is_some_and(|v| v == true || v == "true" || v == "1")
+        {
+            n["reality-opts"] = json!({"public-key":tls["reality"]["public_key"],"short-id":tls["reality"]["short_id"].as_str().unwrap_or("")});
+        }
+        if let Some(fp) = tls.pointer("/utls/fingerprint") {
+            n["client-fingerprint"] = fp.clone();
+        }
+    }
+    if let Some(t) = v.get("transport") {
+        match t["type"].as_str() {
+            Some("httpupgrade") => {
+                n["network"] = json!("httpupgrade");
+                n["ws-opts"] = json!({"path":t["path"],"headers":t["headers"]});
+                if let Some(host) = t.get("host") {
+                    n["ws-opts"]["headers"]["Host"] = host.clone();
+                }
+            }
+            Some("ws") => {
+                n["network"] = json!("ws");
+                n["ws-opts"] = json!({"path":t["path"],"headers":t["headers"],"max-early-data":t["max_early_data"],"early-data-header-name":t["early_data_header_name"]});
+            }
+            Some("grpc") => {
+                n["network"] = json!("grpc");
+                n["grpc-opts"] = json!({"grpc-service-name":t["service_name"]});
+            }
+            Some("http" | "h2") => {
+                n["network"] = json!("h2");
+                n["h2-opts"] = json!({"path":t["path"],"host":t["host"]});
+            }
+            _ => bail!("unsupported outbound transport"),
+        }
+    }
+    Ok(n)
+}
+
+pub(crate) fn normalize_node(mut n: Value) -> Result<Value> {
+    node::prepare_for_kernel(&mut n)?;
+    let name = n["name"].as_str().context("missing node name")?;
+    ensure!(
+        !name.trim().is_empty()
+            && !matches!(name, "SmartVPN" | "DIRECT" | "REJECT" | "GLOBAL")
+            && n["server"].as_str().is_some_and(|s| !s.is_empty())
+            && n["port"].as_u64().is_some_and(|p| (1..=65535).contains(&p)),
+        "invalid node endpoint or name"
+    );
+    let required: &[&str] = match n["type"].as_str() {
+        Some("socks5") => &[],
+        Some("ss") => &["cipher", "password"],
+        Some("vless" | "vmess") => &["uuid"],
+        Some("tuic") => &["uuid", "password"],
+        Some("trojan" | "anytls" | "hysteria2") => &["password"],
+        Some("warp" | "wireguard") => &["ip", "private-key", "public-key"],
+        Some("ssh") => &["username"],
+        _ => bail!("unsupported node type"),
+    };
+    ensure!(
+        required
+            .iter()
+            .all(|k| n[k].as_str().is_some_and(|s| !s.is_empty())),
+        "missing proxy credentials"
+    );
+    if let Some(reality) = n.get("reality-opts") {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let pk = reality["public-key"]
+            .as_str()
+            .context("missing Reality public key")?;
+        ensure!(
+            URL_SAFE_NO_PAD.decode(pk)?.len() == 32,
+            "invalid Reality public key length"
+        );
+        let sid = reality["short-id"]
+            .as_str()
+            .context("missing Reality short id")?;
+        ensure!(
+            sid.len() <= 16 && sid.len() % 2 == 0 && sid.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid Reality short id"
+        );
+    }
+    Ok(n)
+}
+
+pub(crate) fn sanitize_provider(name: &str, def: &Value) -> Option<Value> {
+    if name.is_empty()
+        || name.trim() != name
+        || name == "SmartVPNChina"
+        || name.contains([',', '(', ')'])
+        || name.chars().any(char::is_control)
+        || def["type"] != "http"
+    {
+        return None;
+    }
+    let url = url::Url::parse(def["url"].as_str()?).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    url.as_str().parse::<http_uri::Uri>().ok()?;
+    let behavior = def["behavior"].as_str()?;
+    let format = match def.get("format") {
+        Some(value) => value.as_str()?,
+        None => "yaml",
+    };
+    if !matches!(behavior, "domain" | "ipcidr" | "classical")
+        || !matches!(format, "yaml" | "text" | "mrs")
+        || (format == "mrs" && behavior == "classical")
+    {
+        return None;
+    }
+    let interval = match def.get("interval") {
+        Some(value) => value.as_u64()?.clamp(300, 31_536_000),
+        None => 86400,
+    };
+    let hash = Sha256::digest(
+        serde_json::to_vec(&(url.as_str(), behavior, format, name)).expect("strings serialize"),
+    );
+    let ext = if format == "text" { "txt" } else { format };
+    Some(
+        json!({"type":"http","url":url.as_str(),"behavior":behavior,"format":format,"interval":interval,
+        "path":format!("providers/sub-rules/{hash:x}.{ext}")}),
+    )
+}
+
+pub(crate) fn parse(
+    text: &str,
+    strict: bool,
+    validate_node: impl Fn(Value) -> Result<Value>,
+) -> Result<Catalog> {
+    let text = text.trim_start_matches('\u{feff}');
+    let plain = text.trim();
+    if !plain.contains("://")
+        && !plain.contains("proxies:")
+        && !plain.starts_with('{')
+        && notice(plain)
+    {
+        return Err(Announcement.into());
+    }
+    let doc: Value = if plain
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .is_some_and(|l| {
+            l.split_once("://")
+                .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric()))
+        }) {
+        Value::Null
+    } else {
+        yaml_serde::from_str(text).map_err(|_| anyhow!("invalid subscription syntax"))?
+    };
+    let mut rule_providers = BTreeMap::new();
+    let (nodes, rules) = if doc.is_object() {
+        let nodes = if let Some(outbounds) = doc.get("outbounds") {
+            outbounds
+                .as_array()
+                .context("expected outbound list")?
+                .iter()
+                .map(singbox)
+                .collect::<Vec<_>>()
+        } else {
+            doc["proxies"]
+                .as_array()
+                .context("expected proxies list")?
+                .iter()
+                .cloned()
+                .map(Ok)
+                .collect()
+        };
+        if let Some(defs) = doc["rule-providers"].as_object() {
+            for (name, def) in defs {
+                if let Some(provider) = sanitize_provider(name, def) {
+                    rule_providers.insert(name.clone(), provider);
+                }
+            }
+        }
+        let rules = match doc.get("rules") {
+            Some(rules) if strict => {
+                serde_json::from_value(rules.clone()).context("invalid subscription rules")?
+            }
+            Some(rules) => rules
+                .as_array()
+                .context("expected subscription rule list")?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            None => Vec::new(),
+        };
+        (nodes, rules)
+    } else {
+        let decoded;
+        let lines = if text.contains("://") {
+            text
+        } else {
+            decoded = node::decode(&text.split_whitespace().collect::<String>())
+                .map_err(|_| anyhow!("invalid subscription encoding"))?;
+            &decoded
+        };
+        if !lines.contains("://") && notice(lines) {
+            return Err(Announcement.into());
+        }
+        let nodes = lines
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|line| {
+                // Providers also put notices in fragments of intentionally unusable URIs.
+                if let Some((_, fragment)) = line.rsplit_once('#') {
+                    let name = percent_encoding::percent_decode_str(fragment).decode_utf8()?;
+                    if notice(&name) {
+                        return Err(Announcement.into());
+                    }
+                }
+                node::parse(line, None).map_err(|_| anyhow!("invalid subscription node URI"))
+            })
+            .collect::<Vec<_>>();
+        (nodes, Vec::new())
+    };
+    let mut proxies = Vec::new();
+    let mut seen = HashSet::new();
+    let mut announcements = 0;
+    let mut skipped = 0;
+    let total = nodes.len();
+    for (index, candidate) in nodes.into_iter().enumerate() {
+        let candidate = candidate.and_then(|node| {
+            if node["name"].as_str().is_some_and(notice) {
+                return Err(Announcement.into());
+            }
+            validate_node(node)
+        });
+        match candidate {
+            Ok(node) => {
+                if seen.insert(node["name"].as_str().unwrap().to_owned()) {
+                    proxies.push(node);
+                } else {
+                    skipped += 1;
+                }
+            }
+            Err(error) if error.is::<Announcement>() => announcements += 1,
+            Err(error) if strict && doc.get("outbounds").is_none() => {
+                return Err(error.context(format!(
+                    "invalid subscription node at position {}",
+                    index + 1
+                )));
+            }
+            // sing-box profiles and partial-import sources may contain non-proxy entries.
+            Err(_) => skipped += 1,
+        }
+    }
+    if total > 0 && announcements == total {
+        return Err(Announcement.into());
+    }
+    ensure!(!proxies.is_empty(), "subscription contains no usable nodes");
+    Ok(Catalog {
+        skipped: skipped + announcements,
+        proxies,
+        rule_providers,
+        rules,
+        applied_format: if doc.get("outbounds").is_some() {
+            "sing-box"
+        } else if doc.is_object() {
+            "clash"
+        } else {
+            "uri"
+        }
+        .into(),
+    })
+}

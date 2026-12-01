@@ -9,10 +9,12 @@ class PolicyMembers extends StatelessWidget {
       required this.probes,
       required this.speeds,
       this.single = false,
+      this.nodeLabels = const {},
       required this.onChanged});
   final ProbeBook probes;
   final SpeedBook speeds;
   final bool single;
+  final Map<String, String> nodeLabels;
   final List<String> nodes;
   final List<String> selected;
   final ValueChanged<List<String>> onChanged;
@@ -25,7 +27,7 @@ class PolicyMembers extends StatelessWidget {
           ? (selected.isEmpty
               ? '请选择节点'
               : nodes.contains(selected.single)
-                  ? selected.single
+                  ? (nodeLabels[selected.single] ?? selected.single)
                   : '节点已不可用：${selected.single}')
           : '选择策略节点（已选 ${selected.length}）'),
       onPressed: () async {
@@ -53,7 +55,7 @@ class PolicyMembers extends StatelessWidget {
                                 : const Text('节点已不可用');
                             if (single) {
                               return ListTile(
-                                  title: Text(n),
+                                  title: Text(nodeLabels[n] ?? n),
                                   selected: draft.contains(n),
                                   subtitle: actions,
                                   enabled: available,
@@ -65,7 +67,7 @@ class PolicyMembers extends StatelessWidget {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   CheckboxListTile(
-                                      title: Text(n),
+                                      title: Text(nodeLabels[n] ?? n),
                                       value: draft.contains(n),
                                       onChanged: available || draft.contains(n)
                                           ? (checked) => refresh(() {
