@@ -1,11 +1,28 @@
 #[path = "../../../../shared/chain_plan.rs"]
 mod chain_plan;
+pub(super) use chain_plan::ProbePath;
 use super::state::{PersistedState, RuntimeState, TunnelReport};
 use serde_json::{json, Value};
 use std::ffi::CString;
 
 pub fn build_engine_yaml(persisted: &PersistedState, proxies: &[Value]) -> Result<String, String> {
     engine_yaml(persisted, proxies, &[])
+}
+
+pub(super) fn platform_probe_outbound(
+    path: ProbePath,
+    catalog: Vec<Value>,
+) -> anyhow::Result<std::sync::Arc<dyn smartvpn_engine::dialer::OutboundDialer>> {
+    let (nodes, exit) = path.compile(
+        catalog,
+        |name, members, timeout| Ok(chain_plan::native_group(name, members, timeout, "https://www.gstatic.com/generate_204")),
+        |node, _| Ok(smartvpn_engine::config_bridge::validate_node(node)?),
+    )?;
+    let (groups, proxies): (Vec<_>, Vec<_>) = nodes.into_iter()
+        .partition(|n| n["type"] == "ordered-failover");
+    let profile = json!({"mixed-port":0, "proxies":proxies, "proxy-groups":groups, "rules":[format!("MATCH,{exit}")]});
+    let router = smartvpn_engine::config_bridge::build_router_from_clash_yaml(&profile.to_string(), None)?.router;
+    router.outbounds.get(&exit).cloned().ok_or_else(|| anyhow::anyhow!("缺少平台检测出站"))
 }
 
 fn engine_yaml(
@@ -250,6 +267,36 @@ pub fn tun_status_json(state: &RuntimeState) -> Value {
 mod tests {
     use super::*;
     use crate::control_plane::state::ProxyChain;
+
+    #[tokio::test]
+    async fn platform_probe_does_not_bypass_failed_entry() -> anyhow::Result<()> {
+        use smartvpn_engine::dialer::TargetAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        let entry = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let exit = std::net::TcpListener::bind("127.0.0.1:0")?;
+        exit.set_nonblocking(true)?;
+        let proxy = |name, port| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":port});
+        let nodes = vec![proxy("entry", entry.local_addr()?.port()), proxy("exit", exit.local_addr()?.port())];
+        let request = serde_json::from_value(json!({"hops":["entry","exit"],"backups":{},"sessions":{}}))?;
+        let dialer = platform_probe_outbound(request, nodes)?;
+        let refuse = async {
+            let (mut stream, _) = entry.accept().await?;
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await?;
+            assert_eq!(greeting, [5,1,0]);
+            stream.write_all(&[5,255]).await
+        };
+        let target = TargetAddr::domain("fixture.invalid", 443);
+        let (entry_result, dial_result) = timeout(Duration::from_secs(3), async {
+            tokio::join!(refuse, dialer.dial_tcp(&target))
+        }).await?;
+        entry_result?;
+        assert!(dial_result.is_err());
+        assert_eq!(exit.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        Ok(())
+    }
 
     #[test]
     fn website_routes_match_host_boundaries_and_child_exceptions() {

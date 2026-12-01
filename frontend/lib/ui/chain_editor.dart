@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'probe_book.dart';
 import 'hop_trace.dart';
+import 'platform_check.dart';
 
 class ChainEditor extends StatefulWidget {
   final List<String> available;
@@ -14,6 +15,7 @@ class ChainEditor extends StatefulWidget {
   final Set<String> wsEarlyDataNodes;
   final bool tunnelActive;
   final StageRequest? traceStage;
+  final PlatformRequest? checkPlatforms;
   final ProbeBook book;
   final SpeedBook speeds;
   final Future<void> Function(
@@ -33,6 +35,7 @@ class ChainEditor extends StatefulWidget {
     this.wsEarlyDataNodes = const {},
     this.tunnelActive = false,
     this.traceStage,
+    this.checkPlatforms,
     required this.book,
     required this.speeds,
     required this.save,
@@ -326,6 +329,13 @@ class _ChainEditorState extends State<ChainEditor> {
                           ),
                         ],
                       ),
+                    ),
+                  if (widget.checkPlatforms != null && _hops.length >= 2)
+                    PlatformCheckButton(
+                      hops: _hops,
+                      backups: _backups,
+                      sessions: {for (final n in _used) if (_sessions.containsKey(n)) n: _sessions[n]!},
+                      request: widget.checkPlatforms!,
                     ),
                   if (widget.traceStage != null && _hops.length >= 2)
                     OutlinedButton.icon(

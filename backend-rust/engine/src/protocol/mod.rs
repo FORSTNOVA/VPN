@@ -12,4 +12,5 @@ pub mod tuic;
 pub mod mux;
 
 pub mod capabilities;
+pub mod platforms;
 mod quic_relay;

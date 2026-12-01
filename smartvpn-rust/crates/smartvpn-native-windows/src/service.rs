@@ -494,13 +494,17 @@ impl TunnelDataPlane for Windows {
             Ok(pair)
         }))
     }
-    fn capabilities_job(&self, nodes: Vec<Value>) -> Result<smartvpn_runtime::SpeedJob> {
+    fn node_report_job(&self, nodes: Vec<Value>, report: smartvpn_runtime::NodeReport) -> Result<smartvpn_runtime::SpeedJob> {
         Ok(Box::new(move || {
             let name = nodes.last().context("empty probe")?["name"].as_str().context("missing name")?;
             runtime()?.block_on(async {
                 let router = probe_router(&nodes)?;
                 let node = router.outbounds.get(name).context("unknown probe node")?;
-                Ok(smartvpn_engine::protocol::capabilities::measure(node.as_ref()).await)
+                use smartvpn_engine::protocol::{capabilities, platforms};
+                Ok(match report {
+                    smartvpn_runtime::NodeReport::Capabilities => capabilities::measure(node.as_ref()).await,
+                    smartvpn_runtime::NodeReport::Platforms => platforms::measure(node.as_ref()).await,
+                })
             })
         }))
     }

@@ -333,6 +333,9 @@ extension _NodesPage on _HomePageState {
         ]),
       );
 
+  Future<Map<String, dynamic>> _checkPlatforms(Map<String, dynamic> body) =>
+      _request('POST', '/api/nodes/platforms', body: body);
+
   Future<void> _showCapabilities(String name) async {
     final query = _request('POST', '/api/nodes/capabilities', body: {'hops': [name]});
     await showDialog<void>(context: context, builder: (context) => AlertDialog(
@@ -508,6 +511,7 @@ extension _NodesPage on _HomePageState {
           onPressed: _busy ? null : () => _showWarp(node),
           child: const Text('重新优选入口'),
         ),
+      PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
       TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
       TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
     ]);

@@ -314,6 +314,7 @@ impl ControlPlane {
             }
             (Method::POST, "/api/nodes/chain/probe") => self.handle_probe_chain(&body, false).await,
             (Method::POST, "/api/nodes/capabilities") => self.handle_capabilities(&body).await,
+            (Method::POST, "/api/nodes/platforms") => self.handle_platforms(&body).await,
             (Method::POST, "/api/nodes/ip") => self.handle_node_ip(&body).await,
             (Method::POST, "/api/nodes/chain/stage") => {
                 let stage: smartvpn_engine::hop_trace::Stage = match serde_json::from_slice(&body) {
@@ -932,6 +933,19 @@ impl ControlPlane {
         }
         let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_platforms(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let path = match serde_json::from_slice(body) {
+            Ok(path) => path,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let catalog = self.state.lock().await.all_proxy_values();
+        let node = match tunnel::platform_probe_outbound(path, catalog) {
+            Ok(node) => node,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        json_resp(StatusCode::OK, smartvpn_engine::protocol::platforms::measure(node.as_ref()).await)
     }
 
     async fn handle_capabilities(&self, body: &[u8]) -> Response<Full<Bytes>> {

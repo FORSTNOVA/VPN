@@ -203,6 +203,19 @@ pub(crate) fn chain_nodes(mut catalog: Vec<Value>, hops: &[String]) -> Result<Ve
 mod chain_plan;
 pub(crate) use chain_plan::{Backups, Sessions};
 
+#[cfg(feature = "smartvpn-engine")]
+pub(crate) fn platform_probe_nodes(dir: &std::path::Path, input: Value, catalog: Vec<Value>) -> Result<Vec<Value>> {
+    let path: chain_plan::ProbePath = serde_json::from_value(input)?;
+    let (nodes, _) = path.compile(catalog, |name, members, timeout| {
+        let url = crate::checks::endpoint(dir, "hop-health-target.txt", "https://www.gstatic.com/generate_204")?;
+        Ok(chain_plan::native_group(name, members, timeout, &url))
+    }, |node, index| {
+        validate_chained_transport(node, index)?;
+        Ok(smartvpn_engine_core::config_bridge::validate_node(node)?)
+    })?;
+    Ok(nodes)
+}
+
 pub(crate) fn apply_sessions(catalog: &mut [Value], sessions: &Sessions) -> Result<()> {
     chain_plan::apply_sessions(catalog, sessions, cfg!(feature = "smartvpn-engine"))
 }

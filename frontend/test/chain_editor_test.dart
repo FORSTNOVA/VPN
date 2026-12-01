@@ -4,9 +4,81 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/ui/chain_editor.dart';
 
 import 'package:smartvpn_windows/ui/probe_book.dart';
+import 'package:smartvpn_windows/ui/platform_check.dart';
 import 'package:smartvpn_windows/ui/hop_trace.dart';
 
 void main() {
+  testWidgets('seven platform results scroll on a phone and API keys have a distinct status', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const names = ['ChatGPT', 'Netflix', 'YouTube', 'Claude', 'Gemini', 'Disney+', 'OpenAI API'];
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: PlatformCheckButton(
+      hops: const ['entry', 'exit'],
+      request: (_) async => {'results': [
+        for (final name in names)
+          {'platform': name, 'status': name == 'OpenAI API' ? 'auth_required' : 'reachable',
+           'detail': '已收到平台公开端点响应，详情由平台回复给出。'}
+      ]},
+    ))));
+    await tester.tap(find.text('平台可用性检测'));
+    await tester.pumpAndSettle();
+    final viewport = find.byType(SingleChildScrollView).first;
+    for (final name in names) {
+      final row = find.textContaining('$name ·');
+      expect(row, findsOneWidget);
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(viewport).contains(tester.getCenter(row)), isTrue);
+    }
+    expect(find.textContaining('OpenAI API · 接口可达 · 需要密钥'), findsOneWidget);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('single-node platform check reports transport failure in the dialog', (tester) async {
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: PlatformCheckButton(
+      hops: const ['only'],
+      request: (body) async {
+        expect(body, {'hops':['only'], 'backups':{}, 'sessions':{}});
+        throw StateError('offline');
+      },
+    ))));
+    await tester.tap(find.text('平台可用性检测'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('offline'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('platform check uses reordered draft with candidate sessions', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(360, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    Map<String,dynamic>? sent;
+    await tester.pumpWidget(MaterialApp(home: ChainEditor(
+      available: const ['A','B','C'], initialHops: const ['A','B'], initialName: 'draft',
+      initialBackups: const {'A':['C']}, initialSessions: const {'C':'mux'},
+      checkPlatforms: (body) async {
+        sent = body;
+        return {'results':[{'platform':'Netflix','status':'challenge','detail':'需要完成验证'}]};
+      },
+      book: ProbeBook((_) => throw StateError('unexpected probe')),
+      speeds: SpeedBook((_,__) => throw StateError('unexpected speed test')),
+      save: (_,__,___,____) async { fail('must not save the draft'); },
+    )));
+    final down = find.byTooltip('下移').first;
+    await tester.ensureVisible(down);
+    await tester.tap(down);
+    await tester.pumpAndSettle();
+    final check = find.text('平台可用性检测');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(sent, {'hops':['B','A'], 'backups':{'A':['C']}, 'sessions':{'C':'mux'}});
+    expect(find.text('B → A'), findsOneWidget);
+    expect(find.text('Netflix · 需要验证\n需要完成验证'), findsOneWidget);
+  });
+
   testWidgets('two hops can swap and save on a phone', (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 640));
     addTearDown(() => tester.binding.setSurfaceSize(null));

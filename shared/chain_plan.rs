@@ -9,6 +9,38 @@ pub(crate) fn native_group(name: String, members: &[String], timeout: usize, url
 pub(crate) type Backups = BTreeMap<String, Vec<String>>;
 
 pub(crate) type Sessions = BTreeMap<String, String>;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProbePath {
+    hops: Vec<String>,
+    #[serde(default)]
+    backups: Backups,
+    #[serde(default)]
+    sessions: Sessions,
+}
+
+impl ProbePath {
+    /// Compile only the requested draft. Stored chain/session selections never enter this graph.
+    pub(crate) fn compile(
+        self,
+        mut catalog: Vec<Value>,
+        group: impl Fn(String, &[String], usize) -> Result<Value>,
+        validate: impl Fn(&Value, usize) -> Result<()>,
+    ) -> Result<(Vec<Value>, String)> {
+        let members: HashSet<_> = self.hops.iter().chain(self.backups.values().flatten()).collect();
+        let known: HashSet<_> = catalog.iter().filter_map(|node| node["name"].as_str()).collect();
+        for name in &members {
+            ensure!(known.contains(name.as_str()), "unknown node in probe path: {name}");
+        }
+        for name in self.sessions.keys() {
+            ensure!(members.contains(name), "session option outside probe path: {name}");
+        }
+        apply_sessions(&mut catalog, &self.sessions, true)?;
+        compile_chain(group, validate, false, &catalog, &self.hops, &self.backups, "__smartvpn_probe")
+    }
+}
+
 pub(crate) fn apply_sessions(
     catalog: &mut [Value],
     sessions: &Sessions,
@@ -123,4 +155,44 @@ pub(crate) fn compile_chain(
         timeout += 8 * candidates;
     }
     Ok((generated, exit.expect("validated non-empty chain")))
+}
+
+#[cfg(test)]
+mod probe_path_tests {
+    use super::*;
+
+    fn compile(input: Value) -> Result<(Vec<Value>, String)> {
+        let catalog = ["a", "b", "unused"].map(|name| json!({"name":name,"type":"trojan"}));
+        serde_json::from_value::<ProbePath>(input)?.compile(
+            catalog.into(), |name, members, budget| Ok(native_group(name, members, budget, "https://example.org")),
+            |_, _| Ok(()),
+        )
+    }
+
+    #[test]
+    fn single_stage_compiles_all_candidates_with_explicit_session_modes() -> Result<()> {
+        let (nodes, exit) = compile(json!({"hops":["a"],"backups":{"a":["b"]},"sessions":{"b":"mux"}}))?;
+        assert!(nodes[0].get("smartvpn-session").is_none());
+        assert_eq!(nodes[1]["smartvpn-session"], "mux");
+        assert_eq!(nodes[2]["name"], exit);
+        assert_eq!(nodes[2]["proxies"], json!([nodes[0]["name"],nodes[1]["name"]]));
+        let (nodes, _) = compile(json!({"hops":["a"],"sessions":{}}))?;
+        assert!(nodes[0].get("smartvpn-session").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_draft_references_are_rejected() {
+        for request in [
+            json!({"hops":[]}),
+            json!({"hops":["absent"],"backups":{"absent":["a"]}}),
+            json!({"hops":["a"],"backups":{"a":["missing"]}}),
+            json!({"hops":["a"],"backups":{"b":["unused"]}}),
+            json!({"hops":["a","b"],"backups":{"a":["b"]}}),
+            json!({"hops":["a"],"sessions":{"unused":"mux"}}),
+            json!({"hops":["a"],"sessions":{"a":"bad-mode"}}),
+        ] {
+            assert!(compile(request.clone()).is_err(), "{request}");
+        }
+    }
 }

@@ -62,6 +62,11 @@ pub fn token() -> Result<String> {
 pub type ProbeJob = Box<dyn FnOnce() -> Result<(u64, u64)> + Send>;
 pub type SpeedJob = Box<dyn FnOnce() -> Result<Value> + Send>;
 
+pub enum NodeReport {
+    Capabilities,
+    Platforms,
+}
+
 pub trait TunnelDataPlane: Send {
     #[cfg(feature = "smartvpn-engine")]
     fn warp_path(&self, _existing: Option<&Value>) -> Result<smartvpn_engine_core::warp::LivePath> {
@@ -81,8 +86,8 @@ pub trait TunnelDataPlane: Send {
         anyhow::bail!("region probe unavailable")
     }
 
-    fn capabilities_job(&self, _nodes: Vec<Value>) -> Result<SpeedJob> {
-        anyhow::bail!("节点能力检测需要原生内核")
+    fn node_report_job(&self, _nodes: Vec<Value>, _report: NodeReport) -> Result<SpeedJob> {
+        anyhow::bail!("该项检测需要原生内核")
     }
     fn ip_job(&self, _nodes: Vec<Value>) -> Result<SpeedJob> {
         anyhow::bail!("node IP query unavailable")
@@ -323,7 +328,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities")
+                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
                     )
                     && req
                         .headers()
@@ -485,6 +490,16 @@ fn prepare_probe<P: TunnelDataPlane>(
         #[cfg(not(feature = "smartvpn-engine"))]
         anyhow::bail!("逐跳检测需要原生内核");
     }
+    if req.url().split('?').next() == Some("/api/nodes/platforms") {
+        #[cfg(feature = "smartvpn-engine")]
+        {
+            let nodes = config::platform_probe_nodes(&store.dir, args, store.configs()?)?;
+            let job = plane.lock().unwrap().node_report_job(nodes, NodeReport::Platforms)?;
+            return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
+        }
+        #[cfg(not(feature = "smartvpn-engine"))]
+        anyhow::bail!("平台可用性检测需要原生内核");
+    }
     let hops: Vec<String> = serde_json::from_value(args["hops"].clone())?;
     let backups: config::Backups = args
         .get("backups")
@@ -508,7 +523,7 @@ fn prepare_probe<P: TunnelDataPlane>(
     };
     if req.url().split('?').next() == Some("/api/nodes/capabilities") {
         ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
-        let job = plane.lock().unwrap().capabilities_job(chain?)?;
+        let job = plane.lock().unwrap().node_report_job(chain?, NodeReport::Capabilities)?;
         return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
     }
     if req.url().split('?').next() == Some("/api/nodes/ip") {
@@ -1573,6 +1588,11 @@ mod tests {
         fn probe_job(&self, _: Vec<Value>, _: String) -> Result<ProbeJob> {
             Ok(Box::new(|| Ok((5, 2))))
         }
+        #[cfg(feature = "smartvpn-engine")]
+        fn node_report_job(&self, nodes: Vec<Value>, report: NodeReport) -> Result<SpeedJob> {
+            ensure!(matches!(report, NodeReport::Platforms), "unexpected fixture report");
+            Ok(Box::new(move || Ok(json!({"compiled":nodes}))))
+        }
         fn speed_job(&self, chain: Vec<Value>, mb: u64) -> Result<SpeedJob> {
             Ok(Box::new(move || {
                 ensure!(mb == 10, "fixture download failed");
@@ -1580,6 +1600,33 @@ mod tests {
                 Ok(json!({"downBytes":250000,"downMs":1000,"downMbps":2.0,"target":"Cloudflare"}))
             }))
         }
+    }
+
+    #[cfg(feature = "smartvpn-engine")]
+    #[test]
+    fn platform_endpoint_uses_draft_sessions_without_mutating_active_profile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        for name in ["entry", "exit"] {
+            store.add_node(&json!({"name":name,"uri":"trojan://fixture@localhost:443"}))?;
+        }
+        let hops = json!(["entry","exit"]);
+        store.save_profile(&json!({"name":"active","original":"","hops":hops,"sessions":{"entry":"mux"}}))?;
+        store.set_chain(&json!({"name":"active","hops":hops}))?;
+        let active = store.chain()?;
+        let plane = OnlinePlane(Controller {port:0, secret:String::new()});
+        let runtime = Runtime::start(Arc::new(Mutex::new(plane)), dir.path())?;
+        let request = http::agent().post(&format!("http://{}/api/nodes/platforms", runtime.bootstrap.address))
+            .set("Authorization", &format!("Bearer {}", runtime.bootstrap.token));
+        let response: Value = request.send_json(json!({"hops":hops,"sessions":{"exit":"mux"}}))?.into_json()?;
+        let nodes = response["compiled"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].get("smartvpn-session").is_none());
+        assert_eq!(nodes[1]["smartvpn-session"], "mux");
+        assert_eq!(nodes[1]["dialer-proxy"], nodes[0]["name"]);
+        assert_eq!(store.chain()?, active);
+        assert_eq!(json!(store.profile_sessions("active")?), json!({"entry":"mux"}));
+        runtime.stop()
     }
 
     #[test]

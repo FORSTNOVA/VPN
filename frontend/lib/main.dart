@@ -5,6 +5,7 @@ import 'ui/startup_tile.dart';
 import 'ui/chain_editor.dart';
 import 'ui/subscription_policy_page.dart';
 import 'ui/probe_book.dart';
+import 'ui/platform_check.dart';
 import 'ui/logs_page.dart';
 import 'ui/desktop_pet_settings_dialog.dart';
 import 'dart:async';
@@ -1154,6 +1155,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 final saved =
                     await Navigator.of(context).push<bool>(MaterialPageRoute(
                         builder: (_) => ChainEditor(
+                              checkPlatforms: _checkPlatforms,
                               nodeLabels: _warpLabels,
                               traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
                               available:
