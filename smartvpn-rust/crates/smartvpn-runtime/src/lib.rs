@@ -316,7 +316,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
+                        Some("/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
                     )
                     && req
                         .headers()
@@ -442,6 +442,18 @@ fn prepare_probe<P: TunnelDataPlane>(
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "request exceeds 1 MiB");
     let args: Value = serde_json::from_slice(&bytes)?;
+    if req.url().split('?').next() == Some("/api/nodes/chain/stage") {
+        #[cfg(feature = "smartvpn-engine")]
+        {
+            let stage: smartvpn_engine_core::hop_trace::Stage = serde_json::from_value(args)?;
+            let catalog = store.configs()?;
+            return Ok(Box::new(move || {
+                Ok(serde_json::to_vec(&stage.measure_blocking(&catalog)?)?)
+            }));
+        }
+        #[cfg(not(feature = "smartvpn-engine"))]
+        anyhow::bail!("逐跳检测需要原生内核");
+    }
     let hops: Vec<String> = serde_json::from_value(args["hops"].clone())?;
     let backups: config::Backups = args
         .get("backups")
@@ -1246,20 +1258,16 @@ fn route<P: TunnelDataPlane>(
                     .collect();
                 if chain["enabled"] == true {
                     let hops: Vec<String> = serde_json::from_value(chain["hops"].clone())?;
-                    let targets: std::collections::HashSet<_> = settings["appGroups"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|g| {
-                            g["enabled"] == true
-                                && g["targetType"] == "node"
-                                && !g["apps"].as_array().unwrap().is_empty()
-                        })
-                        .map(|g| g["targetNode"].as_str().unwrap())
-                        .collect();
+                    let policy_nodes: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
+                        .filter(|g| g["enabled"] == true && g["targetType"] == "policy")
+                        .chain(settings["siteRoutes"].as_array().unwrap().iter().filter(|g| g["action"] == "policy"))
+                        .flat_map(|g| g["targetNodes"].as_array().unwrap()).map(|v| v.as_str().unwrap()).collect();
+                    let targets: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
+                        .filter(|g| g["enabled"] == true && g["targetType"] == "node" && !g["apps"].as_array().unwrap().is_empty())
+                        .map(|g| g["targetNode"].as_str().unwrap()).chain(policy_nodes.iter().copied()).collect();
                     let backups = store.profile_backups(chain["name"].as_str().unwrap_or(""))?;
                     let sessions = store.profile_sessions(chain["name"].as_str().unwrap_or(""))?;
-                    let aliases = !backups.is_empty() || !sessions.is_empty();
+                    let aliases = !backups.is_empty() || !sessions.is_empty() || !policy_nodes.is_empty();
                     group_nodes.extend(
                         nodes
                             .iter()
@@ -1270,7 +1278,7 @@ fn route<P: TunnelDataPlane>(
                             .cloned(),
                     );
                     config::apply_sessions(&mut nodes, &sessions)?;
-                    nodes = if backups.is_empty() && sessions.is_empty() {
+                    nodes = if !aliases {
                         config::chain_nodes(nodes, &hops)?
                     } else {
                         config::compile_chain(&store.dir, &nodes, &hops, &backups, config::ROUTE_PREFIX)?

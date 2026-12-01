@@ -77,6 +77,9 @@ fn push_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, data: &[u8]) -> io::Result<(
 const UOT_MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
 
 impl OutboundDialer for AnyTlsDialer {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(crate::hop_trace::verify_relay(self, Some("AnyTLS TLS 握手")))
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }

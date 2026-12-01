@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'probe_book.dart';
+import 'hop_trace.dart';
 
 class ChainEditor extends StatefulWidget {
   final List<String> available;
@@ -11,6 +12,7 @@ class ChainEditor extends StatefulWidget {
   final Map<String,String> sessionTypes, initialSessions;
   final Set<String> wsEarlyDataNodes;
   final bool tunnelActive;
+  final StageRequest? traceStage;
   final ProbeBook book;
   final SpeedBook speeds;
   final Future<void> Function(
@@ -28,6 +30,7 @@ class ChainEditor extends StatefulWidget {
     this.initialSessions = const {},
     this.wsEarlyDataNodes = const {},
     this.tunnelActive = false,
+    this.traceStage,
     required this.book,
     required this.speeds,
     required this.save,
@@ -168,7 +171,7 @@ class _ChainEditorState extends State<ChainEditor> {
       builder: (_) => _NodeSelectionSheet(
           book: _pathBook,
           prefix: _hops.take(index).toList(),
-          title: '选择第 ${index + 1} 跳的备用节点',
+          title: '选择第 ${index + 1} 跳的候选节点',
           nodes: widget.available.where((n) => !_used.contains(n)).toList(),
           nodeGroups: widget.nodeGroups,
           nodeTransports: widget.nodeTransports),
@@ -319,6 +322,15 @@ class _ChainEditorState extends State<ChainEditor> {
                         ],
                       ),
                     ),
+                  if (widget.traceStage != null && _hops.length >= 2)
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.timeline),
+                      label: const Text('逐跳连接检测'),
+                      onPressed: () => showDialog<void>(context: context, builder: (_) => HopTrace(
+                        hops: List.of(_hops), backups: {for (final e in _backups.entries) e.key: List.of(e.value)},
+                        sessions: Map.of(_sessions), request: widget.traceStage!,
+                      )),
+                    ),
                   for (int i = 0; i < _hops.length; i++)
                     _buildHopCard(context, i, theme),
                   const SizedBox(height: 8),
@@ -409,7 +421,7 @@ class _ChainEditorState extends State<ChainEditor> {
                     title: Text(backup),
                     leading: const Icon(Icons.alt_route),
                     trailing: IconButton(
-                        tooltip: '移除备用节点',
+                        tooltip: '移除候选节点',
                         icon: const Icon(Icons.close),
                         onPressed: () => setState(() {
                               final members = _backups[hopName]!;
@@ -419,7 +431,7 @@ class _ChainEditorState extends State<ChainEditor> {
               for (final backup in _backups[hopName] ?? <String>[]) ..._sessionOption(backup),
               TextButton.icon(
                   icon: const Icon(Icons.add),
-                  label: const Text('添加备用节点'),
+                  label: const Text('添加候选节点（自动选优）'),
                   onPressed: widget.available.any((n) => !_used.contains(n))
                       ? () => _addBackup(index)
                       : null),

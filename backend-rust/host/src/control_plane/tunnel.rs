@@ -118,12 +118,22 @@ fn engine_yaml(
             .to_owned();
     }
 
-    let mut rules: Vec<String> = persisted.site_routes.iter().map(|r| r.clash_rule()).collect();
+    let known = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    let mut route_groups = Vec::new();
+    for (i, site) in persisted.site_routes.iter().enumerate().filter(|(_, s)| !s.target_nodes.is_empty()) {
+        route_groups.push(super::site_routes::policy_group(&site.target(i), &site.target_nodes, &known, true)?);
+    }
+    let mut rules: Vec<String> = persisted.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)).collect();
     for g in persisted.app_groups.iter().filter(|g| g.enabled) {
         let target = match g.target_type.as_str() {
             "direct" => "DIRECT".to_owned(),
             "reject" => "REJECT".to_owned(),
             "node" if !g.target_node.trim().is_empty() => g.target_node.clone(),
+            "policy" => {
+                let name = format!("SmartVPN-AppPolicy-{}", route_groups.len());
+                route_groups.push(super::site_routes::policy_group(&name, &g.target_nodes, &known, true)?);
+                name
+            }
             "chain" => chain_exit(&g.target_chain_id)?,
             other => return Err(format!("分组「{}」的路由目标无效：{other}", g.name)),
         };
@@ -162,6 +172,7 @@ fn engine_yaml(
         group_members.insert(0, item);
     }
 
+    policy_groups.extend(route_groups);
     policy_groups.insert(
         0,
         json!({"name":"SmartVPN","type":"select","proxies":group_members}),
@@ -319,6 +330,28 @@ mod tests {
             assert_eq!(rules.evaluate(&RuleContext { domain: Some(domain), ..Default::default() }),Some(&expected),"{domain}");
         }
     }
+    #[test]
+    fn app_and_site_policies_survive_reload_and_build_independent_routes() {
+        let mut state = PersistedState::default();
+        state.site_routes = serde_json::from_value(json!([{"host":"example.org","action":"policy",
+            "includeSubdomains":true,"targetNodes":["A","B"]}])).unwrap();
+        state.app_groups = serde_json::from_value(json!([{"id":"games","name":"Games","enabled":true,
+            "apps":["com.example.game"],"targetType":"policy","targetNodes":["B","A"]}])).unwrap();
+        let restored = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let proxies: Vec<_> = ["A","B"].iter().map(|name| json!({
+            "type":"socks5","name":name,"server":"127.0.0.1","port":1080
+        })).collect();
+        let yaml = build_engine_yaml(&restored, &proxies).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+        for (i, rule, members) in [(1,"DOMAIN-SUFFIX,example.org",["A","B"]),
+                                    (2,"PROCESS-NAME,com.example.game",["B","A"])] {
+            let group = &doc["proxy-groups"][i];
+            assert_eq!(group["proxies"],json!(members));
+            assert!(doc["rules"].as_array().unwrap().contains(&json!(format!("{rule},{}",group["name"].as_str().unwrap()))));
+        }
+        smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml,None).unwrap();
+    }
+
     #[test]
     fn saved_hop_policies_drive_global_and_app_rules_after_reload() {
         let mut state = PersistedState::default();

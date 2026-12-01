@@ -333,6 +333,13 @@ impl AsyncWrite for TcpStream {
 }
 
 impl OutboundDialer for Hysteria2Dialer {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(async move {
+            let start = tokio::time::Instant::now();
+            self.session().await?;
+            Ok(crate::hop_trace::sample(start, "HY2 认证应答"))
+        })
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }

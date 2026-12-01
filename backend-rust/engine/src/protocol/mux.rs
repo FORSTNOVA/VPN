@@ -15,6 +15,33 @@ impl Mux {
     }
 }
 impl OutboundDialer for Mux {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        Box::pin(async move {
+            let start = tokio::time::Instant::now();
+            let mut stream = self.outbound.dial_tcp(&TargetAddr::Domain(HOST.into(), PORT)).await?;
+            stream.write_all(&[0, 1]).await?;
+            // Yamux v0 PING/SYN, stream 0. The ACK must echo the nonce.
+            let nonce = rand::random::<u32>().to_be_bytes();
+            let mut frame = [0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+            frame[8..].copy_from_slice(&nonce);
+            stream.write_all(&frame).await?;
+            stream.flush().await?;
+            loop {
+                let mut reply = [0; 12];
+                stream.read_exact(&mut reply).await.map_err(|e| io::Error::new(e.kind(),format!("等待 sing-mux/Yamux PING 应答：{e}")))?;
+                if reply[..8] == [0,2,0,2,0,0,0,0] && reply[8..] == nonce {
+                    return Ok(crate::hop_trace::sample(start, "sing-mux/Yamux PING 应答"));
+                }
+                if reply[..8] != [0,2,0,1,0,0,0,0] {
+                    return Err(io::Error::other("无效的 Yamux PING 应答"));
+                }
+                reply[3] = 2;
+                stream.write_all(&reply).await?;
+                stream.flush().await?;
+            }
+        })
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         self.outbound.udp()
     }

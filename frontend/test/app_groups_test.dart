@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/ui/app_groups_dialog.dart';
 
+import 'package:smartvpn_windows/ui/probe_book.dart';
+
 void main() {
   final initial = <Map<String, dynamic>>[
     {
@@ -21,7 +23,8 @@ void main() {
             builder: (context) => Scaffold(
                 body: TextButton(
                     onPressed: () async => done(await editAppGroups(
-                        context, initial, ['Japan'], android,
+                        context, initial, ['Japan', 'Singapore'], android,
+                        probes: ProbeBook((hops) async => {'delay': 22, 'measured': 1, 'hops': hops}), speeds: SpeedBook((_, __) async => {'downMbps': 9.5, 'downBytes': 100, 'downMs': 1, 'target': 'fixture'}),
                         chains: {'chain-42': '日本 → VPS'})),
                     child: const Text('打开'))))));
     await tester.tap(find.text('打开'));
@@ -45,6 +48,22 @@ void main() {
     expect(initial.single['enabled'], true);
   });
 
+  testWidgets('saves a multi-node application policy', (tester) async {
+    List<Map<String, dynamic>>? saved;
+    await open(tester, true, (v) => saved = v);
+    await tap(tester, '浏览器');
+    await tap(tester, '直连 (DIRECT)');
+    await tap(tester, '多节点策略组（自动选优）');
+    await tap(tester, '选择策略节点（已选 0）');
+    await tap(tester, 'Japan');
+    await tap(tester, 'Singapore');
+    await tap(tester, '确定');
+    await tap(tester, '确定');
+    await tap(tester, '保存');
+    expect(saved!.single['targetNodes'], ['Japan', 'Singapore']);
+    expect(saved!.single['targetType'], 'policy');
+  });
+
   testWidgets('add group with a selected node and Windows executable',
       (tester) async {
     const channel = MethodChannel('smartvpn/lifecycle');
@@ -62,6 +81,10 @@ void main() {
     await tap(tester, '确定');
     expect(find.text('请选择可用节点'), findsOneWidget);
     await tap(tester, '请选择节点');
+    await tap(tester, '测延迟');
+    await tap(tester, '测带宽');
+    expect(find.textContaining('22 ms'), findsOneWidget);
+    expect(find.text('9.5 Mbps'), findsOneWidget);
     await tap(tester, 'Japan');
     await tap(tester, '选择应用');
     await tap(tester, '确定');

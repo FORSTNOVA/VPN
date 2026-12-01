@@ -2,12 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'installed_game_picker.dart';
+import 'policy_members.dart';
+import 'probe_book.dart';
 
 typedef _Group = Map<String, dynamic>;
 
 Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map<String, dynamic>> current,
     List<String> nodes, bool android,
-    {Map<String, String>? chains}) {
+    {required ProbeBook probes, required SpeedBook speeds, Map<String, String>? chains}) {
   final draft = [...current];
   return showDialog<List<_Group>>(
     context: context,
@@ -24,7 +26,7 @@ Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map
                     app: draft[i]['name'] as String,
             },
             nodes: nodes,
-            chains: chains,
+            chains: chains, probes: probes, speeds: speeds,
             android: android,
           ),
         );
@@ -55,6 +57,7 @@ Future<List<Map<String, dynamic>>?> editAppGroups(BuildContext context, List<Map
                 title: Text(draft[i]['name'] as String),
                 subtitle: Text(switch (draft[i]['targetType']) {
                   'node' => draft[i]['targetNode'] as String,
+                  'policy' => '自动选优 · ${(draft[i]['targetNodes'] as List).join('、')}',
                   'chain' =>
                     '代理链 · ${chains?[draft[i]['targetChainId']] ?? "链已不可用"}',
                   'direct' => '直连 (DIRECT)',
@@ -90,12 +93,14 @@ class _GroupEditor extends StatefulWidget {
   final Map<String, String> occupied;
   final List<String> nodes;
   final Map<String, String>? chains;
+  final ProbeBook probes;
+  final SpeedBook speeds;
   final bool android;
   const _GroupEditor(
       {required this.group,
       required this.occupied,
       required this.nodes,
-      required this.chains,
+      required this.chains, required this.probes, required this.speeds,
       required this.android});
 
   @override
@@ -107,6 +112,7 @@ class _GroupEditorState extends State<_GroupEditor> {
   late String name;
   late String type;
   String? node;
+  late List<String> members;
   String? chainId;
   late final TextEditingController apps;
   String? pickerError;
@@ -117,6 +123,7 @@ class _GroupEditorState extends State<_GroupEditor> {
     final group = widget.group;
     name = group == null ? '' : group['name'] as String;
     type = group == null ? 'node' : group['targetType'] as String;
+    members = (group?['targetNodes'] as List?)?.cast<String>() ?? [];
     node = group?['targetNode'] as String?;
     chainId = group?['targetChainId'] as String?;
     apps = TextEditingController(
@@ -204,6 +211,7 @@ class _GroupEditorState extends State<_GroupEditor> {
           : widget.group!['id'],
       'name': name.trim(),
       'targetType': type,
+      if (type == 'policy') 'targetNodes': members,
       if (type == 'node') 'targetNode': node,
       if (type == 'chain') 'targetChainId': chainId,
       'apps': entries
@@ -238,6 +246,7 @@ class _GroupEditorState extends State<_GroupEditor> {
                         items: [
                           const DropdownMenuItem(
                               value: 'node', child: Text('指定节点')),
+                          const DropdownMenuItem(value: 'policy', child: Text('多节点策略组（自动选优）')),
                           if (widget.chains != null)
                             const DropdownMenuItem(
                                 value: 'chain', child: Text('指定代理链')),
@@ -247,24 +256,22 @@ class _GroupEditorState extends State<_GroupEditor> {
                               value: 'reject', child: Text('拦截 (REJECT)')),
                         ],
                         onChanged: (v) => setState(() => type = v!)),
+                    if (type == 'policy')
+                      FormField<List<String>>(validator: (_) => members.length < 2 ? '请选择至少两个节点' : null,
+                        builder: (field) => Column(children: [
+                          PolicyMembers(probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() { members = v; field.didChange(v); })),
+                          if (field.errorText != null) Text(field.errorText!),
+                        ])),
                     if (type == 'node')
-                      DropdownButtonFormField<String>(
-                          isExpanded: true,
-                          initialValue: widget.nodes.contains(node) ? node : null,
-                          decoration: const InputDecoration(labelText: '目标节点'),
-                          hint: Text(node != null
-                              ? '节点已不可用：$node'
-                              : widget.nodes.isEmpty
-                                  ? '暂无可用节点'
-                                  : '请选择节点'),
-                          items: widget.nodes
-                              .map((n) => DropdownMenuItem(
-                                  value: n,
-                                  child:
-                                      Text(n, overflow: TextOverflow.ellipsis)))
-                              .toList(),
-                          onChanged: (v) => setState(() => node = v),
-                          validator: (v) => v == null ? '请选择可用节点' : null),
+                      FormField<String>(
+                        validator: (_) => widget.nodes.contains(node) ? null : '请选择可用节点',
+                        builder: (field) => InputDecorator(
+                          decoration: InputDecoration(labelText: '目标节点', errorText: field.errorText),
+                          child: PolicyMembers(single: true, nodes: widget.nodes,
+                            probes: widget.probes, speeds: widget.speeds,
+                            selected: [if (node != null) node!],
+                            onChanged: (v) => setState(() { node = v.single; field.didChange(node); })),
+                        )),
                     if (widget.chains case final chains? when type == 'chain')
                       DropdownButtonFormField<String>(
                           isExpanded: true,

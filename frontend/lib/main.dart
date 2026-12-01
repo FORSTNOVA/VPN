@@ -1145,6 +1145,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 final saved =
                     await Navigator.of(context).push<bool>(MaterialPageRoute(
                         builder: (_) => ChainEditor(
+                              traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
                               available:
                                   _nodes.map((n) => n.name).toSet().toList(),
                               nodeGroups: {
@@ -1266,7 +1267,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       final backups = _chainBackups?[entry.key]?[primary];
                                       return backups == null || backups.isEmpty
                                           ? primary
-                                          : '$primary（备用：${backups.join('、')}）';
+                                          : '自动选优（${[primary, ...backups].join('、')}）';
                                     }).join(' → ')),
                                     Wrap(children: [
                                       PathProbeButton(

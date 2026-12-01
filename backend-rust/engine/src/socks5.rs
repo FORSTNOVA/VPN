@@ -14,11 +14,7 @@ pub struct SocksOutbound {
 }
 
 impl SocksOutbound {
-    async fn open(
-        &self,
-        command: u8,
-        target: &TargetAddr,
-    ) -> io::Result<(BoxedStream, TargetAddr)> {
+    async fn authenticate(&self) -> io::Result<BoxedStream> {
         let mut stream = self.underlay.dial_tcp(&self.server).await?;
         let method = if self.credentials.is_some() { 2 } else { 0 };
         async_exchange(&mut stream, &[5, 1, method], [5, method]).await?;
@@ -28,6 +24,14 @@ impl SocksOutbound {
             append_field(&mut auth, password.as_bytes())?;
             async_exchange(&mut stream, &auth, [1, 0]).await?;
         }
+        Ok(stream)
+    }
+    async fn open(
+        &self,
+        command: u8,
+        target: &TargetAddr,
+    ) -> io::Result<(BoxedStream, TargetAddr)> {
+        let mut stream = self.authenticate().await?;
         let mut request = vec![5, command, 0];
         target.write_socks_addr(&mut request)?;
         stream.write_all(&request).await?;
@@ -49,6 +53,13 @@ impl SocksOutbound {
 }
 
 impl OutboundDialer for SocksOutbound {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(async move {
+            let start = tokio::time::Instant::now();
+            self.authenticate().await?;
+            Ok(crate::hop_trace::sample(start, "SOCKS5 协商 / 认证"))
+        })
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         self.first_hop.then_some(self)
     }

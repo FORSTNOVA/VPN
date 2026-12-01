@@ -313,6 +313,17 @@ impl ControlPlane {
             }
             (Method::POST, "/api/nodes/chain/probe") => self.handle_probe_chain(&body, false).await,
             (Method::POST, "/api/nodes/ip") => self.handle_node_ip(&body).await,
+            (Method::POST, "/api/nodes/chain/stage") => {
+                let stage: smartvpn_engine::hop_trace::Stage = match serde_json::from_slice(&body) {
+                    Ok(stage) => stage,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let catalog = self.state.lock().await.all_proxy_values();
+                match stage.measure(&catalog).await {
+                    Ok(row) => json_resp(StatusCode::OK, row),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
             (Method::POST, "/api/nodes/chain/speed") => self.handle_probe_chain(&body, true).await,
             (Method::GET, "/api/nodes/probes") => {
                 let st = self.state.lock().await;

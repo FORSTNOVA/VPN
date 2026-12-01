@@ -67,6 +67,9 @@ pub async fn write_request<S: tokio::io::AsyncWrite + Unpin>(
 }
 
 impl OutboundDialer for TrojanDialer {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(crate::hop_trace::verify_relay(self, Some("Trojan TLS 握手")))
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }

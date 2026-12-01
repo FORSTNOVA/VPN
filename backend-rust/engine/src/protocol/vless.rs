@@ -208,6 +208,13 @@ impl VlessDialer {
 }
 
 impl OutboundDialer for VlessDialer {
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(crate::hop_trace::verify_relay(self, match self.cfg.security {
+            VlessSecurity::Reality(_) => Some("REALITY 握手"),
+            VlessSecurity::Tls(_) => Some("VLESS TLS 握手"),
+            VlessSecurity::None => None,
+        }))
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }

@@ -4,8 +4,29 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/ui/chain_editor.dart';
 
 import 'package:smartvpn_windows/ui/probe_book.dart';
+import 'package:smartvpn_windows/ui/hop_trace.dart';
 
 void main() {
+  testWidgets('stage trace pins the successful prefix, forwards draft sessions and stops on failure', (tester) async {
+    final calls = <Map<String,dynamic>>[];
+    await tester.pumpWidget(MaterialApp(home: HopTrace(hops: const ['A','B','C'],
+      backups: const {'A':['A2']}, sessions: const {'A2':'keepalive','B':'mux'},
+      request: (body) async {
+        calls.add(body);
+        final success = {'name':'A2','ms':12,'phase':'HY2 认证应答'};
+        return calls.length == 1
+          ? {'selected':success,'candidates':[{'name':'A','error':'timeout'},success]}
+          : {'selected':null,'candidates':[{'name':'B','error':'Yamux 无应答'}]};
+      })));
+    await tester.pumpAndSettle();
+    expect(calls, [
+      {'prefix':[], 'candidates':['A','A2'], 'sessions':{'A2':'keepalive'}},
+      {'prefix':['A2'], 'candidates':['B'], 'sessions':{'A2':'keepalive','B':'mux'}},
+    ]);
+    expect(find.textContaining('第 2 跳 · A2 → B'), findsOneWidget);
+    expect(find.textContaining('Yamux 无应答'), findsOneWidget);
+    expect(find.text('未测 · 前置路径失败'), findsOneWidget);
+  });
   testWidgets('chain bandwidth measures the edited path at phone width',
       (tester) async {
     await tester.binding.setSurfaceSize(const Size(411, 1000));
@@ -100,7 +121,7 @@ void main() {
         stored = backups;
       },
     )));
-    await tester.tap(find.text('添加备用节点').first);
+    await tester.tap(find.text('添加候选节点（自动选优）').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('spare'));
     await tester.pumpAndSettle();

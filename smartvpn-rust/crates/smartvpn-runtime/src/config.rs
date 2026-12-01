@@ -10,6 +10,7 @@ use std::{
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetType {
+    Policy,
     Chain,
     Node,
     Direct,
@@ -23,6 +24,8 @@ pub struct AppGroup {
     name: String,
     apps: Vec<String>,
     target_type: TargetType,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    target_nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +46,7 @@ pub(crate) fn parse_app_groups(value: Value) -> Result<Vec<AppGroup>> {
         }
         let mut seen = HashSet::new();
         group.apps.retain(|app| seen.insert(app.to_lowercase()));
+        if matches!(group.target_type, TargetType::Policy) { crate::site_routes::validate_nodes(&group.target_nodes).map_err(anyhow::Error::msg)?; }
         if matches!(group.target_type, TargetType::Chain) {
             ensure!(
                 group
@@ -291,7 +295,7 @@ pub(crate) fn compile_chain(
             #[cfg(feature = "smartvpn-engine")]
             generated.push(json!({"name":alias,"type":"ordered-failover","proxies":members,"url":health_url,"hop-timeout":timeout}));
             #[cfg(feature = "clash-kernel")]
-            generated.push(json!({"name":alias,"type":"fallback","proxies":members,"url":health_url,"interval":0,"lazy":true,"hop-attempt-seconds":timeout}));
+            generated.push(json!({"name":alias,"type":"url-test","proxies":members,"url":health_url,"interval":30,"lazy":true}));
             alias
         });
         timeout += 8 * candidates;
@@ -301,7 +305,7 @@ pub(crate) fn compile_chain(
 
 pub fn install_chain_members(config: &mut Value, nodes: &[Value]) {
     for node in nodes {
-        let key = if matches!(node["type"].as_str(), Some("fallback" | "ordered-failover")) {
+        let key = if matches!(node["type"].as_str(), Some("url-test" | "ordered-failover")) {
             "proxy-groups"
         } else {
             "proxies"
@@ -556,7 +560,7 @@ impl Profile {
                 }
             }
         }
-        rules.extend(self.site_routes.iter().map(|r| r.clash_rule()));
+        rules.extend(self.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)));
         for (kind, networks) in [("IP-CIDR", LAN_V4), ("IP-CIDR6", LAN_V6)] {
             rules.extend(
                 networks
@@ -571,6 +575,10 @@ impl Profile {
             .map(|p| p.name.as_str())
             .chain(self.stored_node_names.iter().map(String::as_str))
             .collect();
+        let native = cfg!(feature = "smartvpn-engine");
+        for (i, site) in self.site_routes.iter().enumerate().filter(|(_,s)| !s.target_nodes.is_empty()) {
+            groups.push(crate::site_routes::policy_group(&site.target(i), &site.target_nodes, &node_names, native).map_err(anyhow::Error::msg)?);
+        }
         let mut next_group = 1;
         for app_group in self
             .app_groups
@@ -578,6 +586,12 @@ impl Profile {
             .filter(|g| g.enabled && !g.apps.is_empty())
         {
             let target = match app_group.target_type {
+                TargetType::Policy => {
+                    let name = format!("SmartVPN-AppPolicy-{next_group}");
+                    next_group += 1;
+                    groups.push(crate::site_routes::policy_group(&name, &app_group.target_nodes, &node_names, native).map_err(anyhow::Error::msg)?);
+                    name
+                }
                 TargetType::Chain => anyhow::bail!("unresolved application chain"),
                 TargetType::Direct => "DIRECT".to_owned(),
                 TargetType::Reject => "REJECT".to_owned(),
@@ -676,8 +690,8 @@ impl Profile {
                 }
             }
         }
-        for site in &self.site_routes {
-            if let Some((key, upstream)) = site.dns_policy() {
+        for (i, site) in self.site_routes.iter().enumerate() {
+            if let Some((key, upstream)) = site.dns_policy(i) {
                 cfg["dns"]["nameserver-policy"][key] = json!(upstream);
             }
         }
@@ -760,6 +774,23 @@ mod tests {
         );
         assert!(chain_nodes(catalog, &[names[0].clone(), names[0].clone()]).is_err());
     }
+    #[test]
+    fn route_policies_bind_members_and_dns_to_the_matching_group() {
+        let input = json!({"mixedPort":12345,"controllerPort":12346,"choices":["default"],
+            "domesticDirect":false,"preventDnsLeaks":true,"storedNodeNames":["default","A","B"],"proxies":[],"proxyProviders":{},"ruleProviders":{},
+            "siteRoutes":[{"host":"example.org","includeSubdomains":true,"action":"policy","targetNodes":["A","B"]}],
+            "appGroups":[{"id":"1","name":"Games","enabled":true,"apps":["game.exe"],"targetType":"policy","targetNodes":["B","A"]}]});
+        let profile: Profile = serde_json::from_value(input).unwrap();
+        let cfg = profile.generate_for("secret", false).unwrap();
+        let groups = &cfg["proxy-groups"];
+        assert_eq!(groups[1]["proxies"],json!(["A","B"]));
+        assert_eq!(groups[2]["proxies"],json!(["B","A"]));
+        for (i, prefix) in [(1,"DOMAIN-SUFFIX,example.org"),(2,"PROCESS-NAME,game.exe")] {
+            assert!(cfg["rules"].as_array().unwrap().contains(&json!(format!("{prefix},{}",groups[i]["name"].as_str().unwrap()))));
+        }
+        assert_eq!(cfg["dns"]["nameserver-policy"]["+.example.org"],format!("https://1.1.1.1/dns-query#{}",groups[1]["name"].as_str().unwrap()));
+    }
+
     #[test]
     fn app_rules_preserve_local_protections_and_global_selection() {
         let mut input = json!({"mixedPort":12345,"controllerPort":12346,

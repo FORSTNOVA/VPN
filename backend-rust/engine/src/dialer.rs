@@ -136,6 +136,10 @@ impl fmt::Display for TargetAddr {
 /// Wrapping an `underlay: Arc<dyn OutboundDialer>` inside any protocol dialer
 /// enables arbitrary multi-hop chaining without extra local proxy ports.
 pub trait OutboundDialer: Send + Sync {
+    /// Independent peer handshake, or a verified relay when the protocol has no acknowledgement.
+    fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
+        Box::pin(crate::hop_trace::verify_relay(self, None))
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         None
     }

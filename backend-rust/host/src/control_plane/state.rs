@@ -56,6 +56,8 @@ pub struct AppGroup {
     pub name: String,
     pub apps: Vec<String>,
     pub target_type: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target_node: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -616,6 +618,7 @@ pub fn validate_app_groups(groups: Vec<AppGroup>, chains: &[ProxyChain]) -> Resu
         g.id = g.id.trim().to_owned();
         g.name = g.name.trim().to_owned();
         match g.target_type.as_str() {
+            "policy" => super::site_routes::validate_nodes(&g.target_nodes)?,
             "node" => {
                 if g.target_node.trim().is_empty() {
                     return Err(format!("appGroups[{i}] requires a target node"));

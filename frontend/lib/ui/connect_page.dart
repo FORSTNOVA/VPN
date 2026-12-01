@@ -329,11 +329,11 @@ extension _ConnectPage on _HomePageState {
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('网址分流'),
-                  subtitle: Text(_connected ? '共 ${routes.length} 条 · 断开连接后可修改' : '共 ${routes.length} 条 · 按域名直连或走当前代理'),
+                  subtitle: Text(_connected ? '共 ${routes.length} 条 · 断开连接后可修改' : '共 ${routes.length} 条 · 按域名选择路由策略'),
                   trailing: const Icon(Icons.edit_outlined),
                   enabled: !_busy && !_connected,
                   onTap: () async {
-                    final result = await editSiteRoutes(context, routes);
+                    final result = await editSiteRoutes(context, routes, _nodes.map((n) => n.name).toList(), _probes, _speeds);
                     if (result != null && mounted) {
                       await _updateTunnelSettings({'siteRoutes': result});
                     }
@@ -351,7 +351,7 @@ extension _ConnectPage on _HomePageState {
                   onTap: () async {
                     final result = await editAppGroups(context, groups,
                         _nodes.map((n) => n.name).toList(), Platform.isAndroid,
-                        chains: _appGroupChains);
+                        probes: _probes, speeds: _speeds, chains: _appGroupChains);
                     if (result != null && mounted) {
                       await _updateTunnelSettings({'appGroups': result});
                     }

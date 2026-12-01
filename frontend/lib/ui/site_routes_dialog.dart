@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'policy_members.dart';
+import 'probe_book.dart';
 
 import 'package:flutter/material.dart';
 
@@ -34,16 +36,19 @@ String siteHost(String input) {
 
 Future<List<Map<String, dynamic>>?> editSiteRoutes(
   BuildContext context,
-  List<Map<String, dynamic>> rules,
+  List<Map<String, dynamic>> rules, List<String> nodes, ProbeBook probes, SpeedBook speeds
 ) {
   return showDialog<List<Map<String, dynamic>>>(
     context: context,
-    builder: (_) => _SiteRoutesDialog(rules),
+    builder: (_) => _SiteRoutesDialog(rules, nodes, probes, speeds),
   );
 }
 
 class _SiteRoutesDialog extends StatefulWidget {
-  const _SiteRoutesDialog(this.rules);
+  const _SiteRoutesDialog(this.rules, this.nodes, this.probes, this.speeds);
+  final ProbeBook probes;
+  final SpeedBook speeds;
+  final List<String> nodes;
   final List<Map<String, dynamic>> rules;
   @override
   State<_SiteRoutesDialog> createState() => _SiteRoutesDialogState();
@@ -53,6 +58,7 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
   final input = TextEditingController();
   late final rules = [...widget.rules];
   var action = 'direct';
+  List<String> members = [];
   var subdomains = true;
   String? editingHost;
   String? error;
@@ -67,6 +73,7 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
     setState(() {
       editingHost = rule['host'] as String;
       input.text = editingHost!;
+      members = (rule['targetNodes'] as List?)?.cast<String>() ?? [];
       action = rule['action'] as String;
       subdomains = rule['includeSubdomains'] as bool;
       error = null;
@@ -76,7 +83,9 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
   void applyRule({bool close = false}) {
     try {
       final host = siteHost(input.text);
-      final entry = {
+      if (action == 'policy' && members.length < 2) throw const FormatException('请选择至少两个策略节点');
+      final entry = <String,dynamic>{
+        if (action == 'policy') 'targetNodes': members,
         'host': host,
         'action': action,
         'includeSubdomains':
@@ -131,10 +140,12 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
                   segments: const [
                     ButtonSegment(value: 'direct', label: Text('直连')),
                     ButtonSegment(value: 'proxy', label: Text('走代理')),
+                    ButtonSegment(value: 'policy', label: Text('策略组')),
                   ],
                   selected: {action},
                   onSelectionChanged: (s) => setState(() => action = s.single),
                 ),
+                if (action == 'policy') PolicyMembers(probes: widget.probes, speeds: widget.speeds, nodes: widget.nodes, selected: members, onChanged: (v) => setState(() => members = v)),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('包含子域名'),
@@ -151,7 +162,7 @@ class _SiteRoutesDialogState extends State<_SiteRoutesDialog> {
                     contentPadding: EdgeInsets.zero,
                     title: Text(rule['host'] as String),
                     subtitle: Text(
-                      '${rule['action'] == 'direct' ? '直连' : '走代理'} · ${rule['includeSubdomains'] == true ? '含子域名' : '仅此主机'}',
+                      '${rule['action'] == 'policy' ? '自动选优 · ${(rule['targetNodes'] as List).join('、')}' : rule['action'] == 'direct' ? '直连' : '走代理'} · ${rule['includeSubdomains'] == true ? '含子域名' : '仅此主机'}',
                     ),
                     trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                       IconButton(

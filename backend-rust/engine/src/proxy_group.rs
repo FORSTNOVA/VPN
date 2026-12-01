@@ -166,7 +166,7 @@ impl OutboundDialer for Reject {
 struct HopMember {
     dialer: Dialer,
     // Expiry and outcome of the last check, shared by new flows through this hop.
-    health: Mutex<Option<(Instant, bool)>>,
+    health: Mutex<Option<(Instant, Option<Duration>)>>,
 }
 
 pub(crate) struct OrderedFailover {
@@ -190,23 +190,20 @@ impl OrderedFailover {
         }
     }
 
-    async fn ready(&self, index: usize, member: &HopMember) -> io::Result<()> {
+    async fn ready(&self, index: usize, member: &HopMember) -> io::Result<Duration> {
         let mut state = member.health.lock().await;
         if let Some((until, healthy)) = *state {
             if Instant::now() < until {
-                return if healthy {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("node is cooling down"))
-                };
+                return healthy.ok_or_else(|| io::Error::other("node is cooling down"));
             }
         }
+        let start = Instant::now();
         let checked = timeout(self.budget, probe(&member.dialer, &self.check_url))
             .await
             .map_err(io::Error::other)
             .and_then(|r| r);
         #[cfg(target_os = "android")]
-        if state.as_ref().map(|(_, ok)| *ok) != Some(checked.is_ok()) {
+        if state.as_ref().map(|(_, latency)| latency.is_some()) != Some(checked.is_ok()) {
             let result = match &checked {
                 Ok(()) => "healthy".to_string(),
                 Err(error) => error.to_string(),
@@ -215,8 +212,8 @@ impl OrderedFailover {
         }
         #[cfg(not(target_os = "android"))]
         let _ = index;
-        *state = Some((Instant::now() + Duration::from_secs(30), checked.is_ok()));
-        checked
+        *state = Some((Instant::now() + Duration::from_secs(30), checked.as_ref().ok().map(|_| start.elapsed())));
+        checked.map(|_| start.elapsed())
     }
 
     async fn connect<T>(
@@ -225,34 +222,36 @@ impl OrderedFailover {
         udp: bool,
     ) -> io::Result<T> {
         let mut errors = Vec::new();
-        for (i, member) in self.members.iter().enumerate() {
-            if udp && member.dialer.udp().is_none() {
-                errors.push(format!("member {}: UDP unsupported", i + 1));
-                continue;
+        let checks = self.members.iter().enumerate().filter(|(_, member)| {
+            !udp || member.dialer.udp().is_some()
+        }).map(|(i, member)| async move { (i, self.ready(i, member).await) });
+        let mut ranked = Vec::new();
+        for (i, check) in futures_util::future::join_all(checks).await {
+            match check {
+                Ok(latency) => ranked.push((latency, i)),
+                Err(e) => errors.push(format!("member {}: {e}", i + 1)),
             }
-            let result = match self.ready(i, member).await {
-                Ok(()) => {
-                    let result =
-                        timeout(self.budget + Duration::from_secs(2), dial(&member.dialer))
-                            .await
-                            .map_err(io::Error::other)
-                            .and_then(|r| r);
-                    if let Err(error) = &result {
-                        // A destination-specific dial failure does not prove the whole hop is down.
-                        // Expire a positive check so the next flow can verify it independently.
-                        let mut health = member.health.lock().await;
-                        if health.is_some_and(|(_, ok)| ok) {
-                            *health = None;
-                            #[cfg(target_os = "android")]
-                            crate::android_network_log(&format!("hop dial (budget={}s) member {}: {error}", self.budget.as_secs(), i + 1));
-                            #[cfg(not(target_os = "android"))]
-                            let _ = error;
-                        }
-                    }
-                    result
+        }
+        ranked.sort_unstable();
+        for (_, i) in ranked {
+            let member = &self.members[i];
+            let result =
+                timeout(self.budget + Duration::from_secs(2), dial(&member.dialer))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+            if let Err(error) = &result {
+                // A destination-specific dial failure does not prove the whole hop is down.
+                // Expire a positive check so the next flow can verify it independently.
+                let mut health = member.health.lock().await;
+                if health.is_some_and(|(_, latency)| latency.is_some()) {
+                    *health = None;
+                    #[cfg(target_os = "android")]
+                    crate::android_network_log(&format!("hop dial (budget={}s) member {}: {error}", self.budget.as_secs(), i + 1));
+                    #[cfg(not(target_os = "android"))]
+                    let _ = error;
                 }
-                Err(e) => Err(e),
-            };
+            }
             match result {
                 Ok(value) => return Ok(value),
                 Err(e) => errors.push(format!("member {}: {e}", i + 1)),
@@ -303,6 +302,56 @@ mod failover_test {
     use super::*;
     use crate::dialer::DirectDialer;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn cold_probe_selects_fastest_successful_http_response() {
+        struct Fixture { delay_ms: u64, response: &'static [u8] }
+        impl OutboundDialer for Fixture {
+            fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                Box::pin(async move {
+                    let (client, mut server) = tokio::io::duplex(512);
+                    let delay = self.delay_ms;
+                    let response = self.response;
+                    tokio::spawn(async move {
+                        let mut req = Vec::new();
+                        while !req.ends_with(b"\r\n\r\n") { req.push(server.read_u8().await.unwrap()); }
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        server.write_all(response).await.unwrap();
+                    });
+                    Ok(Box::new(client) as BoxedStream)
+                })
+            }
+        }
+        let ok = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let members: Vec<Dialer> = vec![
+            Arc::new(Fixture { delay_ms: 0, response: b"HTTP/1.1 503 Unavailable\r\n\r\n" }),
+            Arc::new(Fixture { delay_ms: 100, response: ok }),
+            Arc::new(Fixture { delay_ms: 5, response: ok }),
+        ];
+        let fast = members[2].clone();
+        let group = OrderedFailover::new(members, "http://fixture.test/".parse().unwrap(), Duration::from_secs(2));
+        let chosen = group.connect(|member| {
+            let selected = Arc::ptr_eq(member, &fast);
+            Box::pin(async move { Ok(selected) })
+        }, false).await.unwrap();
+        assert!(chosen);
+    }
+
+    #[tokio::test]
+    async fn faster_healthy_candidate_wins_and_failed_dial_tries_next() {
+        let url = "http://localhost/".parse().unwrap();
+        let group = OrderedFailover::new(vec![Arc::new(DirectDialer), Arc::new(DirectDialer)], url, Duration::from_secs(2));
+        for (member, ms) in group.members.iter().zip([80, 5]) {
+            *member.health.lock().await = Some((Instant::now() + Duration::from_secs(30), Some(Duration::from_millis(ms))));
+        }
+        let mut attempts = Vec::new();
+        group.connect(|member| {
+            let fast = Arc::ptr_eq(member, &group.members[1].dialer);
+            attempts.push(fast);
+            Box::pin(async move { if fast { Err(io::Error::other("destination refused")) } else { Ok(()) } })
+        }, false).await.unwrap();
+        assert_eq!(attempts, [true, false]);
+    }
 
     #[tokio::test]
     async fn latency_pair_uses_two_heads_on_one_connection() {
