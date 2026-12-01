@@ -429,7 +429,7 @@ extension _ConnectPage on _HomePageState {
             : () => unawaited(_refreshChinaDirect()),
         child: Text(china.refreshing
             ? '获取中…'
-            : (china.available ? '更新直连列表' : '获取直连列表')),
+            : (china.available ? '更新国内 IP 网段' : '获取国内 IP 网段')),
       ),
     ]);
   }

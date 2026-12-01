@@ -313,6 +313,7 @@ impl ControlPlane {
                 self.handle_delete_chain_profile(&query, &body).await
             }
             (Method::POST, "/api/nodes/chain/probe") => self.handle_probe_chain(&body, false).await,
+            (Method::POST, "/api/nodes/capabilities") => self.handle_capabilities(&body).await,
             (Method::POST, "/api/nodes/ip") => self.handle_node_ip(&body).await,
             (Method::POST, "/api/nodes/chain/stage") => {
                 let stage: smartvpn_engine::hop_trace::Stage = match serde_json::from_slice(&body) {
@@ -931,6 +932,25 @@ impl ControlPlane {
         }
         let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_capabilities(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct Query { hops: [String; 1] }
+        let Ok(Query { hops }) = serde_json::from_slice(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "请选择一个节点");
+        };
+        let router = {
+            let state = self.state.lock().await;
+            match nodes::path_router(&state, &hops, &Default::default()) {
+                Ok(router) => router,
+                Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        };
+        let Some(node) = router.outbounds.get("SmartVPN") else {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR,"缺少节点检测出站");
+        };
+        json_resp(StatusCode::OK, smartvpn_engine::protocol::capabilities::measure(node.as_ref()).await)
     }
 
     async fn handle_node_ip(&self, body: &[u8]) -> Response<Full<Bytes>> {

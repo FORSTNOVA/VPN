@@ -811,7 +811,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         setState(() => _applyChinaState(value));
         if (!_chinaDirect.refreshing) return;
       } catch (e) {
-        if (mounted) setState(() => _error = '读取直连列表状态失败：$e');
+        if (mounted) setState(() => _error = '读取国内 IP 网段状态失败：$e');
         return;
       }
     }

@@ -11,4 +11,5 @@ pub mod vmess;
 pub mod tuic;
 pub mod mux;
 
+pub mod capabilities;
 mod quic_relay;

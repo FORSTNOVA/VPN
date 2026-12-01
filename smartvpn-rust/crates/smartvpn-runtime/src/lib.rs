@@ -81,6 +81,9 @@ pub trait TunnelDataPlane: Send {
         anyhow::bail!("region probe unavailable")
     }
 
+    fn capabilities_job(&self, _nodes: Vec<Value>) -> Result<SpeedJob> {
+        anyhow::bail!("节点能力检测需要原生内核")
+    }
     fn ip_job(&self, _nodes: Vec<Value>) -> Result<SpeedJob> {
         anyhow::bail!("node IP query unavailable")
     }
@@ -320,7 +323,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip")
+                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities")
                     )
                     && req
                         .headers()
@@ -503,6 +506,11 @@ fn prepare_probe<P: TunnelDataPlane>(
     } else {
         config::compile_chain(&store.dir, &catalog, &hops, &backups, config::ROUTE_PREFIX)
     };
+    if req.url().split('?').next() == Some("/api/nodes/capabilities") {
+        ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
+        let job = plane.lock().unwrap().capabilities_job(chain?)?;
+        return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
+    }
     if req.url().split('?').next() == Some("/api/nodes/ip") {
         ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
         let job = plane.lock().unwrap().ip_job(chain?)?;

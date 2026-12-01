@@ -333,6 +333,37 @@ extension _NodesPage on _HomePageState {
         ]),
       );
 
+  Future<void> _showCapabilities(String name) async {
+    final query = _request('POST', '/api/nodes/capabilities', body: {'hops': [name]});
+    await showDialog<void>(context: context, builder: (context) => AlertDialog(
+      title: Text('节点能力 · $name'),
+      content: SingleChildScrollView(child: FutureBuilder<Map<String, dynamic>>(
+        future: query,
+        builder: (context, result) {
+          if (result.hasError) return SelectableText('检测失败：${result.error}');
+          if (!result.hasData) return const Text('正在通过所选节点检测…');
+          final lines = <String>[];
+          for (final (key, label) in const [
+            ('udp', 'UDP · 公网 NTP 回包'),
+            ('quic', 'QUIC · UDP 443 握手（h3）'),
+            ('ipv6', 'IPv6 出站 · IPv6 地址 TLS 握手'),
+          ]) {
+            final row = result.data![key] as Map<String, dynamic>;
+            final detail = switch (row['status']) {
+              'passed' => '通过 · ${row["ms"]} ms',
+              'unsupported' => '不支持 · ${row["error"]}',
+              'failed' => '本次未测通 · ${row["error"]}',
+              _ => throw FormatException('未知检测状态：${row["status"]}'),
+            };
+            lines.add('$label\n$detail');
+          }
+          return SelectableText(lines.join('\n\n'));
+        },
+      )),
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+    ));
+  }
+
   Future<void> _showNodeIp(String name) async {
     final query = _request('POST', '/api/nodes/ip', body: {
       'hops': [name]
@@ -477,6 +508,7 @@ extension _NodesPage on _HomePageState {
           onPressed: _busy ? null : () => _showWarp(node),
           child: const Text('重新优选入口'),
         ),
+      TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
       TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
     ]);
 
