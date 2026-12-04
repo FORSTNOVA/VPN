@@ -233,7 +233,7 @@ impl Probe {
             let dialer = explicit_path(nodes, &self.sessions)?;
             trials.push(async move {
                 let timed =
-                    probe_latency_pair(&dialer, "https://www.gstatic.com/generate_204", 7500)
+                    probe_latency_pair(&dialer, crate::CDN_LATENCY_URL, 7500)
                         .await;
                 (ip, dialer, timed)
             });

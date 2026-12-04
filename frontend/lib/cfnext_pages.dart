@@ -5,18 +5,25 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'cfnext.dart';
 
-/// Wait for the production hostname before sending the first login POST.
-Future<void> waitForPagesPanel(Uri url, CfRequest send) async {
+/// Wait until the production hostname can establish a panel session.
+Future<CfPanel> connectPagesPanel(
+    Uri url, String password, CfRequest send) async {
   final elapsed = Stopwatch()..start();
   String last;
   do {
     try {
       final r = await send('GET', url, {'Accept': 'text/html'}, []);
-      if (r.status == 200 && r.text.contains('type="password"')) return;
+      if (r.status == 200 && r.text.contains('type="password"')) {
+        return await CfPanel.login(url.toString(), password,
+            send: send, readyForm: r);
+      }
       if (![200, 404, 502, 503, 504, 522, 523, 524].contains(r.status)) {
         throw HttpException('Pages 登录页返回 HTTP ${r.status}，面板地址已保存');
       }
       last = 'HTTP ${r.status}，登录页尚未就绪';
+    } on CfHttpError catch (e) {
+      if (e.status != 522) rethrow;
+      last = e.message;
     } on SocketException catch (e) {
       last = e.message;
     } on TimeoutException catch (e) {
@@ -25,13 +32,18 @@ Future<void> waitForPagesPanel(Uri url, CfRequest send) async {
     if (elapsed.elapsed >= const Duration(seconds: 45)) break;
     await Future<void>.delayed(const Duration(seconds: 2));
   } while (true);
-  throw HttpException('Pages 已部署，当前网络尚未连上登录页（$last）。可从已保存地址继续登录');
+  throw HttpException('Pages 已部署，当前网络尚未建立面板会话（$last）。可从已保存地址继续登录');
 }
 
 /// A create-only Pages deployment. The project name stays stable across retries.
 class PanelPages {
-  PanelPages({CfRequest send = cfRequest}) : _send = send;
+  PanelPages(
+      {CfRequest send = cfRequest,
+      Future<void> Function(Duration) delay = Future<void>.delayed})
+      : _send = send,
+        _delay = delay;
   final CfRequest _send;
+  final Future<void> Function(Duration) _delay;
   final name =
       'cfnext-${List.generate(12, (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0')).join()}';
   String? _owner;
@@ -101,11 +113,7 @@ class PanelPages {
     if (_owner != null && _owner != owner) {
       throw StateError('请使用创建此 Pages 项目时的账户和登录路径');
     }
-    final raw = gzip.decode(compressed);
-    if (sha256.convert(raw).toString() != WorkerDeployment.sourceHash) {
-      throw const FormatException('CFNext Pages 发布文件校验失败');
-    }
-    final source = utf8.decode(raw);
+    final source = utf8.decode(checkedCfNextPayload(compressed));
     final api = CfAccountApi(account, token, _send);
     _owner = owner;
     progress('准备专用 KV · $name');
@@ -128,6 +136,25 @@ class PanelPages {
         });
     return _publish(api, owner, '/$entry', {'production': cfg, 'preview': cfg},
         source, matches, progress);
+  }
+
+  // Cloudflare may acknowledge creation before its deployment API can see the
+  // new resource. Retry only the documented action's specific missing ID.
+  Future<Json> _waitForVisibility(
+      int code, Future<Json> Function() call) async {
+    for (var attempt = 0;; attempt++) {
+      try {
+        return await call();
+      } on CfApiError catch (error) {
+        if (attempt == 14 ||
+            error.status != 404 ||
+            error.codes.length != 1 ||
+            !error.codes.contains(code)) {
+          rethrow;
+        }
+        await _delay(const Duration(seconds: 2));
+      }
+    }
   }
 
   Future<Uri> _publish(
@@ -195,15 +222,20 @@ class PanelPages {
         '--$outer--\r\n'
       ].join();
       _submitted = true;
-      final deployment = (await api.call('POST', '$path/deployments',
-          body: utf8.encode(form),
-          type: 'multipart/form-data; boundary=$outer'))['result'] as Json;
+      final deployment = (await _waitForVisibility(
+          8000007,
+          () => api.call('POST', '$path/deployments',
+              body: utf8.encode(form),
+              type: 'multipart/form-data; boundary=$outer')))['result'] as Json;
       _deployment = deployment['id'] as String;
     }
     progress('等待 Pages 生产部署生效');
     for (var i = 0; i < 30; i++) {
-      final deployment = (await api.call(
-          'GET', '$path/deployments/$_deployment'))['result'] as Json;
+      final deployment = (await _waitForVisibility(
+              8000009,
+              () =>
+                  api.call('GET', '$path/deployments/$_deployment')))['result']
+          as Json;
       final stage = deployment['latest_stage'] as Json;
       if (stage['status'] == 'failure' || stage['status'] == 'canceled') {
         _deployment = null;
@@ -213,7 +245,7 @@ class PanelPages {
       if (stage['name'] == 'deploy' && stage['status'] == 'success') {
         return Uri.https(domain, loginPath);
       }
-      await Future<void>.delayed(const Duration(seconds: 2));
+      await _delay(const Duration(seconds: 2));
     }
     throw StateError('Pages 仍在部署，可再次点击查看同一部署的进度');
   }

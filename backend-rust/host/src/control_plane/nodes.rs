@@ -5,22 +5,24 @@ use smartvpn_engine::config_bridge::build_router_from_clash_yaml;
 async fn dial_and_measure_yaml(
     yaml: &str,
     timeout_ms: u64,
+    target: &str,
 ) -> Result<(i64, i64), String> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err("no tokio handle in nodes.rs".to_owned());
     }
     let bundle =
         build_router_from_clash_yaml(yaml, None).map_err(|e| format!("proxy config error: {e}"))?;
-    measure(&bundle.router, timeout_ms).await.map_err(|e| format!("{}: {e}", e.stage))
+    measure(&bundle.router, timeout_ms, target).await.map_err(|e| format!("{}: {e}", e.stage))
 }
 
 pub async fn measure(
     router: &smartvpn_engine::router::Router,
     timeout_ms: u64,
+    target: &str,
 ) -> Result<(i64, i64), smartvpn_engine::LatencyError> {
     let dialer = router.outbounds.get("SmartVPN").ok_or_else(|| smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other("missing SmartVPN probe outbound")))?;
     let (first, unified) = smartvpn_engine::probe_latency_pair(
-        dialer, smartvpn_engine::DEFAULT_LATENCY_URL, timeout_ms,
+        dialer, target, timeout_ms,
     ).await?;
     Ok((first as i64, unified as i64))
 }
@@ -44,7 +46,7 @@ pub async fn probe_proxy_latency(
         "rules": ["MATCH,SmartVPN"]
     });
     let yaml = serde_yaml_ng::to_string(&yaml_doc).map_err(|e| e.to_string())?;
-    dial_and_measure_yaml(&yaml, timeout_ms).await
+    dial_and_measure_yaml(&yaml, timeout_ms, smartvpn_engine::default_latency_target(proxy)).await
 }
 
 pub fn path_router(

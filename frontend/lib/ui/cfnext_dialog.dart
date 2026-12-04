@@ -70,6 +70,7 @@ class PanelWorkspace {
   final sessions = <Uri, CfPanel>{};
   Uri? active;
   List<Json> pending = [];
+  String? pendingHost;
   PanelWeb? _web;
   Future<void> closeWeb() async {
     final web = _web;
@@ -106,8 +107,8 @@ class _CfNextDialogState extends State<CfNextDialog> {
   final account = TextEditingController(), token = TextEditingController();
   final prefix = TextEditingController(text: 'cfnext'),
       entry = TextEditingController(text: 'admin');
-  var draft = WorkerDeployment();
-  var pagesDraft = PanelPages();
+  late var draft = WorkerDeployment(send: workspace.cloudRequest);
+  late var pagesDraft = PanelPages(send: workspace.cloudRequest);
   late var standalone = PanelPages(send: workspace.cloudRequest);
   late _Page page;
   String status = '';
@@ -118,6 +119,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
   Map<String, Uri> subscriptions = {};
   String format = '';
   bool worker = false, ipv6 = false;
+  String subscriptionMode = '';
   Json? measurement;
   int downloadLimit = 3;
   final selected = <String>{};
@@ -182,15 +184,26 @@ class _CfNextDialogState extends State<CfNextDialog> {
         version = cfg['version'].toString();
         subscriptions = links;
         worker = cfg['mode'] == '' || cfg['mode'] == 'worker';
+        final optimizer = cfg['optimizer'] as Json?;
+        subscriptionMode = switch (optimizer?['subMode']) {
+          'custom' when optimizer?['subIncludeDefault'] == true =>
+            '自定义入口 + 默认节点',
+          'custom' => '仅自定义入口',
+          'random' => '随机池',
+          _ => '默认节点池',
+        };
       });
     }
   }
 
-  Future<void> login() async {
-    final p = await CfPanel.login(address.text, password.text,
-        send: ingress.text.trim().isEmpty
-            ? workspace.panelRequest
-            : panelTransport(ingress.text));
+  Future<void> login({Uri? freshPages}) async {
+    final p = freshPages == null
+        ? await CfPanel.login(address.text, password.text,
+            send: ingress.text.trim().isEmpty
+                ? workspace.panelRequest
+                : panelTransport(ingress.text))
+        : await connectPagesPanel(
+            freshPages, password.text, workspace.panelRequest);
     await workspace.closeWeb();
     await workspace.sync({'action': 'add', 'address': p.loginUrl.toString()});
     workspace.sessions[p.loginUrl] = p;
@@ -210,19 +223,27 @@ class _CfNextDialogState extends State<CfNextDialog> {
     }
 
     final isPages = page == _Page.standalone;
+    final asset = await rootBundle.load(PanelPages.asset);
+    final compressed =
+        asset.buffer.asUint8List(asset.offsetInBytes, asset.lengthInBytes);
     final Uri url;
     if (isPages) {
-      final asset = await rootBundle.load(PanelPages.asset);
       url = await standalone.deployStandalone(
           account.text.trim(),
           token.text.trim(),
           entry.text.trim(),
           password.text,
-          asset.buffer.asUint8List(asset.offsetInBytes, asset.lengthInBytes),
+          compressed,
           progress);
     } else {
-      url = await draft.create(account.text.trim(), token.text.trim(),
-          prefix.text.trim(), entry.text.trim(), password.text, progress);
+      url = await draft.create(
+          account.text.trim(),
+          token.text.trim(),
+          prefix.text.trim(),
+          entry.text.trim(),
+          password.text,
+          compressed,
+          progress);
     }
     if (!mounted) return;
     setState(() {
@@ -230,7 +251,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
       if (isPages) {
         standalone = PanelPages(send: workspace.cloudRequest);
       } else {
-        draft = WorkerDeployment();
+        draft = WorkerDeployment(send: workspace.cloudRequest);
       }
       ingress.clear();
       address.text = url.toString();
@@ -238,8 +259,13 @@ class _CfNextDialogState extends State<CfNextDialog> {
       status = '已部署，正在连接 ${url.host}';
     });
     await workspace.sync({'action': 'add', 'address': url.toString()});
-    if (isPages) await waitForPagesPanel(url, workspace.panelRequest);
-    await login();
+    try {
+      await login(freshPages: isPages ? url : null);
+    } on HandshakeException {
+      if (isPages || !url.host.endsWith('.workers.dev')) rethrow;
+      throw HttpException(
+          'Worker 已部署，面板地址已保存。当前网络与 workers.dev 的 TLS 握手失败，可用「添加 Pages 入口」连接。');
+    }
   }
 
   Future<void> publishPages() async {
@@ -252,7 +278,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
     setState(() {
       address.text = url.toString();
       ingress.clear();
-      pagesDraft = PanelPages();
+      pagesDraft = PanelPages(send: workspace.cloudRequest);
       token.clear();
       password.clear();
       page = _Page.login;
@@ -261,7 +287,9 @@ class _CfNextDialogState extends State<CfNextDialog> {
   }
 
   Widget field(TextEditingController c, String label,
-          {bool secret = false, bool locked = false}) =>
+          {bool secret = false,
+          bool locked = false,
+          ValueChanged<String>? onChanged}) =>
       Padding(
           padding: const EdgeInsets.only(bottom: 8),
           child: TextField(
@@ -270,6 +298,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
               obscureText: secret,
               enableSuggestions: !secret,
               autocorrect: false,
+              onChanged: onChanged,
               decoration: InputDecoration(labelText: label)));
   void showPage(_Page next) => setState(() {
         page = next;
@@ -283,6 +312,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
   void resetPanel() {
     entries = [];
     version = '';
+    subscriptionMode = '';
     subscriptions = {};
     measurement = null;
     selected.clear();
@@ -302,9 +332,60 @@ class _CfNextDialogState extends State<CfNextDialog> {
     if (mounted) {
       setState(() {
         measurement = result;
+        if (page == _Page.local) {
+          final first = (result['rows'] as List)
+              .cast<Json>()
+              .where((row) => row['ip'] is String)
+              .firstOrNull;
+          if (first != null) selected.add(first['ip'] as String);
+        }
         status = '';
       });
     }
+  }
+
+  Future<void> sendSelected(Json result) async {
+    final rows = [
+      for (final ip in selected)
+        {'ip': ip, 'port': result['port'], 'name': 'CFNext'},
+    ];
+    if (page == _Page.local) {
+      final uri = Uri.parse(testNode.text.trim());
+      final host = (uri.queryParameters['sni'] ??
+              uri.queryParameters['host'] ??
+              uri.host)
+          .toLowerCase();
+      if (workspace.pending.isNotEmpty && workspace.pendingHost != host) {
+        throw StateError('已有另一批入口待上报，请先上报或清除该批结果');
+      }
+      workspace.pendingHost = host;
+      workspace.pending = [...workspace.pending, ...rows];
+      final target = workspace.sessions.keys
+          .where((url) => url.host == host.toLowerCase())
+          .firstOrNull;
+      if (target != null) {
+        workspace.active = target;
+        showPage(_Page.manage);
+        await load();
+      } else {
+        showPage(_Page.login);
+        final saved = workspace.addresses
+            .where((url) => Uri.parse(url).host == host.toLowerCase())
+            .firstOrNull;
+        if (saved != null) address.text = saved;
+        if (mounted)
+          setState(() => status = '待上报 ${rows.length} 个入口，请连接 $host 的面板');
+      }
+      return;
+    }
+    final count = await panel.append(rows);
+    if (mounted) {
+      setState(() {
+        selected.clear();
+        status = '自定义订阅已生效，新增 $count 个入口';
+      });
+    }
+    await load();
   }
 
   Widget optimizer() =>
@@ -344,6 +425,21 @@ class _CfNextDialogState extends State<CfNextDialog> {
             ]),
         if (measurement case final result?) ...[
           Text(cdnCandidateCounts(result)),
+          if (page == _Page.manage &&
+              panel.loginUrl.host.endsWith('.workers.dev') &&
+              result['candidateConnected'] == 0 &&
+              (result['errors'] as List)
+                  .cast<Json>()
+                  .any((row) => row['ip'] == null))
+            const Text(
+                '原入口和候选都未连通。若 Workers 域名直连握手失败，请用可直连的 Pages 面板复制新订阅后重测。'),
+          FilledButton.tonal(
+              onPressed: busy || selected.isEmpty
+                  ? null
+                  : () => run(() => sendSelected(result)),
+              child: Text(page == _Page.local
+                  ? '送到面板上报（${selected.length}）'
+                  : '加入自定义订阅（${selected.length}）')),
           for (final row in (result['rows'] as List).cast<Json>())
             if (row['ip'] == null)
               Text(
@@ -376,40 +472,6 @@ class _CfNextDialogState extends State<CfNextDialog> {
                         title: Text("${e['ip'] ?? '订阅原入口'}"),
                         subtitle: Text(cdnFailure(e as Json) + cdnSource(e))),
                 ]),
-          FilledButton.tonal(
-              onPressed: busy || selected.isEmpty
-                  ? null
-                  : () => run(() async {
-                        final rows = [
-                          for (final ip in selected)
-                            {
-                              'ip': ip,
-                              'port': result['port'],
-                              'name': 'CFNext'
-                            },
-                        ];
-                        if (page == _Page.local) {
-                          workspace.pending = [...workspace.pending, ...rows];
-                          if (workspace.active != null) {
-                            showPage(_Page.manage);
-                            await load();
-                          } else {
-                            showPage(_Page.login);
-                          }
-                          return;
-                        }
-                        final count = await panel.append(rows);
-                        if (mounted) {
-                          setState(() {
-                            selected.clear();
-                            status = '已启用自定义订阅，面板确认新增 $count 个入口';
-                          });
-                        }
-                        await load();
-                      }),
-              child: Text(page == _Page.local
-                  ? '送到面板上报（${selected.length}）'
-                  : '加入自定义订阅（${selected.length}）')),
         ],
       ]);
   Widget management() =>
@@ -479,6 +541,19 @@ class _CfNextDialogState extends State<CfNextDialog> {
         if (subscriptions.isNotEmpty) ...[
           const Divider(),
           const Text('订阅链接'),
+          Text('订阅模式 · $subscriptionMode'),
+          if (worker && entries.isNotEmpty && subscriptionMode != '仅自定义入口')
+            TextButton(
+                onPressed: busy
+                    ? null
+                    : () => run(() async {
+                          final cfg = await panel.read();
+                          await panel.append(
+                              (cfg['preferredIPs'] as List).cast<Json>());
+                          await load();
+                          if (mounted) setState(() => status = '订阅已切换为仅自定义入口');
+                        }),
+                child: const Text('仅使用已保存入口')),
           Wrap(
               spacing: 10,
               crossAxisAlignment: WrapCrossAlignment.center,
@@ -522,19 +597,33 @@ class _CfNextDialogState extends State<CfNextDialog> {
           const Text('待上报入口'),
           for (final r in workspace.pending)
             SelectableText("${r['ip']} · ${r['port']} · ${r['name']}"),
-          const Text('追加会启用自定义订阅，保留已有地址，并在写入后回读。'),
+          const Text('上报后订阅仅使用自定义入口，已有自定义地址会保留。'),
+          if (workspace.pendingHost != null &&
+              workspace.pendingHost != panel.loginUrl.host)
+            Text('这批入口是在 ${workspace.pendingHost} 上测得，请连接对应面板。'),
           FilledButton(
-              onPressed: busy
+              onPressed: busy ||
+                      workspace.pendingHost != null &&
+                          workspace.pendingHost != panel.loginUrl.host
                   ? null
                   : () => run(() async {
                         final count = await panel.append(workspace.pending);
                         workspace.pending = [];
+                        workspace.pendingHost = null;
                         if (mounted) {
                           setState(() => status = '面板已确认，新增 $count 个入口');
                         }
                         await load();
                       }),
               child: const Text('追加到此面板')),
+          TextButton(
+              onPressed: busy
+                  ? null
+                  : () => setState(() {
+                        workspace.pending = [];
+                        workspace.pendingHost = null;
+                      }),
+              child: const Text('清除待上报结果')),
         ],
       ]);
 
@@ -605,7 +694,12 @@ class _CfNextDialogState extends State<CfNextDialog> {
                   ],
                   if (page == _Page.local) ...[
                     const Text('粘贴此 Worker 的 VLESS 或 Trojan 节点链接，直接从本机测速。'),
-                    field(testNode, 'WebSocket + TLS 节点链接', secret: true),
+                    field(testNode, 'WebSocket + TLS 节点链接',
+                        secret: true,
+                        onChanged: (_) => setState(() {
+                              measurement = null;
+                              selected.clear();
+                            })),
                     optimizer(),
                   ],
                   if (page == _Page.login) ...[

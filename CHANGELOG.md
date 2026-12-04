@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.31 · Windows x64 / Android ARM64
+
+- CFNext Pages 和 Workers 节点改用独立站点测延迟，修复节点可用但测速全部失败的问题。
+- CFNext 一键部署会等待 Pages 项目、部署记录和面板会话就绪，处理刚创建时的短暂 404 和 522。
+- 小面板支持将已选入口上报到 CFNext，启用自定义订阅模式，并读回配置、检查订阅是否包含上报入口。
+
 ## v0.5.4-dev.30 · Windows x64 / Android ARM64
 
 - 双端支持导入 Throne 分享的 `wg://` WARP 节点，也支持从明文或 Base64 订阅中导入这些节点。

@@ -81,6 +81,45 @@ pub async fn probe_delay(node: &Arc<dyn OutboundDialer>, endpoint: &str, timeout
 }
 
 pub const DEFAULT_LATENCY_URL: &str = "https://cp.cloudflare.com/generate_204";
+pub const CDN_LATENCY_URL: &str = "https://www.gstatic.com/generate_204";
+
+pub fn default_latency_target(proxy: &serde_json::Value) -> &'static str {
+    let host = proxy
+        .pointer("/ws-opts/headers/Host")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| proxy["servername"].as_str())
+        .or_else(|| proxy["sni"].as_str())
+        .or_else(|| proxy["server"].as_str());
+    // A Cloudflare-hosted WebSocket relay may be unable to dial another
+    // Cloudflare hostname. Use the same independent target as CDN optimization.
+    if matches!(proxy["type"].as_str(), Some("vless" | "trojan"))
+        && proxy["network"] == "ws"
+        && host.is_some_and(|name| {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name.ends_with(".pages.dev") || name.ends_with(".workers.dev")
+        })
+    {
+        CDN_LATENCY_URL
+    } else {
+        DEFAULT_LATENCY_URL
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hosted_websocket_nodes_use_independent_latency_target() {
+    use serde_json::json;
+    let mut node = json!({"type":"vless", "network":"ws", "server":"192.0.2.5",
+        "servername":"Test.Pages.dev."});
+    assert_eq!(default_latency_target(&node), CDN_LATENCY_URL);
+    node["type"] = json!("trojan");
+    node["ws-opts"] = json!({"headers":{"Host":"test.workers.dev"}});
+    assert_eq!(default_latency_target(&node), CDN_LATENCY_URL);
+    node["network"] = json!("tcp");
+    assert_eq!(default_latency_target(&node), DEFAULT_LATENCY_URL);
+    let lookalike = json!({"type":"vless","network":"ws","servername":"test.pages.dev.example"});
+    assert_eq!(default_latency_target(&lookalike), DEFAULT_LATENCY_URL);
+}
 
 #[derive(Debug)]
 pub struct LatencyError {

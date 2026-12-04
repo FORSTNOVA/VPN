@@ -214,6 +214,7 @@ class _CdnDialogState extends State<CdnDialog> {
                   onPressed: busy || selected.isEmpty
                       ? null
                       : () {
+                          widget.panels.pendingHost = null;
                           widget.panels.pending = [
                             for (final ip in selected)
                               {

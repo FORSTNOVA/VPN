@@ -578,6 +578,12 @@ fn prepare_probe<P: TunnelDataPlane>(
         Some(url) => store::web_url(url.as_str().context("invalid probe URL")?)?.to_string(),
         None => checks::target(&store.dir)?,
     };
+    #[cfg(feature = "smartvpn-engine")]
+    let target = match chain.as_ref().ok().and_then(|nodes| nodes.last()) {
+        Some(node) if args.get("url").is_none() && target == checks::TARGET =>
+            smartvpn_engine_core::default_latency_target(node).to_owned(),
+        _ => target,
+    };
     let job = chain.and_then(|nodes| plane.lock().unwrap().probe_job(nodes, target.clone()));
     let db = store::existing_connection(&store.dir, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Ok(Box::new(move || {

@@ -11,6 +11,13 @@ typedef Json = Map<String, dynamic>;
 String cdnCandidateCounts(Json report) =>
     "候选 ${report['candidateTotal']} 个，通过延迟检测 ${report['candidateConnected']} 个，进入下载测速 ${report['candidateDownloads']} 个";
 
+class CfHttpError extends HttpException {
+  CfHttpError(String operation, this.status)
+      : super('$operation 失败（HTTP $status）');
+
+  final int status;
+}
+
 class CfResponse {
   CfResponse(this.status, this.bytes, this.cookies);
   final int status;
@@ -19,7 +26,7 @@ class CfResponse {
   String get text => utf8.decode(bytes);
   void checkStatus(String operation) {
     if (status < 200 || status >= 300) {
-      throw HttpException('$operation 失败（HTTP $status）');
+      throw CfHttpError(operation, status);
     }
   }
 
@@ -126,10 +133,11 @@ class CfPanel {
   }
 
   static Future<CfPanel> login(String address, String password,
-      {CfRequest send = cfDirectRequest}) async {
+      {CfRequest send = cfDirectRequest, CfResponse? readyForm}) async {
     final url = panelAddress(address);
     if (password.isEmpty) throw const FormatException('请输入面板密码');
-    final form = await send('GET', url, {'Accept': 'text/html'}, []);
+    final form =
+        readyForm ?? await send('GET', url, {'Accept': 'text/html'}, []);
     form.checkStatus('读取登录页');
     if (form.text.contains('<title>初始化</title>')) {
       throw const FormatException('请先在 CFNext 完成首次密码设置');
@@ -276,21 +284,41 @@ class CfPanel {
     final optimizer = cfg['optimizer'] as Json;
     // CFNext omits src on a fresh instance and treats its flags as unset.
     final sources = cfg['src'] as Json? ?? <String, dynamic>{};
-    final needsMode =
-        optimizer['subMode'] != 'custom' || sources['customPref'] != true;
-    if (merged.length == original.length && !needsMode) return 0;
-    await _config('POST', {
-      'preferredIPs': merged,
-      if (needsMode) 'optimizer': {'subMode': 'custom'},
-      if (needsMode) 'src': {...sources, 'customPref': true},
-    });
-    final saved = await read();
+    final needsMode = optimizer['subMode'] != 'custom' ||
+        optimizer['subIncludeDefault'] == true ||
+        sources['customPref'] != true;
+    if (merged.length != original.length || needsMode) {
+      await _config('POST', {
+        'preferredIPs': merged,
+        if (needsMode)
+          'optimizer': {'subMode': 'custom', 'subIncludeDefault': false},
+        if (needsMode) 'src': {...sources, 'customPref': true},
+      });
+    }
+    final saved =
+        merged.length != original.length || needsMode ? await read() : cfg;
     final savedKeys =
         (saved['preferredIPs'] as List).cast<Json>().map(key).toSet();
     if (!savedKeys.containsAll(keys) ||
         saved['optimizer']['subMode'] != 'custom' ||
+        saved['optimizer']['subIncludeDefault'] == true ||
         saved['src']['customPref'] != true) {
       throw StateError('面板写入后回读不一致，请刷新面板确认');
+    }
+    final live = await _send(
+        'GET', subscription(saved, 'plain'), {'Accept': 'text/plain'}, []);
+    live.checkStatus('验证实际订阅');
+    final emitted = <String>{};
+    for (final line in const LineSplitter().convert(live.text)) {
+      final uri = Uri.tryParse(line.trim());
+      if (uri != null &&
+          (uri.scheme == 'vless' || uri.scheme == 'trojan') &&
+          uri.host.isNotEmpty) {
+        emitted.add(key({'ip': uri.host, 'port': uri.port}));
+      }
+    }
+    if (!emitted.containsAll(rows.map(key))) {
+      throw StateError('入口已保存，但实际订阅尚未包含全部上报地址。请检查面板的节点数量限制和协议，然后刷新订阅验证。');
     }
     return merged.length - original.length;
   }
@@ -315,8 +343,17 @@ class CfAccountApi {
         response.checkStatus(operation);
         return obj;
       }
-      throw HttpException(
-          '$operation 失败（HTTP ${response.status}）：${obj['errors']}');
+      final errors = obj['errors'];
+      throw CfApiError(
+          '$operation 失败（HTTP ${response.status}）：$errors',
+          response.status,
+          errors is List
+              ? errors
+                  .whereType<Json>()
+                  .map((e) => e['code'])
+                  .whereType<int>()
+                  .toSet()
+              : <int>{});
     }
     response.checkStatus(operation);
     throw FormatException('$operation 返回了无效的 Cloudflare 响应');
@@ -343,13 +380,25 @@ class CfAccountApi {
   }
 }
 
+class CfApiError extends HttpException {
+  const CfApiError(super.message, this.status, this.codes);
+  final int status;
+  final Set<int> codes;
+}
+
+List<int> checkedCfNextPayload(List<int> compressed) {
+  final raw = gzip.decode(compressed);
+  if (sha256.convert(raw).toString() != WorkerDeployment.sourceHash) {
+    throw const FormatException('CFNext 发布文件校验失败');
+  }
+  return raw;
+}
+
 // Deployment is create-only. One draft reuses its own resource names and can resume after a network error.
 class WorkerDeployment {
   WorkerDeployment({CfRequest send = cfRequest}) : _send = send;
   final CfRequest _send;
   static const revision = 'ee96768ee553da3535d15ca69d607d29d98b8914';
-  static final source = Uri.https(
-      'raw.githubusercontent.com', '/PAICNI/CFNext/$revision/CFNext-小说混淆版.js');
   static const sourceHash =
       '7c25655393d7c467cc115b4d524d5e477e20b9713b80993131ef7ee80d426cc3';
   final _suffix = List.generate(12,
@@ -360,8 +409,14 @@ class WorkerDeployment {
   String? namespace;
   bool uploaded = false;
 
-  Future<Uri> create(String account, String token, String prefix, String entry,
-      String password, void Function(String) progress) async {
+  Future<Uri> create(
+      String account,
+      String token,
+      String prefix,
+      String entry,
+      String password,
+      List<int> compressed,
+      void Function(String) progress) async {
     if (!RegExp(r'^[a-fA-F0-9]{32}$').hasMatch(account) ||
         token.trim().isEmpty ||
         !RegExp(r'^[a-z][a-z0-9-]{0,24}$').hasMatch(prefix) ||
@@ -369,6 +424,7 @@ class WorkerDeployment {
         password.length < 8) {
       throw const FormatException('请检查账户 ID、令牌、Worker 前缀、登录路径及密码（至少 8 位）');
     }
+    final script = checkedCfNextPayload(compressed);
     final worker = '$prefix-$_suffix';
     final owner = '$account/$worker/$entry';
     if (_owner != null && _owner != owner) throw StateError('请使用同一份部署参数继续');
@@ -380,12 +436,6 @@ class WorkerDeployment {
         as String;
     if (sub.isEmpty) throw StateError('请先在 Cloudflare 账户启用 workers.dev');
     if (!uploaded) {
-      progress('获取并校验 CFNext Worker');
-      final script = await _send('GET', source, {}, []);
-      script.checkStatus('获取 CFNext');
-      if (sha256.convert(script.bytes).toString() != sourceHash) {
-        throw const FormatException('CFNext 源码 SHA-256 校验失败');
-      }
       // A cryptographically random name identifies this draft's KV and Worker.
       // Listing first also recovers a KV creation whose response was lost.
       if (namespace == null) {
@@ -407,7 +457,7 @@ class WorkerDeployment {
       final bytes = BytesBuilder(copy: false)
         ..add(utf8.encode(
             '--$boundary\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/json\r\n\r\n${jsonEncode(metadata)}\r\n--$boundary\r\nContent-Disposition: form-data; name="worker.mjs"; filename="worker.mjs"\r\nContent-Type: application/javascript+module\r\n\r\n'))
-        ..add(script.bytes)
+        ..add(script)
         ..add(utf8.encode('\r\n--$boundary--\r\n'));
       await call('PUT', 'workers/scripts/$worker',
           body: bytes.takeBytes(),

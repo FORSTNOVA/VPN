@@ -1091,9 +1091,12 @@ impl ControlPlane {
                 Err(_) => return text_resp(StatusCode::BAD_REQUEST, "invalid hop backups"),
             }
         };
-        let router = {
+        let (router, target) = {
             let state = self.state.lock().await;
-            nodes::path_router(&state, &hops, &backups)
+            let target = hops.last().and_then(|exit| state.all_proxy_values().into_iter()
+                .find(|node| node["name"].as_str() == Some(exit)))
+                .as_ref().map_or(smartvpn_engine::DEFAULT_LATENCY_URL, smartvpn_engine::default_latency_target);
+            (nodes::path_router(&state, &hops, &backups), target)
         };
         if bandwidth {
             let Some(mb @ (10 | 30 | 100)) = val["megaBytes"].as_u64() else {
@@ -1112,7 +1115,7 @@ impl ControlPlane {
         let key = if backups.is_empty() { hops.join(" → ") } else { json!([hops,backups]).to_string() };
         let measured = chrono::Utc::now().timestamp_millis();
         let timeout_ms = if hops.len() > 1 { 12000 } else { 6000 };
-        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms).await, Err(error) => Err(smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other(error))) };
+        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms, target).await, Err(error) => Err(smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other(error))) };
         match sample {
             Ok((first_ms, steady_ms)) => {
                 let mut st = self.state.lock().await;
@@ -1125,7 +1128,7 @@ impl ControlPlane {
                     "backups": backups,
                     "delay": first_ms,
                     "warmDelay": steady_ms,
-                    "target": smartvpn_engine::DEFAULT_LATENCY_URL,
+                    "target": target,
                     "measured": measured,
                     "entryIP": "",
                     "entryFamily": ""
@@ -1146,7 +1149,7 @@ impl ControlPlane {
                     "backups": backups,
                     "error": e.to_string(),
                     "failureStage": e.stage,
-                    "target": smartvpn_engine::DEFAULT_LATENCY_URL,
+                    "target": target,
                     "measured": measured
                 });
                 let mut st = self.state.lock().await;

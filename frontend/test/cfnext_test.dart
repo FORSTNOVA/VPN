@@ -19,7 +19,7 @@ void main() {
         CfResponse(status, utf8.encode(jsonEncode(obj)), []);
     final actions = <String>[];
     String? saved;
-    int loginPosts = 0, measurements = 0;
+    int loginReads = 0, loginPosts = 0, measurements = 0;
     final workspace = PanelWorkspace((edit) async {
       if (edit != null) saved = edit['address'] as String;
       return {
@@ -98,10 +98,15 @@ void main() {
       if (u.path == '/admin' && m == 'POST') {
         loginPosts++;
         expect(Uri.splitQueryString(utf8.decode(b))['password'], newPassword);
+        if (loginPosts == 1) return CfResponse(522, [], []);
         return CfResponse(
             200, utf8.encode('{"ok":true}'), [Cookie('luma_auth', 'session')]);
       }
       if (u.path == '/admin') {
+        if (!h.containsKey('Cookie')) {
+          loginReads++;
+          if (loginReads == 1) return CfResponse(522, [], []);
+        }
         return CfResponse(
             200,
             utf8.encode(h.containsKey('Cookie')
@@ -137,11 +142,15 @@ void main() {
       await tester.enterText(f, pair.value);
     }
     await tester.tap(find.text('部署并打开面板'));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 2));
     await tester.pumpAndSettle();
-    expect(loginPosts, 1,
+    expect(loginPosts, 2,
         reason:
             '$actions · ${tester.widgetList<SelectableText>(find.byType(SelectableText)).map((w) => w.data)}');
     expect(saved, 'https://$domain/admin');
+    expect(loginReads, 3);
     expect(actions, hasLength(6));
     await tester.ensureVisible(find.text('开始入口优选'));
     await tester.tap(find.text('开始入口优选'));
@@ -173,6 +182,13 @@ void main() {
               200, utf8.encode('{"ok":true}'), [Cookie('luma_auth', 'test')]);
         }
         return CfResponse(200, utf8.encode('var APIPATH = "/instance";'), []);
+      }
+      if (uri.path == '/FreshPanel/sub/plain') {
+        expect(headers.containsKey('Cookie'), false);
+        return CfResponse(
+            200,
+            utf8.encode('vless://example@104.16.0.1:443?security=tls&type=ws'),
+            []);
       }
       expect(headers['Cookie'], 'luma_auth=test');
       if (uri.path == '/instance/api/sub') {
@@ -285,11 +301,13 @@ void main() {
       calls.add(uri);
       return {
         'dnsErrors': <String, String>{},
-        'candidateTotal': 0,
-        'candidateConnected': 0,
+        'candidateTotal': 1,
+        'candidateConnected': 1,
         'latencyOnly': [],
-        'candidateDownloads': 0,
-        'rows': [],
+        'candidateDownloads': 1,
+        'rows': [
+          {'ip': '104.16.0.3', 'ms': 20, 'mbps': 7.0}
+        ],
         'errors': [
           {'ip': null, 'error': 'TLS reset'}
         ],
@@ -306,6 +324,12 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, [node]);
     expect(find.text('测速失败（1）'), findsOneWidget);
+    await tester.ensureVisible(find.text('送到面板上报（1）'));
+    await tester.tap(find.text('送到面板上报（1）'));
+    await tester.pumpAndSettle();
+    expect(panels.pending.single['ip'], '104.16.0.3');
+    expect(panels.pendingHost, 'panel.example');
+    expect(find.text('登录后可上报 1 个已选入口。'), findsOneWidget);
   });
 
   test('Pages 发布响应中断后复用原 KV、项目和已创建的部署', () async {
@@ -364,7 +388,8 @@ void main() {
     expect(uploads, 1);
   });
 
-  test('Pages creates a production binding to the selected existing Worker',
+  test(
+      'Pages retries only when a newly created project or deployment is not visible',
       () async {
     final account = 'a' * 32;
     late PanelPages pages;
@@ -373,7 +398,19 @@ void main() {
         utf8.encode(jsonEncode({'success': code == 200, 'result': result})),
         []);
     final calls = <String>[];
-    pages = PanelPages(send: (m, u, h, b) async {
+    int uploads = 0, polls = 0, delays = 0;
+    CfResponse notVisible(int code) => CfResponse(
+        404,
+        utf8.encode(jsonEncode({
+          'success': false,
+          'errors': [
+            {'code': code}
+          ]
+        })),
+        []);
+    pages = PanelPages(delay: (_) async {
+      delays++;
+    }, send: (m, u, h, b) async {
       final path = u.path.replaceFirst('/client/v4/accounts/$account/', '');
       calls.add('$m $path');
       expect(u.host, 'api.cloudflare.com');
@@ -392,9 +429,11 @@ void main() {
         final form = utf8.decode(b);
         expect(form, contains('name="_worker.bundle"'));
         expect(form, contains(PanelPages.script));
+        if (++uploads == 1) return notVisible(8000007);
         return json(200, {'id': 'test-id'});
       }
       expect(path, endsWith('/deployments/test-id'));
+      if (++polls == 1) return notVisible(8000009);
       return json(200, {
         'latest_stage': {'name': 'deploy', 'status': 'success'}
       });
@@ -403,7 +442,8 @@ void main() {
         await pages.create('https://old-worker.owner.workers.dev/admin',
             account, 'test-token', (_) {}),
         Uri.parse('https://test-entry.pages.dev/admin'));
-    expect(calls, hasLength(5));
+    expect(calls, hasLength(7));
+    expect(delays, 2);
   });
 
   test(
@@ -411,14 +451,18 @@ void main() {
       () async {
     final cfg = <String, dynamic>{
       'mode': 'worker',
-      'optimizer': {'subMode': 'random', 'count': 10},
+      'optimizer': {
+        'subMode': 'custom',
+        'subIncludeDefault': true,
+        'count': 10
+      },
       'src': {'native': true},
       'preferredIPs': [
         {'ip': '2606:4700::1', 'port': 443, 'name': '原备注'}
       ]
     };
     final changes = <Json>[];
-    bool auth = false;
+    bool auth = false, emitNewEntry = true;
     CfResponse json(Json v) => CfResponse(200, utf8.encode(jsonEncode(v)), []);
     Future<CfResponse> send(
         String method, Uri u, Map<String, String> h, List<int> body) async {
@@ -432,6 +476,14 @@ void main() {
       if (u.path == '/entry') {
         return CfResponse(
             200, utf8.encode(auth ? 'var APIPATH = "/instance";' : '登录'), []);
+      }
+      if (u.path == '/instance/sub/plain') {
+        expect(h.containsKey('Cookie'), false);
+        return CfResponse(
+            200,
+            utf8.encode('vless://example@[2606:4700::1]:443'
+                '${emitNewEntry ? '\nvless://example@104.16.0.1:443' : ''}'),
+            []);
       }
       expect(u.path, '/instance/api/config');
       expect(h['Cookie'], 'luma_auth=test');
@@ -457,8 +509,14 @@ void main() {
     expect(await panel.append(rows), 0);
     expect(changes.length, 1);
     expect(cfg['preferredIPs'][0]['name'], '原备注');
-    expect(cfg['optimizer'], {'subMode': 'custom', 'count': 10});
+    expect(cfg['optimizer'],
+        {'subMode': 'custom', 'subIncludeDefault': false, 'count': 10});
     expect(cfg['src'], {'native': true, 'customPref': true});
+    emitNewEntry = false;
+    await expectLater(
+        panel.append(rows),
+        throwsA(isA<StateError>()
+            .having((e) => e.message, 'reason', contains('实际订阅'))));
     cfg['mode'] = 'home';
     await expectLater(panel.append(rows), throwsStateError);
     expect(changes.length, 1);
@@ -519,20 +577,11 @@ void main() {
   });
 
   test('invalid script never creates a Worker or KV', () async {
-    final calls = <Uri>[];
-    final draft = WorkerDeployment(send: (method, url, headers, body) async {
-      calls.add(url);
-      if (url == WorkerDeployment.source) {
-        expect(headers, isEmpty);
-        return CfResponse(200, [42], []);
-      }
-      expect(url.path.endsWith('/workers/subdomain'), isTrue);
-      return CfResponse(200,
-          utf8.encode('{"success":true,"result":{"subdomain":"test"}}'), []);
-    });
+    final draft = WorkerDeployment(
+        send: (_, __, ___, ____) async => throw StateError('校验失败前不应发送请求'));
     await expectLater(
-        draft.create('a' * 32, 'token', 'panel', 'admin', 'password', (_) {}),
+        draft.create('a' * 32, 'token', 'panel', 'admin', 'password',
+            gzip.encode([42]), (_) {}),
         throwsFormatException);
-    expect(calls.length, 2);
   });
 }
