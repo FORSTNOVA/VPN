@@ -11,7 +11,7 @@ pub const SCHEMA:&str="CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY K
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,doc TEXT NOT NULL);
 INSERT OR IGNORE INTO preferences VALUES('health','{\"connectTimeoutMs\":3000,\"patrolIntervalSec\":60,\"failureThreshold\":2,\"cooldownSec\":60,\"minDwellSec\":30,\"recoverySuccesses\":3}'),
 ('paths','{\"enabled\":false,\"intervalSec\":120,\"targets\":[{\"label\":\"YouTube\",\"url\":\"https://www.youtube.com/generate_204\",\"enabled\":true,\"builtin\":true}]}'),
-('regions','{}'),('lockedRegion','\"\"'),('pathStatus','{}'),('mergeHours','0'),('mergeAt','0');";
+('regions','{}'),('exitCountries','{}'),('lockedRegion','\"\"'),('pathStatus','{}'),('mergeHours','0'),('mergeAt','0');";
 impl Store {
     pub fn pref(&self, key: &str) -> Result<Value> {
         let s: String =

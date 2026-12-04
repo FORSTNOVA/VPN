@@ -15,6 +15,18 @@ pub struct Catalog {
     pub skipped: usize,
     #[serde(default)]
     pub applied_format: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub originals: BTreeMap<String, OriginalNode>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "format", content = "data", rename_all = "kebab-case")]
+pub enum OriginalNode {
+    Link(String),
+    Base64(String),
+    Clash(Value),
+    ClashJson(Value),
+    SingBox(Value),
 }
 const NOTICES: [&str; 7] = [
     "剩余流量",
@@ -319,15 +331,21 @@ pub(crate) fn parse(
                 .as_array()
                 .context("expected outbound list")?
                 .iter()
-                .map(singbox)
+                .map(|entry| (singbox(entry), OriginalNode::SingBox(entry.clone())))
                 .collect::<Vec<_>>()
         } else {
             doc["proxies"]
                 .as_array()
                 .context("expected proxies list")?
                 .iter()
-                .cloned()
-                .map(Ok)
+                .map(|entry| {
+                    let original = if plain.starts_with('{') {
+                        OriginalNode::ClashJson(entry.clone())
+                    } else {
+                        OriginalNode::Clash(entry.clone())
+                    };
+                    (Ok(entry.clone()), original)
+                })
                 .collect()
         };
         if let Some(defs) = doc["rule-providers"].as_object() {
@@ -368,6 +386,12 @@ pub(crate) fn parse(
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|line| {
+                let original = if text.contains("://") {
+                    OriginalNode::Link(line.to_owned())
+                } else {
+                    OriginalNode::Base64(line.to_owned())
+                };
+                let parsed = (|| {
                 // Providers also put notices in fragments of intentionally unusable URIs.
                 if let Some((_, fragment)) = line.rsplit_once('#') {
                     let name = percent_encoding::percent_decode_str(fragment).decode_utf8()?;
@@ -375,17 +399,20 @@ pub(crate) fn parse(
                         return Err(Announcement.into());
                     }
                 }
-                node::parse(line, None).map_err(|_| anyhow!("invalid subscription node URI"))
+                    node::parse(line, None).map_err(|_| anyhow!("invalid subscription node URI"))
+                })();
+                (parsed, original)
             })
             .collect::<Vec<_>>();
         (nodes, Vec::new())
     };
     let mut proxies = Vec::new();
+    let mut originals = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut announcements = 0;
     let mut skipped = 0;
     let total = nodes.len();
-    for (index, candidate) in nodes.into_iter().enumerate() {
+    for (index, (candidate, original)) in nodes.into_iter().enumerate() {
         let candidate = candidate.and_then(|node| {
             if node["name"].as_str().is_some_and(notice) {
                 return Err(Announcement.into());
@@ -394,7 +421,9 @@ pub(crate) fn parse(
         });
         match candidate {
             Ok(node) => {
-                if seen.insert(node["name"].as_str().unwrap().to_owned()) {
+                let name = node["name"].as_str().unwrap().to_owned();
+                if seen.insert(name.clone()) {
+                    originals.insert(name, original);
                     proxies.push(node);
                 } else {
                     skipped += 1;
@@ -420,6 +449,7 @@ pub(crate) fn parse(
         proxies,
         rule_providers,
         rules,
+        originals,
         applied_format: if doc.get("outbounds").is_some() {
             "sing-box"
         } else if doc.is_object() {

@@ -10,7 +10,7 @@ use std::{
 use {http_uri, yaml_serde};
 #[path = "../../../../shared/subscription_catalog.rs"]
 mod catalog;
-pub use catalog::Catalog;
+pub use catalog::{Catalog, OriginalNode};
 pub(crate) use catalog::sanitize_provider;
 use catalog::Announcement;
 
@@ -24,7 +24,7 @@ pub(crate) fn validate_node(n: Value) -> Result<Value> {
     Ok(n)
 }
 
-fn parse(text: &str) -> Result<Catalog> {
+pub(crate) fn parse(text: &str) -> Result<Catalog> {
     let mut catalog = catalog::parse(text, false, validate_node)?;
     catalog.rules = catalog.rules.into_iter().filter_map(|raw| {
         crate::config::import_rule(&raw, |name| catalog.rule_providers.get_key_value(name).map(|(k, _)| k.clone())).map(|rule| rule.line)
@@ -293,7 +293,7 @@ impl Store {
                     .with_context(|| format!("subscription {id} has no usable cache"))
                     .map(|cached| (cached, None))
             };
-            let (cached, warning) = match fetched {
+            let (mut cached, warning) = match fetched {
                 Ok(pair) => pair,
                 Err(reason) => {
                     warnings.push(json!({"id":id,"error":reason.to_string()}));
@@ -306,12 +306,16 @@ impl Store {
             doc.skipped += cached.skipped;
             for mut n in cached.proxies {
                 n["smartvpn-source"] = sub["name"].clone();
+                let original_name = n["name"].as_str().unwrap();
                 let name = format!(
                     "{}{}",
                     sub["prefix"].as_str().unwrap(),
-                    n["name"].as_str().unwrap()
+                    original_name
                 );
                 if names.insert(name.clone()) {
+                    if let Some(original) = cached.originals.remove(original_name) {
+                        doc.originals.insert(name.clone(), original);
+                    }
                     n["name"] = json!(name);
                     doc.proxies.push(n)
                 }

@@ -15,6 +15,11 @@ mod game_migration;
 pub mod site_routes;
 pub mod state;
 pub mod subs;
+use self::subs as subscriptions;
+mod share {
+    use serde_yaml_ng as share_yaml;
+    include!("../../../../shared/node_share.rs");
+}
 pub mod tunnel;
 
 use bytes::Bytes;
@@ -44,6 +49,42 @@ use tokio::{
 };
 
 static LAST_PANIC: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+fn original_node_share(state: &RuntimeState, name: &str) -> anyhow::Result<subs::OriginalNode> {
+    use anyhow::Context;
+
+    fn inline_original(uri: &str) -> anyhow::Result<subs::OriginalNode> {
+        let mut catalog = subs::parse(uri)?;
+        anyhow::ensure!(catalog.proxies.len() == 1, "原始配置必须只有一个节点");
+        let name = catalog.proxies[0]["name"].as_str().expect("parsed node has a name");
+        catalog.originals.remove(name).context("原始节点格式缺失")
+    }
+
+    let settings = &state.persisted;
+    if !settings.merged_proxies.iter().any(|node| node["name"] == name) {
+        let entry = settings.manual_nodes.iter().find(|entry| entry.name == name)
+            .context("手动节点不存在")?;
+        anyhow::ensure!(!entry.uri.is_empty(), "此节点在本机生成，请选择页面上的其它格式");
+        return inline_original(&entry.uri);
+    }
+    let source = if settings.subscription_url == "__merged__" {
+        subs::merged_subscription_nodes(&settings.subscriptions)
+            .find(|(key, _, _)| key == name)
+            .map(|(_, sub, proxy)| (sub, proxy))
+    } else {
+        settings.subscriptions.iter().find(|sub| sub.url == settings.subscription_url)
+            .and_then(|sub| sub.raw_proxies.iter().find(|proxy| proxy["name"] == name)
+                .map(|proxy| (sub, proxy)))
+    };
+    let (sub, proxy) = source.context("找不到此节点所属订阅")?;
+    let key = proxy["name"].as_str().expect("parsed node has a name");
+    if let Some(original) = sub.originals.get(key) {
+        return Ok(original.clone());
+    }
+    let web_source = sub.url.starts_with("https://") || sub.url.starts_with("http://");
+    anyhow::ensure!(!web_source, "此旧节点未记录原始格式，请刷新订阅或选择页面上的其它格式");
+    inline_original(&sub.url)
+}
 
 fn install_panic_hook() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -306,6 +347,7 @@ impl ControlPlane {
                 self.handle_nodes_fetch().await
             }
             (Method::PUT, "/api/nodes/select") => self.handle_select_node(&body).await,
+            (Method::POST, "/api/nodes/share") => self.handle_share_node(&body).await,
             (Method::GET, "/api/cfnext/panels") => {
                 let st = self.state.lock().await;
                 json_resp(StatusCode::OK,json!({"panels":st.persisted.cfnext_panels}))
@@ -350,6 +392,16 @@ impl ControlPlane {
                 };
                 match task.probe().run(&[node]).await {
                     Ok(v) => json_resp(StatusCode::OK, v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/cfnext/ingress") => {
+                let probe: smartvpn_engine::cdn::IngressProbe = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match probe.run().await {
+                    Ok(value) => json_resp(StatusCode::OK, value),
                     Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
                 }
             }
@@ -654,13 +706,13 @@ impl ControlPlane {
                 let source_label = source_by_name.get(name).copied().unwrap_or("");
                 let delay = st.node_delays.get(name).copied().unwrap_or(0);
                 let first_delay = st.node_first_delays.get(name).copied().unwrap_or(delay);
-                let region = st
+                let exit_country = st
                     .persisted
                     .regions
                     .get(name)
                     .filter(|r| regions::fresh(r, p))
-                    .and_then(|r| r["country"].as_str())
-                    .unwrap_or_else(|| nodes::infer_region_from_name(name));
+                    .and_then(|r| r["country"].as_str());
+                let region = exit_country.unwrap_or_else(|| nodes::infer_region_from_name(name));
                 Some(json!({
                     "name": name,
                     "type": kind,
@@ -670,6 +722,7 @@ impl ControlPlane {
                     "firstDelay": first_delay,
                     "warpRankings": p["warp-rankings"],
                     "region": region,
+                    "exitCountry": exit_country,
                     "manual": st.persisted.manual_nodes.iter().any(|m| m.name == name),
                     "sourceLabel": source_label,
                     "source": if source_label.is_empty() { "merged" } else { source_label }
@@ -705,13 +758,14 @@ impl ControlPlane {
         }
         match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, _)) => match subs::parse_catalog(&text) {
-                Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
+                Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
                     let mut st = self.state.lock().await;
                     if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.url == url)
                     {
                         sub.raw_proxies = proxies.clone();
                         sub.rules = rules;
                         sub.rule_providers = rule_providers;
+                        sub.originals = originals;
                         sub.node_count = proxies.len();
                     }
                     st.persisted.merged_proxies = proxies;
@@ -830,10 +884,15 @@ impl ControlPlane {
         };
         let uri = input.uri.trim();
         let label = input.name.as_deref().map(str::trim);
-        let proxy = match node_uri::parse(uri, label.filter(|s| !s.is_empty())) {
-            Ok(proxy) => proxy,
-            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &format!("invalid node URI: {e}")),
+        let mut catalog = match subs::parse_catalog(uri) {
+            Ok(catalog) if catalog.proxies.len() == 1 && catalog.skipped == 0 => catalog,
+            Ok(_) => return text_resp(StatusCode::BAD_REQUEST, "请只添加一个节点"),
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
         };
+        let mut proxy = catalog.proxies.remove(0);
+        if let Some(label) = label.filter(|label| !label.is_empty()) {
+            proxy["name"] = json!(label);
+        }
         let final_name = proxy["name"].as_str().expect("parsed node has a name").to_owned();
         let summary = json!({"name":final_name,"type":proxy["type"],"server":proxy["server"],"port":proxy["port"]});
         if input.preview {
@@ -854,6 +913,41 @@ impl ControlPlane {
         let mut response = self.nodes_payload(&st);
         response["node"] = summary;
         json_resp(StatusCode::OK, response)
+    }
+
+    async fn handle_share_node(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct ShareRequest { name: String, format: String }
+        let input: ShareRequest = match serde_json::from_slice(body) {
+            Ok(input) => input,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let state = self.state.lock().await;
+        let Some(mut proxy) = state.all_proxy_values().into_iter().find(|node| node["name"] == input.name) else {
+            return text_resp(StatusCode::NOT_FOUND, "节点不存在");
+        };
+        let country = state.persisted.regions.get(&input.name)
+            .filter(|row| regions::fresh(row, &proxy))
+            .and_then(|row| row["country"].as_str());
+        let fields = proxy.as_object_mut().expect("node is an object");
+        fields.remove("smartvpn-source");
+        fields.remove("warp-rankings");
+        if let Some(country) = country {
+            let prefix = format!("【{country}】");
+            if !input.name.starts_with(&prefix) {
+                fields.insert("name".into(), json!(format!("{prefix}{}", input.name)));
+            }
+        }
+        let result = if input.format == "original" {
+            original_node_share(&state, &input.name)
+                .and_then(|original| share::render_original(&proxy, &original))
+        } else {
+            share::render(&proxy, &input.format)
+        };
+        match result {
+            Ok(text) => json_resp(StatusCode::OK, json!({"text": text})),
+            Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        }
     }
 
     async fn handle_delete_manual_node(&self, query: &str) -> Response<Full<Bytes>> {
@@ -1222,7 +1316,7 @@ impl ControlPlane {
             .filter(|s| !s.trim().is_empty())
             .map(str::trim);
         let tunnel = self.state.lock().await.tun_handle;
-        let (subs::Catalog { proxies, rules, rule_providers, .. }, user_info) = match subs::fetch_subscription_text(&url, tunnel).await
+        let (subs::Catalog { proxies, rules, rule_providers, originals, .. }, user_info) = match subs::fetch_subscription_text(&url, tunnel).await
         {
             Ok((text, uinfo)) => {
                 let proxies = subs::parse_catalog(&text)
@@ -1259,6 +1353,7 @@ impl ControlPlane {
             quota_error: String::new(),
             user_info,
             raw_proxies: proxies,
+            originals,
             rule_providers,
             rules,
         });
@@ -1400,9 +1495,10 @@ impl ControlPlane {
             if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
                 match res {
                     Ok((text, uinfo)) => match subs::parse_catalog(&text) {
-                        Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
+                        Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
                             sub.rules = rules;
                             sub.rule_providers = rule_providers;
+                            sub.originals = originals;
                             sub.node_count = proxies.len();
                             sub.raw_proxies = proxies;
                             sub.updated_at = now;
@@ -1503,7 +1599,7 @@ impl ControlPlane {
         };
         match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, uinfo)) => match subs::parse_catalog(&text) {
-                Ok(subs::Catalog { proxies, rules, rule_providers, .. }) => {
+                Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
                     let now = chrono::Utc::now().timestamp();
                     let mut st = self.state.lock().await;
                     let mut updated_sub = None;
@@ -1512,6 +1608,7 @@ impl ControlPlane {
                         sub.raw_proxies = proxies;
                         sub.rules = rules;
                         sub.rule_providers = rule_providers;
+                        sub.originals = originals;
                         sub.updated_at = now;
                         sub.last_error.clear();
                         if uinfo.is_some() {

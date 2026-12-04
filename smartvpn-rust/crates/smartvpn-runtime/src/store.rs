@@ -1,4 +1,4 @@
-use crate::{node, token};
+use crate::token;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -359,7 +359,9 @@ impl Store {
         )?;
         let (backups,names,sessions):(String,String,String)=self.db.query_row("SELECT json_group_object(name,json(backups)),json_group_object(name,name),json_group_object(name,json(sessions)) FROM chain_profiles",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         let active_label:Option<String>=self.db.query_row("SELECT (SELECT name FROM subscriptions WHERE url=(SELECT json_extract(value,'$') FROM settings WHERE key='subscriptionUrl'))",[],|r|r.get(0))?;
-        let nodes=self.configs()?.into_iter().map(|n|json!({"name":n["name"],"type":n["type"],"warpRankings":n["warp-rankings"],"network":n["network"],"tls":n["tls"],"sourceLabel":if manual.contains(&n["name"]){Some("手动节点")}else{n["smartvpn-source"].as_str().or(active_label.as_deref())},"manual":manual.contains(&n["name"]),"selected":n["name"].as_str()==selected.as_deref()})).collect::<Vec<_>>();
+        let verified = self.pref("regions")?;
+        let observed = self.pref("exitCountries")?;
+        let nodes=self.configs()?.into_iter().map(|n|json!({"name":n["name"],"type":n["type"],"warpRankings":n["warp-rankings"],"network":n["network"],"tls":n["tls"],"exitCountry":crate::regions::node_exit_country(&n,&verified,&observed),"sourceLabel":if manual.contains(&n["name"]){Some("手动节点")}else{n["smartvpn-source"].as_str().or(active_label.as_deref())},"manual":manual.contains(&n["name"]),"selected":n["name"].as_str()==selected.as_deref()})).collect::<Vec<_>>();
         Ok(
             json!({"nodes":nodes,"selectedNode":selected,"selectionMode":"manual","chain":chain,"chains":serde_json::from_str::<Value>(&profiles)?,"chainSessions":serde_json::from_str::<Value>(&sessions)?,"wsEarlyDataSupported":true,"chainBackups":serde_json::from_str::<Value>(&backups)?,"appGroupChains":serde_json::from_str::<Value>(&names)?}),
         )
@@ -412,15 +414,56 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    pub fn share_node(&self, name: &str, format: &str) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        let mut node = self.configs()?.into_iter().find(|node| node["name"] == name)
+            .context("unknown node")?;
+        let verified = self.pref("regions")?;
+        let observed = self.pref("exitCountries")?;
+        let country = crate::regions::node_exit_country(&node, &verified, &observed);
+        let fields = node.as_object_mut().unwrap();
+        fields.remove("smartvpn-source");
+        fields.remove("warp-rankings");
+        if let Some(country) = country {
+            let prefix = format!("【{country}】");
+            if !name.starts_with(&prefix) {
+                fields.insert("name".into(), json!(format!("{prefix}{name}")));
+            }
+        }
+        if format != "original" {
+            return crate::share::render(&node, format);
+        }
+        let raw: Option<String> = self.db.query_row(
+            "SELECT uri FROM manual_nodes WHERE name=? AND uri<>''", [name], |row| row.get(0)
+        ).optional()?;
+        if let Some(raw) = raw {
+            let mut catalog = crate::subscriptions::parse(&raw)?;
+            let original_name = catalog.proxies[0]["name"].as_str().unwrap();
+            let source = catalog.originals.remove(original_name).context("missing manual share provenance")?;
+            return crate::share::render_original(&node, &source);
+        }
+        let catalog = self.active_catalog()?;
+        if let Some(source) = catalog.originals.get(name) {
+            return crate::share::render_original(&node, source);
+        }
+        if catalog.applied_format == "sing-box"
+            && catalog.proxies.iter().any(|entry| entry["name"] == name)
+        {
+            return crate::share::render(&node, "sing-box");
+        }
+        anyhow::bail!("此旧节点未记录原始格式。订阅节点可刷新订阅，或选择页面上的其它格式")
+    }
     pub fn add_node(&self, data: &Value) -> Result<Value> {
         let uri = data["uri"].as_str().context("missing uri")?;
-        let n = node::parse(
-            uri,
-            data.get("name")
-                .map(|v| v.as_str().context("invalid name"))
-                .transpose()?,
-        )?;
-        let n = crate::subscriptions::validate_node(n)?;
+        let name = data.get("name")
+            .map(|v| v.as_str().context("invalid name")).transpose()?;
+        let mut catalog = crate::subscriptions::parse(uri)?;
+        ensure!(catalog.proxies.len() == 1 && catalog.skipped == 0, "请只添加一个节点");
+        let mut n = catalog.proxies.remove(0);
+        if let Some(name) = name {
+            n["name"] = json!(name);
+            n = crate::subscriptions::validate_node(n)?;
+        }
         let preview = data
             .get("preview")
             .map(|v| v.as_bool().context("invalid preview"))

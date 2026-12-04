@@ -10,6 +10,7 @@ pub const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 struct Profile {
     ip: IpAddr,
     country: Option<String>,
+    country_code: Option<String>,
     region: Option<String>,
     city: Option<String>,
     asn: Option<u32>,

@@ -49,6 +49,40 @@ fn in_cloudflare(ip: IpAddr, ipv6: bool) -> bool {
         .any(|cidr| cidr.parse::<ipnet::IpNet>().unwrap().contains(&ip))
 }
 
+#[derive(Deserialize)]
+pub struct IngressProbe {
+    ip: IpAddr,
+    port: u16,
+}
+
+impl IngressProbe {
+    pub fn run_blocking(self) -> io::Result<Value> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(self.run())
+    }
+
+    pub async fn run(self) -> io::Result<Value> {
+        let address = std::net::SocketAddr::new(self.ip, self.port);
+        if !in_cloudflare(address.ip(), address.is_ipv6())
+            || !matches!(address.port(), 80 | 443 | 2052 | 2053 | 2082 | 2083
+                | 2086 | 2087 | 2095 | 2096 | 8080 | 8443 | 8880)
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "目标需要是 Cloudflare 官方网段及支持端口"));
+        }
+        use crate::dialer::{DirectDialer, OutboundDialer, TargetAddr};
+        let started = std::time::Instant::now();
+        Ok(match tokio::time::timeout(std::time::Duration::from_secs(3),
+                DirectDialer.dial_tcp(&TargetAddr::Ip(address))).await {
+            Ok(Ok(_)) => json!({"ok": true, "latency": started.elapsed().as_millis().max(1)}),
+            Ok(Err(error)) => json!({"ok": false, "latency": -1, "error": error.to_string()}),
+            Err(error) => json!({"ok": false, "latency": -1, "error": error.to_string()}),
+        })
+    }
+}
+
 fn advertised_candidates(answers: impl IntoIterator<Item = IpAddr>, ipv6: bool) -> Vec<String> {
     let mut seen = HashSet::new();
     answers.into_iter()

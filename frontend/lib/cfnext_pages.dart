@@ -113,7 +113,7 @@ class PanelPages {
     if (_owner != null && _owner != owner) {
       throw StateError('请使用创建此 Pages 项目时的账户和登录路径');
     }
-    final source = utf8.decode(checkedCfNextPayload(compressed));
+    final source = utf8.decode(cfNextDeploymentSource(compressed));
     final api = CfAccountApi(account, token, _send);
     _owner = owner;
     progress('准备专用 KV · $name');

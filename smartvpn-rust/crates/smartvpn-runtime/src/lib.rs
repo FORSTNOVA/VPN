@@ -22,6 +22,7 @@ mod metrics;
 mod monitor;
 #[cfg(feature = "clash-kernel")]
 pub mod probe;
+mod share;
 mod regions;
 pub use regions::region;
 #[path = "../../../../shared/node_uri.rs"]
@@ -328,7 +329,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/cfnext/optimize" | "/api/nodes/cdn" | "/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
+                        Some("/api/cfnext/optimize" | "/api/cfnext/ingress" | "/api/nodes/cdn" | "/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
                     )
                     && req
                         .headers()
@@ -454,6 +455,13 @@ fn prepare_probe<P: TunnelDataPlane>(
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "request exceeds 1 MiB");
     let args: Value = serde_json::from_slice(&bytes)?;
+    #[cfg(feature = "smartvpn-engine")]
+    if req.url().split('?').next() == Some("/api/cfnext/ingress") {
+        let probe: smartvpn_engine_core::cdn::IngressProbe = serde_json::from_value(args)?;
+        return Ok(Box::new(move || {
+            Ok(serde_json::to_vec(&probe.run_blocking()?)?)
+        }));
+    }
     if req.url().split('?').next() == Some("/api/cfnext/optimize") {
         #[cfg(feature = "smartvpn-engine")]
         {
@@ -530,6 +538,25 @@ fn prepare_probe<P: TunnelDataPlane>(
         .transpose()?
         .unwrap_or_default();
     let mut catalog = store.configs()?;
+    if req.url().split('?').next() == Some("/api/nodes/ip") {
+        ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
+        let node = catalog.iter().find(|node| node["name"] == hops[0])
+            .context("unknown IP check node")?.clone();
+        let job = plane.lock().unwrap().ip_job(config::chain_nodes(catalog, &hops)?)?;
+        let db = store::existing_connection(&store.dir, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        return Ok(Box::new(move || {
+            let mut row = job()?;
+            let country = row["profile"]["countryCode"].as_str()
+                .filter(|code| code.len() == 2 && code.bytes().all(|c| c.is_ascii_uppercase()));
+            if let Some(code) = country {
+                regions::record_exit_country(&db, &node, code)?;
+                row["exitCountry"] = json!(code);
+            } else {
+                row["exitCountryError"] = json!("IPPure 未返回有效的国家代码");
+            }
+            Ok(serde_json::to_vec(&row)?)
+        }));
+    }
     let active = store.chain()?;
     if active["hops"] == args["hops"] {
         if let Some(name) = active["name"].as_str() {
@@ -546,11 +573,6 @@ fn prepare_probe<P: TunnelDataPlane>(
     if req.url().split('?').next() == Some("/api/nodes/capabilities") {
         ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
         let job = plane.lock().unwrap().node_report_job(chain?, NodeReport::Capabilities)?;
-        return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
-    }
-    if req.url().split('?').next() == Some("/api/nodes/ip") {
-        ensure!(hops.len() == 1 && backups.is_empty(), "请选择一个节点");
-        let job = plane.lock().unwrap().ip_job(chain?)?;
         return Ok(Box::new(move || Ok(serde_json::to_vec(&job()?)?)));
     }
     let measured = chrono::Utc::now().timestamp_millis();
@@ -917,9 +939,19 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
             let target = checks::target(&store.dir)?;
             let Some(best) =
                 metrics::connect_choice(&from, &choices, store, |name, timeout| {
-                    let ms = metrics::probe_delay(c, name, &target, timeout)?.0;
+                    #[cfg(feature = "smartvpn-engine")]
+                    let target = if target == checks::TARGET {
+                        let node = nodes.iter().find(|node| node["name"] == name)
+                            .context("startup probe node absent from profile")?;
+                        smartvpn_engine_core::default_latency_target(node)
+                    } else {
+                        target.as_str()
+                    };
+                    #[cfg(not(feature = "smartvpn-engine"))]
+                    let target = target.as_str();
+                    let ms = metrics::probe_delay(c, name, target, timeout)?.0;
                     if ms.is_none() && name == from {
-                        return Ok(metrics::probe_delay(c, name, &target, timeout)?.0);
+                        return Ok(metrics::probe_delay(c, name, target, timeout)?.0);
                     }
                     Ok(ms)
                 })?
@@ -1126,6 +1158,13 @@ fn route<P: TunnelDataPlane>(
             json!({"nodes":store.manual_nodes()?,"running":plane.status()?.connected}),
         ),
         ("POST", "/api/nodes/manual") => json_reply(200, store.add_node(&data()?)?),
+        ("POST", "/api/nodes/share") => {
+            let args = data()?;
+            let name = args["name"].as_str().context("missing node name")?;
+            let format = args.get("format").map(|value| value.as_str().context("invalid share format"))
+                .transpose()?.unwrap_or("original");
+            json_reply(200, json!({"text": store.share_node(name, format)?}))
+        }
         ("DELETE", "/api/nodes/manual") => {
             store.remove_node(&query("name").context("missing name")?)?;
             json_reply(200, json!({"ok":true}))

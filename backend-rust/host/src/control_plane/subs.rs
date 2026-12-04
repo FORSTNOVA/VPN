@@ -4,7 +4,7 @@ use hyper::http as http_uri;
 use serde_yaml_ng as yaml_serde;
 #[path = "../../../../shared/subscription_catalog.rs"]
 mod catalog;
-pub use catalog::Catalog;
+pub use catalog::{Catalog, OriginalNode};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, Request};
 use hyper_util::rt::TokioIo;
@@ -284,11 +284,15 @@ where
 }
 
 pub fn parse_catalog(payload: &str) -> Result<Catalog, String> {
+    parse(payload).map_err(|e| e.to_string())
+}
+
+pub(super) fn parse(payload: &str) -> anyhow::Result<Catalog> {
     catalog::parse(payload, true, |n| {
         let n = catalog::normalize_node(n)?;
         smartvpn_engine::config_bridge::validate_node(&n)?;
         Ok(n)
-    }).map_err(|e| e.to_string())
+    })
 }
 
 pub fn active_rules(state: &super::state::PersistedState) -> impl Iterator<Item = &String> {
@@ -338,27 +342,29 @@ pub fn parse_proxies_from_payload(payload: &str) -> Result<Vec<Value>, String> {
 }
 
 pub fn merge_enabled_subscriptions(subs: &[SavedSubscription]) -> Vec<Value> {
-    let mut merged = Vec::new();
+    merged_subscription_nodes(subs).map(|(name, _, proxy)| {
+        let mut item = proxy.clone();
+        item["name"] = json!(name);
+        item
+    }).collect()
+}
+
+pub(super) fn merged_subscription_nodes(
+    subs: &[SavedSubscription],
+) -> impl Iterator<Item = (String, &SavedSubscription, &Value)> {
     let mut seen = std::collections::HashSet::new();
-    for sub in subs.iter().filter(|s| s.enabled) {
-        for p in &sub.raw_proxies {
-            let Some(name) = p.get("name").and_then(|n| n.as_str()) else {
-                continue;
-            };
+    subs.iter().filter(|s| s.enabled)
+        .flat_map(|sub| sub.raw_proxies.iter().map(move |proxy| (sub, proxy)))
+        .filter_map(move |(sub, proxy)| {
+            let name = proxy["name"].as_str()?;
             let unique = if seen.insert(name.to_owned()) {
                 name.to_owned()
             } else {
                 format!("{name} ({})", sub.label)
             };
             seen.insert(unique.clone());
-            let mut item = p.clone();
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("name".into(), json!(unique));
-            }
-            merged.push(item);
-        }
-    }
-    merged
+            Some((unique, sub, proxy))
+        })
 }
 #[cfg(test)]
 mod rule_tests {

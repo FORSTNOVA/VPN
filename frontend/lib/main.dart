@@ -5,6 +5,7 @@ import 'ui/startup_tile.dart';
 import 'ui/chain_editor.dart';
 import 'ui/cdn_dialog.dart';
 import 'ui/cfnext_dialog.dart';
+import 'ui/share_dialog.dart';
 import 'ui/subscription_policy_page.dart';
 import 'ui/probe_book.dart';
 import 'ui/platform_check.dart';
@@ -106,7 +107,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _nodeSearch = TextEditingController();
   late final _cfPanels = PanelWorkspace(
       (change) => _request(change == null ? 'GET' : 'POST', '/api/cfnext/panels', body: change),
-      (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}));
+      (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}),
+      ingressProbe: (ip, port) => _request('POST', '/api/cfnext/ingress', body: {'ip': ip, 'port': port}));
   int? _port;
   String? _token;
   bool _connected = false;
@@ -130,12 +132,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _chainName = '';
   List<String> _chainHops = const [];
 
-  Map<String, String> get _warpLabels => {
+  Map<String, String> get _displayLabels => {
     for (final node in _nodes)
-      if (node.type.toLowerCase() == 'warp') node.name: node.displayName,
+      if (node.displayName != node.name) node.name: node.displayName,
   };
   String _displayPath(String path) {
-    final labels = _warpLabels;
+    final labels = _displayLabels;
     return path.split(' → ').map((hop) => labels[hop] ?? hop).join(' → ');
   }
 
@@ -994,7 +996,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (mounted && result['autoSwitched'] == true) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('原节点不可达，已自动切换到可访问 YouTube 和 ChatGPT 的节点')),
+                content: Text('原节点未通过启动连通检测，已切换到通过检测的节点')),
           );
         }
       }
@@ -1162,7 +1164,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     await Navigator.of(context).push<bool>(MaterialPageRoute(
                         builder: (_) => ChainEditor(
                               checkPlatforms: _checkPlatforms,
-                              nodeLabels: _warpLabels,
+                              nodeLabels: _displayLabels,
                               traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
                               available:
                                   _nodes.map((n) => n.name).toSet().toList(),
@@ -3336,9 +3338,8 @@ class _AddNodeDialogState extends State<_AddNodeDialog> {
                   minLines: 1,
                   enabled: !_busy,
                   decoration: InputDecoration(
-                    labelText: '节点链接',
-                    hintText:
-                        'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic:// / wg://',
+                    labelText: '节点链接或单节点配置',
+                    hintText: 'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic:// / wg://',
                     prefixIcon: const Icon(Icons.link_rounded, size: 18),
                     suffixIcon: Platform.isAndroid
                         ? _ScanLinkButton(onScanned: (link) {

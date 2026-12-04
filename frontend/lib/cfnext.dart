@@ -291,7 +291,11 @@ class CfPanel {
       await _config('POST', {
         'preferredIPs': merged,
         if (needsMode)
-          'optimizer': {'subMode': 'custom', 'subIncludeDefault': false},
+          'optimizer': {
+            ...optimizer,
+            'subMode': 'custom',
+            'subIncludeDefault': false,
+          },
         if (needsMode) 'src': {...sources, 'customPref': true},
       });
     }
@@ -310,15 +314,20 @@ class CfPanel {
     live.checkStatus('验证实际订阅');
     final emitted = <String>{};
     for (final line in const LineSplitter().convert(live.text)) {
-      final uri = Uri.tryParse(line.trim());
-      if (uri != null &&
-          (uri.scheme == 'vless' || uri.scheme == 'trojan') &&
-          uri.host.isNotEmpty) {
-        emitted.add(key({'ip': uri.host, 'port': uri.port}));
+      final text = line.trim();
+      if (text.isEmpty) continue;
+      final uri = Uri.tryParse(text);
+      if (uri == null || (uri.scheme != 'vless' && uri.scheme != 'trojan') ||
+          uri.host.isEmpty || !uri.hasPort) {
+        throw StateError('实际订阅包含无法验证的节点或内容');
       }
+      emitted.add(key({'ip': uri.host, 'port': uri.port}));
     }
-    if (!emitted.containsAll(rows.map(key))) {
-      throw StateError('入口已保存，但实际订阅尚未包含全部上报地址。请检查面板的节点数量限制和协议，然后刷新订阅验证。');
+    if (!savedKeys.containsAll(emitted)) {
+      throw StateError('入口已保存，但面板仍下发了其它地址。请更新 CFNext 部署后再刷新订阅。');
+    }
+    if (!emitted.containsAll(savedKeys)) {
+      throw StateError('入口已保存，但实际订阅缺少已保存的地址。请检查面板的节点数量限制和协议，然后刷新订阅验证。');
     }
     return merged.length - original.length;
   }
@@ -394,6 +403,22 @@ List<int> checkedCfNextPayload(List<int> compressed) {
   return raw;
 }
 
+List<int> cfNextDeploymentSource(List<int> compressed) {
+  final source = utf8.decode(checkedCfNextPayload(compressed));
+  // Exclude both list URLs and literal domains from the generated subscription.
+  // The domain sources stored in KV remain available in other modes.
+  const customDomains =
+      'if("custom"===h){const t=e.nodeLimit?Math.min(Math.max(parseInt(e.nodeLimitCount)||1,1),1e3):5e3;m=await ie(e.preferredDomains||"",t,5e3,!1,!1,k)}';
+  const preferredOnly =
+      'if("custom"===h&&e.optimizer.subIncludeDefault!==true){u.preferredDomains=""}';
+  if (source.indexOf(customDomains) < 0 ||
+      source.indexOf(customDomains) != source.lastIndexOf(customDomains)) {
+    throw const FormatException('CFNext 发布文件没有唯一的自定义订阅生成入口');
+  }
+  return utf8.encode(
+      source.replaceFirst(customDomains, '$preferredOnly else $customDomains'));
+}
+
 // Deployment is create-only. One draft reuses its own resource names and can resume after a network error.
 class WorkerDeployment {
   WorkerDeployment({CfRequest send = cfRequest}) : _send = send;
@@ -424,7 +449,7 @@ class WorkerDeployment {
         password.length < 8) {
       throw const FormatException('请检查账户 ID、令牌、Worker 前缀、登录路径及密码（至少 8 位）');
     }
-    final script = checkedCfNextPayload(compressed);
+    final script = cfNextDeploymentSource(compressed);
     final worker = '$prefix-$_suffix';
     final owner = '$account/$worker/$entry';
     if (_owner != null && _owner != owner) throw StateError('请使用同一份部署参数继续');

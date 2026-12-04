@@ -375,6 +375,9 @@ extension _NodesPage on _HomePageState {
   Future<void> _showNodeIp(String name) async {
     final query = _request('POST', '/api/nodes/ip', body: {
       'hops': [name]
+    }).then((row) async {
+      if (mounted && row['exitCountry'] is String) await _loadNodes();
+      return row;
     });
     await showDialog<void>(
       context: context,
@@ -391,6 +394,10 @@ extension _NodesPage on _HomePageState {
               final traceIp = row['traceIp'] as String?;
               final lines = [
                 '配置入口　${row["entry"]}',
+                if (row['exitCountry'] case final String code)
+                  '出口国家　${warpCountryLabel(code)}',
+                if (row['exitCountryError'] case final String error)
+                  '出口国家检测失败　$error',
                 '',
                 'IPPure',
                 if (profile == null) '查询失败：${row["profileError"]}',
@@ -415,6 +422,33 @@ extension _NodesPage on _HomePageState {
         actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
       ),
     );
+  }
+
+  Future<void> _shareNode(ProxyNode node) {
+    Future<String> share(String format) async {
+      final result = await _request('POST', '/api/nodes/share',
+          body: {'name': node.name, 'format': format});
+      return result['text'] as String;
+    }
+    Future<String>? link;
+    Future<String> scanLink() => link ??= share('link');
+    return showDialog<void>(
+        context: context,
+        builder: (_) => ShareDialog(
+          title: '分享节点 · ${node.displayName}',
+          formats: const {
+            'original': '原始格式',
+            'link': '协议分享链接',
+            'base64': 'Base64 节点订阅',
+            'clash': 'Clash YAML',
+            'clash-json': 'Clash JSON',
+            'sing-box': 'sing-box JSON',
+          },
+          initialFormat: 'original',
+          payload: (format) => format == 'link' ? scanLink() : share(format),
+          scanLink: scanLink,
+        ),
+      );
   }
 
   String _warpRankingText(Map<String, dynamic> ranking) {
@@ -540,6 +574,7 @@ extension _NodesPage on _HomePageState {
       PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
       TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
       TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
+      TextButton(onPressed: () => _shareNode(node), child: const Text('分享节点')),
     ]);
 
     final updated = health?.updatedAt;

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../cfnext.dart';
 import '../cfnext_web.dart';
 import '../cfnext_pages.dart';
+import 'share_dialog.dart';
 
 class CdnDownloadCount extends StatelessWidget {
   const CdnDownloadCount(
@@ -60,12 +61,14 @@ String cdnFailure(Json row) => row['ms'] == null
 
 class PanelWorkspace {
   PanelWorkspace(this.registry, this.optimize,
-      {this.cloudRequest = cfRequest, this.panelRequest = cfDirectRequest});
+      {this.cloudRequest = cfRequest, this.panelRequest = cfDirectRequest,
+      this.ingressProbe});
   final CfRequest cloudRequest, panelRequest;
   final Future<Json> Function(Json? change) registry;
   final Future<Json> Function(
           String uri, bool ipv6, List<String> addresses, int downloadLimit)
       optimize;
+  final Future<Json> Function(String ip, int port)? ingressProbe;
   List<String> addresses = [];
   final sessions = <Uri, CfPanel>{};
   Uri? active;
@@ -81,7 +84,7 @@ class PanelWorkspace {
   Future<Uri> webUrl(CfPanel panel) async {
     if (_web?.panel != panel) {
       await closeWeb();
-      _web = await PanelWeb.start(panel);
+      _web = await PanelWeb.start(panel, ingressProbe: ingressProbe);
     }
     return _web!.url;
   }
@@ -578,6 +581,17 @@ class _CfNextDialogState extends State<CfNextDialog> {
                                   text: subscriptions[format]!.toString()));
                               if (mounted) setState(() => status = '已复制订阅链接');
                             })),
+                TextButton.icon(
+                    icon: const Icon(Icons.qr_code),
+                    label: const Text('二维码分享'),
+                    onPressed: busy ? null : () => showDialog<void>(
+                        context: context,
+                        builder: (_) => ShareDialog(
+                          title: '分享 CFNext 订阅',
+                          formats: const {'': '自动识别', 'clash': 'Clash', 'singbox': 'sing-box'},
+                          initialFormat: format,
+                          payload: (choice) => subscriptions[choice]!.toString(),
+                        ))),
               ]),
           SelectableText(subscriptions[format]!.toString()),
           const Divider(),

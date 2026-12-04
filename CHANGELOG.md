@@ -1,5 +1,12 @@
 # 更新记录
 
+## v0.5.4-dev.32 · Windows x64 / Android ARM64
+
+- CFNext「仅自定义入口」订阅只下发已保存的优选入口。应用会核对实际下发的地址与面板配置。
+- 完整面板由 SmartVPN 实测 Cloudflare 入口的 TCP 延迟，并显示连接失败原因。
+- 节点名称显示已验证的出口国家。节点分享支持原始格式、协议链接、Base64、Clash YAML / JSON 和 sing-box JSON。
+- 节点二维码直接编码可导入的协议链接，订阅二维码编码所选客户端格式的订阅链接。
+
 ## v0.5.4-dev.31 · Windows x64 / Android ARM64
 
 - CFNext Pages 和 Workers 节点改用独立站点测延迟，修复节点可用但测速全部失败的问题。

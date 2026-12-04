@@ -31,6 +31,7 @@ class ProxyNode {
     this.manual = false,
     this.warpRankings = const {},
     this.sourceLabel = "",
+    this.exitCountry = '',
   });
 
   final String name;
@@ -44,8 +45,13 @@ class ProxyNode {
   final bool manual;
   final Map<String, dynamic> warpRankings;
   final String sourceLabel;
+  final String exitCountry;
 
   String get displayName {
+    if (exitCountry.isNotEmpty) {
+      final prefix = '【$exitCountry】';
+      return name.startsWith(prefix) ? name : '$prefix$name';
+    }
     if (type.toLowerCase() != 'warp') return name;
     final regions = <String>{};
     for (final ranking in warpRankings.values) {
@@ -69,6 +75,7 @@ class ProxyNode {
         wsPathConfigured: json['wsPathConfigured'] as bool? ?? false,
         // True for a node the user pasted rather than one the subscription lists.
         sourceLabel: json['sourceLabel'] as String? ?? '',
+        exitCountry: json['exitCountry'] as String? ?? '',
         manual: json['manual'] as bool? ?? false,
         warpRankings: json['warpRankings'] as Map<String, dynamic>? ?? const {},
       );

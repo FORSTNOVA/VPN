@@ -1261,13 +1261,13 @@ void main() {
 
       await tester.tap(find.text('添加节点'));
       await tester.pumpAndSettle();
-      expect(find.text('节点链接'), findsOneWidget);
+      expect(find.text('节点链接或单节点配置'), findsOneWidget);
       expect(find.textContaining('vmess://'), findsOneWidget);
 
       // Parsing happens in the local service, so with none running the dialog
       // has to say so rather than pretend the node was added.
       final linkField = find.ancestor(
-          of: find.text('节点链接'), matching: find.byType(TextField));
+          of: find.text('节点链接或单节点配置'), matching: find.byType(TextField));
       await tester.enterText(linkField, 'trojan://secret@tj.example.com:443#T');
       await tester.tap(find.text('解析'));
       await tester.pumpAndSettle();

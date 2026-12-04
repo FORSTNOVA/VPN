@@ -1,13 +1,14 @@
 name: smartvpn_windows
 description: SmartVPN Windows system proxy MVP
 publish_to: none
-version: 0.5.4-dev.31+90
+version: 0.5.4-dev.32+91
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
 
 dependencies:
   crypto: ^3.0.7
+  qr_flutter: ^4.1.0
   flutter:
     sdk: flutter
 

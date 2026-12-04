@@ -364,6 +364,19 @@ extension _SubscriptionPage on _HomePageState {
                 ],
               ),
             ),
+            IconButton(
+              tooltip: '分享订阅',
+              icon: const Icon(Icons.share_outlined, size: 18),
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (_) => ShareDialog(
+                  title: '分享订阅 · ${entry.label}',
+                  formats: const {'original': '原始链接'},
+                  initialFormat: 'original',
+                  payload: (_) => entry.url,
+                ),
+              ),
+            ),
             if (!narrow) ...[
               IconButton(
                 tooltip: '单独拉取刷新',

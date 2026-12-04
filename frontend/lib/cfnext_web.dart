@@ -7,17 +7,19 @@ import 'cfnext.dart';
 
 /// One browser tab uses the same authenticated Worker session as the app.
 class PanelWeb {
-  PanelWeb._(this.panel, this._server);
+  PanelWeb._(this.panel, this._server, this._ingressProbe);
   final CfPanel panel;
   final HttpServer _server;
+  final Future<Json> Function(String ip, int port)? _ingressProbe;
   final _key = base64Url
       .encode(List<int>.generate(32, (_) => Random.secure().nextInt(256)));
   String get _authority => '127.0.0.1:${_server.port}';
   Uri get url => Uri.http(_authority, '/').replace(fragment: _key);
 
-  static Future<PanelWeb> start(CfPanel panel) async {
+  static Future<PanelWeb> start(CfPanel panel,
+      {Future<Json> Function(String ip, int port)? ingressProbe}) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final web = PanelWeb._(panel, server);
+    final web = PanelWeb._(panel, server, ingressProbe);
     server.listen(web._handle);
     return web;
   }
@@ -44,10 +46,32 @@ class PanelWeb {
         res.write(_bootstrap);
       } else if (req.headers.value('x-smartvpn-tab') != _key) {
         res.statusCode = 403;
+      } else if (req.method == 'GET' && req.uri.path == '/_smartvpn/ingress'
+          && _ingressProbe != null) {
+        final ip = req.uri.queryParameters['ip'];
+        final port = int.tryParse(req.uri.queryParameters['port'] ?? '');
+        if (ip == null || port == null) {
+          res.statusCode = 400;
+        } else {
+          res.headers.contentType = ContentType.json;
+          res.write(jsonEncode(await _ingressProbe(ip, port)));
+        }
       } else if (req.method == 'GET' &&
           req.uri.path == '/_smartvpn/dashboard') {
         res.headers.contentType = ContentType.html;
-        final html = await panel.dashboard();
+        var html = await panel.dashboard();
+        if (_ingressProbe != null) {
+          final browserProbe = RegExp(
+              r'function pingIp\(ip, port, timeout\)\{[\s\S]*?(?=function localTest\()');
+          if (!browserProbe.hasMatch(html)) throw StateError('此版本的网页面板没有受支持的测速入口');
+          html = html.replaceFirst(browserProbe, _nativeProbe)
+              .replaceFirst('本地（浏览器）→ 目标 IP', 'SmartVPN 本机 → CDN 入口（TCP）')
+              .replaceFirst('ok: r.ok, latency: r.latency', 'ok: r.ok, latency: r.latency, error: r.error')
+              .replaceFirst("var lag = ok ? (r.latency + 'ms') : '超时';", "var lag = ok ? (r.latency + 'ms') : '失败';")
+              .replaceFirst("(ok ? '可用' : '超时')", "(ok ? 'TCP 可达' : '失败')")
+              .replaceFirst('    tb.appendChild(tr);\n  });\n}\nfunction useIp',
+                  "    if (r.error) tr.children[1].title = r.error;\n    tb.appendChild(tr);\n  });\n}\nfunction useIp");
+        }
         const call = "fetch(APIPATH + '/api/' + p, opts)";
         if (!html.contains(call)) throw StateError('此版本的网页面板没有受支持的 API 入口');
         res.write(html
@@ -86,6 +110,22 @@ class PanelWeb {
       await res.close();
     }
   }
+
+  static const _nativeProbe = '''
+async function pingIp(ip, port) {
+  try {
+    const query = new URLSearchParams({ip: ip, port: port});
+    const response = await fetch('/_smartvpn/ingress?' + query, {
+      headers: {'X-SmartVPN-Tab': sessionStorage.getItem('panel-tab')}
+    });
+    const result = await response.json();
+    if (!response.ok) throw Error(result.msg || ('HTTP ' + response.status));
+    return result;
+  } catch (error) {
+    return {ok: false, latency: -1, error: String(error)};
+  }
+}
+''';
 
   static const _bootstrap =
       '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">

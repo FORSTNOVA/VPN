@@ -6,10 +6,58 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/cfnext.dart';
 import 'package:smartvpn_windows/cfnext_pages.dart';
+import 'package:smartvpn_windows/cfnext_web.dart';
 import 'package:smartvpn_windows/ui/cdn_dialog.dart';
 import 'package:smartvpn_windows/ui/cfnext_dialog.dart';
 
+class _RealHttp extends HttpOverrides {}
+
 void main() {
+  test('full panel keeps native ingress probes behind its tab session', () async {
+    const html = '''
+var APIPATH = "/instance";
+fetch(APIPATH + '/api/' + p, opts)
+本地（浏览器）→ 目标 IP
+function pingIp(ip, port, timeout){ return {ok: true, latency: 0}; }
+function localTest(){ return pingIp(ip, port, timeout); }
+''';
+    final panel = await CfPanel.login('https://panel.example/admin', 'test',
+        send: (method, uri, headers, bytes) async {
+      if (method == 'POST') {
+        return CfResponse(200, utf8.encode('{"ok":true}'), [Cookie('luma_auth', 'test')]);
+      }
+      return CfResponse(200, utf8.encode(html), []);
+    });
+    var count = 0;
+    final web = await PanelWeb.start(panel, ingressProbe: (ip, port) async {
+      expect(ip, '104.16.1.1');
+      expect(port, 443);
+      count++;
+      return {'ok': true, 'latency': 37};
+    });
+    final client = _RealHttp().createHttpClient(null)..findProxy = (_) => 'DIRECT';
+    addTearDown(() async {
+      client.close(force: true);
+      await web.close();
+    });
+    Future<(int, String)> fetch(String path, {bool authenticated = true}) async {
+      final request = await client.getUrl(web.url.resolve(path));
+      if (authenticated) request.headers.set('X-SmartVPN-Tab', web.url.fragment);
+      final response = await request.close();
+      return (response.statusCode, await response.transform(utf8.decoder).join());
+    }
+    const path = '/_smartvpn/ingress?ip=104.16.1.1&port=443';
+    expect((await fetch(path, authenticated: false)).$1, 403);
+    expect((await fetch('/_smartvpn/ingress?ip=104.16.1.1')).$1, 400);
+    expect(await fetch(path), (200, '{"ok":true,"latency":37}'));
+    final (status, dashboard) = await fetch('/_smartvpn/dashboard');
+    expect(status, 200);
+    expect(dashboard, contains('SmartVPN 本机 → CDN 入口（TCP）'));
+    expect(dashboard, contains("fetch('/_smartvpn/ingress?'"));
+    expect(dashboard, isNot(contains('latency: 0')));
+    expect(count, 1);
+  });
+
   testWidgets('从独立 Pages 部署直接登录并启动优选', (tester) async {
     final account = 'b' * 32;
     const newPassword = 'test-password', domain = 'fresh-project.pages.dev';
@@ -74,7 +122,10 @@ void main() {
         final end = form.indexOf('\r\n--module-', start);
         expect(
             sha256.convert(utf8.encode(form.substring(start, end))).toString(),
-            WorkerDeployment.sourceHash);
+            sha256.convert(cfNextDeploymentSource(
+              File(PanelPages.asset).readAsBytesSync(),
+            )).toString());
+        expect(form, contains('e.optimizer.subIncludeDefault!==true){u.preferredDomains=""}'));
         expect(form, isNot(contains(PanelPages.script)));
         expect(form, isNot(contains('fixture-token')));
         return reply({
@@ -457,12 +508,13 @@ void main() {
         'count': 10
       },
       'src': {'native': true},
+      'preferredDomains': 'https://other.example/addresses.txt',
       'preferredIPs': [
         {'ip': '2606:4700::1', 'port': 443, 'name': '原备注'}
       ]
     };
     final changes = <Json>[];
-    bool auth = false, emitNewEntry = true;
+    bool auth = false, emitNewEntry = true, emitExtra = false;
     CfResponse json(Json v) => CfResponse(200, utf8.encode(jsonEncode(v)), []);
     Future<CfResponse> send(
         String method, Uri u, Map<String, String> h, List<int> body) async {
@@ -482,7 +534,8 @@ void main() {
         return CfResponse(
             200,
             utf8.encode('vless://example@[2606:4700::1]:443'
-                '${emitNewEntry ? '\nvless://example@104.16.0.1:443' : ''}'),
+                '${emitNewEntry ? '\nvless://example@104.16.0.1:443' : ''}'
+                '${emitExtra ? '\nvless://example@104.16.0.2:443' : ''}'),
             []);
       }
       expect(u.path, '/instance/api/config');
@@ -490,11 +543,7 @@ void main() {
       if (method == 'POST') {
         final patch = jsonDecode(utf8.decode(body)) as Json;
         changes.add(patch);
-        for (final key in patch.keys) {
-          cfg[key] = key == 'optimizer'
-              ? {...cfg[key] as Json, ...patch[key] as Json}
-              : patch[key];
-        }
+        cfg.addAll(patch);
       }
       return json({'ok': true, 'data': cfg});
     }
@@ -512,6 +561,13 @@ void main() {
     expect(cfg['optimizer'],
         {'subMode': 'custom', 'subIncludeDefault': false, 'count': 10});
     expect(cfg['src'], {'native': true, 'customPref': true});
+    expect(cfg['preferredDomains'], 'https://other.example/addresses.txt');
+    emitExtra = true;
+    await expectLater(
+        panel.append(rows),
+        throwsA(isA<StateError>()
+            .having((e) => e.message, 'reason', contains('仍下发了其它地址'))));
+    emitExtra = false;
     emitNewEntry = false;
     await expectLater(
         panel.append(rows),

@@ -104,6 +104,8 @@ pub struct SavedSubscription {
     pub user_info: Option<QuotaInfo>,
     #[serde(default)]
     pub raw_proxies: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub originals: BTreeMap<String, super::subs::OriginalNode>,
     #[serde(default)]
     pub rules: Vec<String>,
     #[serde(default)]

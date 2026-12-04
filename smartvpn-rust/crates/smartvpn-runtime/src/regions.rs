@@ -44,6 +44,32 @@ fn fresh(row: &Value, node: &Value) -> bool {
             .as_i64()
             .is_some_and(|t| t > chrono::Utc::now().timestamp())
 }
+pub(crate) fn node_exit_country<'a>(node: &Value, verified: &'a Value, observed: &'a Value) -> Option<&'a str> {
+    let name = node["name"].as_str().unwrap();
+    let verified = &verified[name];
+    if fresh(verified, node) {
+        return verified["country"].as_str();
+    }
+    let observed = &observed[name];
+    if observed["fingerprint"] == fingerprint(node)
+        && observed["expires"].as_i64().is_some_and(|t| t > chrono::Utc::now().timestamp())
+    {
+        return observed["country"].as_str();
+    }
+    None
+}
+
+pub(crate) fn record_exit_country(db: &rusqlite::Connection, node: &Value, country: &str) -> Result<()> {
+    let name = node["name"].as_str().unwrap();
+    let patch = json!({(name): {
+        "country": country,
+        "fingerprint": fingerprint(node),
+        "expires": chrono::Utc::now().timestamp() + 86400,
+    }});
+    db.execute("UPDATE preferences SET doc=json_patch(doc, ?1) WHERE key='exitCountries'",
+        [patch.to_string()])?;
+    Ok(())
+}
 impl Store {
     pub fn verify_regions<P: TunnelDataPlane>(&self, plane: &P, refresh: bool) -> Result<()> {
         let previous = self.pref("regions")?;
