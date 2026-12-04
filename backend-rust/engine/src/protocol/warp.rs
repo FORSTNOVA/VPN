@@ -7,25 +7,46 @@ use futures_channel::mpsc;
 use futures_util::{future::Shared, FutureExt, Sink, SinkExt, Stream, StreamExt};
 use std::future::Future;
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::{AtomicU16, Ordering}, Arc, LazyLock},
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex;
-use tokio_smoltcp::{
-    device::AsyncDevice,
-    smoltcp::{
-        iface,
-        phy::{DeviceCapabilities, Medium},
-        wire::{HardwareAddress, IpCidr},
-    },
-    Net, NetConfig,
+use tokio::{sync::Mutex, time::Instant};
+use smoltcp_warp::{
+    iface,
+    phy::{DeviceCapabilities, Medium},
+    wire::{HardwareAddress, IpCidr},
 };
+use tokio_smoltcp::{device::AsyncDevice, Net, NetConfig, TcpConnectOptions};
 use tokio_util::task::AbortOnDropHandle;
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct TunnelSettings {
+    #[serde(deserialize_with = "dual_stack_mtu")]
+    pub mtu: u16,
+    pub persistent_keepalive: u16,
+}
+
+fn dual_stack_mtu<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let mtu = <u16 as serde::Deserialize>::deserialize(d)?;
+    if !(1280..=65455).contains(&mtu) {
+        return Err(serde::de::Error::custom("invalid dual-stack WARP MTU"));
+    }
+    Ok(mtu)
+}
+
+impl Default for TunnelSettings {
+    fn default() -> Self {
+        // Existing SmartVPN-generated profiles use a 1280-byte MTU and 25-second keepalive.
+        Self { mtu: 1280, persistent_keepalive: 25 }
+    }
+}
 
 #[derive(Clone)]
 pub struct Config {
@@ -35,6 +56,7 @@ pub struct Config {
     pub secret: [u8; 32],
     pub public: [u8; 32],
     pub reserved: [u8; 3],
+    pub settings: TunnelSettings,
 }
 
 struct Device {
@@ -79,15 +101,18 @@ impl AsyncDevice for Device {
     }
 }
 
-fn stack(ip: IpAddr, outgoing: mpsc::Sender<Vec<u8>>) -> (Net, mpsc::Sender<Vec<u8>>) {
+fn stack(ip: IpAddr, mtu: u16, outgoing: mpsc::Sender<Vec<u8>>) -> (Net, mpsc::Sender<Vec<u8>>) {
     let (tx, incoming) = mpsc::channel(128);
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
-    caps.max_transmission_unit = 1280;
+    caps.max_transmission_unit = usize::from(mtu);
     let mut cfg = iface::Config::new(HardwareAddress::Ip);
     cfg.random_seed = rand::random();
     let address = IpCidr::new(ip.into(), if ip.is_ipv4() { 32 } else { 128 });
-    let config = NetConfig::new(cfg, address, vec![ip.into()]);
+    let mut config = NetConfig::new(cfg, address, vec![ip.into()]);
+    // The WARP peer is a WAN hop away. An 8 KiB advertised receive window
+    // limits every download to about 8 KiB per round trip, even on fast links.
+    config.buffer_size.tcp_rx_size = 1024 * 1024;
     (
         Net::new(
             Device {
@@ -152,7 +177,7 @@ async fn pump(
         cfg.secret.into(),
         cfg.public.into(),
         None,
-        Some(25),
+        (cfg.settings.persistent_keepalive != 0).then_some(cfg.settings.persistent_keepalive),
         rand::random::<u32>() >> 8,
         None,
     );
@@ -262,9 +287,46 @@ impl AsyncWrite for ActiveStream {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+const MAX_CACHED_ADDRESSES: usize = 1024;
+type AddressEntry = Arc<Mutex<Option<(IpAddr, Instant)>>>;
+
+#[derive(Default)]
+struct AddressCache(std::sync::Mutex<HashMap<String, AddressEntry>>);
+
+impl AddressCache {
+    async fn resolve(
+        &self,
+        host: &str,
+        load: impl Future<Output = io::Result<(IpAddr, u32)>>,
+    ) -> io::Result<IpAddr> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let entry = {
+            let mut entries = self.0.lock().unwrap();
+            if entries.len() >= MAX_CACHED_ADDRESSES && !entries.contains_key(&host) {
+                // Keep pending lookups so that concurrent callers share them.
+                entries.retain(|_, entry| Arc::strong_count(entry) > 1);
+                if entries.len() >= MAX_CACHED_ADDRESSES {
+                    return Err(io::Error::other("WARP has too many pending DNS lookups"));
+                }
+            }
+            entries.entry(host).or_default().clone()
+        };
+        let mut current = entry.lock().await;
+        if let Some((ip, until)) = *current {
+            if Instant::now() < until {
+                return Ok(ip);
+            }
+        }
+        let (ip, ttl) = load.await?;
+        *current = Some((ip, Instant::now() + Duration::from_secs(ttl.into())));
+        Ok(ip)
+    }
+}
+
 struct Session {
     v4: Net,
     v6: Net,
+    addresses: AddressCache,
     worker: AbortOnDropHandle<()>,
     stopped: Stopped,
 }
@@ -283,15 +345,18 @@ impl Session {
                 let ip = match host.parse() {
                     Ok(ip) => ip,
                     Err(_) => {
-                        crate::domestic::doh_address(
-                            self,
-                            host,
-                            "1.1.1.1:443",
-                            "cloudflare-dns.com",
-                            "/dns-query",
-                        )
-                        .await?
-                        .0
+                        self.addresses
+                            .resolve(
+                                host,
+                                crate::domestic::doh_address(
+                                    self,
+                                    host,
+                                    "1.1.1.1:443",
+                                    "cloudflare-dns.com",
+                                    "/dns-query",
+                                ),
+                            )
+                            .await?
                     }
                 };
                 Ok(SocketAddr::new(ip, *port))
@@ -303,7 +368,12 @@ impl OutboundDialer for Session {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
             let addr = self.address(target).await?;
-            Ok(Box::new(self.family(addr).tcp_connect(addr).await?) as BoxedStream)
+            // New endpoint probes retain the WARP identity and inner IP. Each
+            // fresh Net would otherwise reuse port 10001 against the same peer.
+            static NEXT_PORT: LazyLock<AtomicU16> = LazyLock::new(|| AtomicU16::new(rand::random()));
+            let port = 49152 + (NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 16384);
+            let options = TcpConnectOptions::default().with_source_port(port);
+            Ok(Box::new(self.family(addr).tcp_connect_with_options(addr, options).await?) as BoxedStream)
         })
     }
 }
@@ -333,8 +403,8 @@ impl Dialer {
         }
         let wire = Transport::open(self.cfg.peer, self.previous.as_deref()).await?;
         let (outgoing, rx) = mpsc::channel(128);
-        let (v4, tx4) = stack(self.cfg.ip.into(), outgoing.clone());
-        let (v6, tx6) = stack(self.cfg.ipv6.into(), outgoing);
+        let (v4, tx4) = stack(self.cfg.ip.into(), self.cfg.settings.mtu, outgoing.clone());
+        let (v6, tx6) = stack(self.cfg.ipv6.into(), self.cfg.settings.mtu, outgoing);
         let cfg = self.cfg.clone();
         let (ended, reason) = tokio::sync::oneshot::channel::<String>();
         let stopped = async move {
@@ -356,6 +426,7 @@ impl Dialer {
         let session = Arc::new(Session {
             v4,
             v6,
+            addresses: AddressCache::default(),
             worker,
             stopped,
         });
@@ -444,6 +515,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use x25519_dalek::{PublicKey, StaticSecret};
 
+    #[tokio::test]
+    async fn dns_cache_shares_pending_results_and_honors_ttl_and_errors() -> io::Result<()> {
+        let cache = AddressCache::default();
+        let v4 = IpAddr::from([192, 0, 2, 1]);
+        let v6 = IpAddr::from([1; 16]);
+        let miss = || async { Err(io::Error::other("test resolver failure")) };
+        let (first, shared) = tokio::join!(
+            cache.resolve("Example.test", async {
+                tokio::task::yield_now().await;
+                Ok((v4, 60))
+            }),
+            cache.resolve("example.test.", miss()),
+        );
+        assert_eq!(first?, v4);
+        assert_eq!(shared?, v4);
+        assert!(cache.resolve("new.test", miss()).await.is_err());
+        assert_eq!(cache.resolve("new.test", async { Ok((v6, 0)) }).await?, v6);
+        assert_eq!(cache.resolve("new.test", async { Ok((v4, 60)) }).await?, v4);
+        Ok(())
+    }
+
     // The chained case points at TEST-NET. Only the preceding relay knows where
     // the peer actually listens, so a direct-socket bypass cannot pass the test.
     struct Previous {
@@ -495,7 +587,7 @@ mod tests {
             )
         }
     }
-    async fn roundtrip(chained: bool) -> io::Result<()> {
+    async fn roundtrip(chained: bool) -> io::Result<u16> {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
         let peer = socket.local_addr()?;
         let destination = if chained {
@@ -511,6 +603,7 @@ mod tests {
             secret: secrets[0],
             public: PublicKey::from(&StaticSecret::from(secrets[1])).to_bytes(),
             reserved: [3, 6, 9],
+            settings: TunnelSettings { mtu: 1420, persistent_keepalive: 30 },
         };
         assert!(Dialer::new(client_cfg.clone(), Some(Arc::new(DirectDialer))).is_err());
         let previous =
@@ -523,10 +616,11 @@ mod tests {
             secret: secrets[1],
             public: PublicKey::from(&StaticSecret::from(secrets[0])).to_bytes(),
             reserved: [0; 3],
+            settings: TunnelSettings::default(),
         };
         let (tx, rx) = mpsc::channel(128);
-        let (v4, tx4) = stack(server_cfg.ip.into(), tx.clone());
-        let (v6, tx6) = stack(server_cfg.ipv6.into(), tx);
+        let (v4, tx4) = stack(server_cfg.ip.into(), server_cfg.settings.mtu, tx.clone());
+        let (v6, tx6) = stack(server_cfg.ipv6.into(), server_cfg.settings.mtu, tx);
         let addr4 = SocketAddr::new(server_cfg.ip.into(), 80);
         let mut listener = v4.tcp_bind(addr4).await?;
         let addr6 = SocketAddr::new(server_cfg.ipv6.into(), 53);
@@ -548,14 +642,15 @@ mod tests {
             Ok::<_, io::Error>(s)
         };
         let accept = async {
-            let (mut s, _) = listener.accept().await?;
+            let (mut s, peer) = listener.accept().await?;
             let mut buf = [0; 4];
             s.read_exact(&mut buf).await?;
             assert_eq!(&buf, b"warp");
             s.write_all(b"pong").await?;
-            s.flush().await
+            s.flush().await?;
+            Ok::<_, io::Error>(peer.port())
         };
-        let (_stream, ()) = tokio::try_join!(tcp, accept)?;
+        let (_stream, source_port) = tokio::try_join!(tcp, accept)?;
         let packets = client.dial_udp().await?;
         packets.send_to(b"dns", &TargetAddr::Ip(addr6)).await?;
         let mut buf = [0; 4];
@@ -565,15 +660,17 @@ mod tests {
         let (n, from) = packets.recv_from(&mut buf).await?;
         assert_eq!(&buf[..n], b"udp!");
         assert_eq!(from, TargetAddr::Ip(addr6));
-        Ok(())
+        Ok(source_port)
     }
     #[tokio::test]
     async fn warp_tcp_udp_direct_and_after_relay() {
+        let mut ports = std::collections::HashSet::new();
         for chained in [false, true] {
-            tokio::time::timeout(Duration::from_secs(8), roundtrip(chained))
+            let port = tokio::time::timeout(Duration::from_secs(8), roundtrip(chained))
                 .await
                 .expect("WireGuard echo timeout")
                 .unwrap();
+            assert!(ports.insert(port), "fresh tunnels reused the same TCP source port");
         }
     }
 }

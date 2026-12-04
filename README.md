@@ -16,8 +16,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ### 当前预发布包
 
-- [Windows x64 纯 Rust 便携版 v0.5.4-dev.18](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.18/SmartVPN-0.5.4-dev.18-windows-x64.zip) · [Windows 发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.18)
-- [Android ARM64 v0.5.4-dev.18](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.18/SmartVPN-0.5.4-dev.18-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.18)
+- [Windows x64 纯 Rust 便携版 v0.5.4-dev.30](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.30/SmartVPN-0.5.4-dev.30-windows-x64.zip)
+- [Android ARM64 v0.5.4-dev.30](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.30/SmartVPN-0.5.4-dev.30-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.30)
 - [Android ARM64 纯 Rust 预览版 v0.4.0-alpha.21](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.5/SmartVPN-0.4.0-alpha.21-rust-pure-arm64-v8a.apk)（已有手机安装后启动闪退的反馈）
 
 ### v0.5.3 · Android Rust 预发布版（2026-11-25）
@@ -41,7 +41,10 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ## 核心特性
 
-- **一键生成 Cloudflare WARP**（Windows / Android dev.23）：在线路页选择「生成 WARP 节点」。同意条款后，设备直连注册公钥。勾选「通过当前节点优选 WARP 入口」可经已连接的节点或代理链测试候选入口，前置路径须支持 UDP。每个入口独立测试两轮，分别记录首次 HTTPS、复用连接 HTTPS 和隧道内 UDP DNS 延迟。每轮 TCP 和 UDP 均成功才计分；按成功次数、热延迟、UDP 延迟、冷延迟排序。直连和每条前置路径分别保存最多三个入口，连接时使用匹配路径的第一名。 节点名称前显示各路径第一名实测到的出口地区，入口排名中列出每个入口的出口地区。旧节点可重新优选以更新地区。WARP 可单独使用或作为代理链末跳；入口失效时，点「重新优选入口」复用已有密钥。
+- **Cloudflare WARP 入口优选**（Windows / Android）。每个原生 WARP 节点的详情都有「WARP IP 优选」，手动节点和订阅节点均可使用。除节点配置的入口外，每轮还从 WARP 的两个 IPv4 接入网段各抽取两个地址。订阅节点的优选结果保存在本机；同一节点的源配置发生变化后需要重新测速。在线路页选择「生成 WARP 节点」，同意条款后设备直连注册公钥。可直连优选，也可通过支持 UDP 的当前节点或代理链测试。每个候选入口测两轮，分别记录首次 HTTPS、复用连接 HTTPS 和隧道内 UDP DNS 延迟。按成功次数、热请求延迟、UDP 延迟和冷请求延迟选出最多四个入口，各自通过 WARP 隧道从 Cloudflare 串行下载 2 MiB，测速正文合计最多 8 MiB。完整下载成功的入口先按探测成功次数排序，同次数时按「热请求延迟 + 2 MiB 下载耗时的四分之一」从低到高排序，兼顾网页响应和下载速度。直连和每条前置路径各保存前三名，连接时使用匹配路径的第一名。入口排名展示出口地区、延迟和下载速率。已有节点可点「重新优选入口」复用密钥并更新排名。
+- **Cloudflare CDN 入口优选**（Windows / Android）。在使用 Cloudflare 的 WebSocket + TLS 节点详情中选择「CDN 入口优选」，可按 IPv4 或 IPv6 测试。节点详情使用 Cloudflare 服务域名的 DNS 应答。CFNext 面板使用当前节点 TLS 域名的 DNS 应答与订阅中同端口、同 TLS 和 WebSocket 域名的入口。域名入口通过系统 DNS 解析，结果与已有 IP 合并去重，对官方网段内全部不同候选地址逐个测 HTTPS 延迟并列出结果。可选择按延迟取前 1、3、5、10、20 个候选或全部通过检测的候选，与原入口各下载 2 MiB，按实测下载速度排序。测试链中节点时可指定已配置的前置首选路径。选择「存为节点」后，在线路列表或代理链编辑器选择新副本即可使用。
+- **CFNext 面板与上报**。在线路页打开「CFNext 面板 → 一键部署 Pages」，填写账户 ID、具有 Pages 编辑和 Workers KV Storage 编辑权限的令牌及面板密码。SmartVPN 创建独立 Pages 项目和专用 KV，保存生产域名并自动登录，即可开始 IP 优选。也可连接已有面板或部署单文件 Worker。保存的面板地址可在下次启动时再次选择，密码、API 令牌和会话不写入面板地址簿。从测速结果勾选入口后，可在同一个管理页追加到目标面板的自定义订阅，按 IP 和端口去重并回读确认。部署模块校验固定版本 Worker 的 SHA-256。[Next_Kit](https://github.com/PAICNI/Next_Kit) · [CFNext](https://github.com/PAICNI/CFNext/tree/ee96768ee553da3535d15ca69d607d29d98b8914)
+  CFNext 由 PAICNI 开发。应用内的 Pages 资源来自原作者发布的 CFNext 3.1.8 单文件部署包。
 
 - **多订阅与单节点管理**：支持 Clash YAML 与 Base64/URI（`vmess` / `vless` / `trojan` / `ss` / `hysteria2` / `socks5`）订阅拉取、公告伪节点过滤、保底缓存、多源前缀合并、独立刷新 `Subscription-Userinfo` 剩余流量，以及单节点粘贴导入。
 - **2–8 跳代理链与真连接测速**：支持自定义多跳代理链（`dialer-proxy`），选节点面板支持**实时搜索**与**按订阅分组筛选/折叠**；支持单节点、前置路径与整链 HTTPS 延迟测速并持久化。

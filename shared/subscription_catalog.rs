@@ -31,6 +31,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn throne_warp_subscription_preserves_keys_addresses_and_peer_settings() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let key = STANDARD.encode([251; 32]);
+        let encoded_key = key.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D");
+        let uri = format!("wg://[2001:db8::5]:2408?private_key={key}&public_key={encoded_key}&local_address=10.0.0.2%2F32-fd00%3A%3A2%2F128&mtu=1280&reserved=1-2-255&persistent_keepalive_interval=30#WARP%20One");
+        let list = format!("{uri}\ntrojan://fixture@example.org:443#Other");
+        for input in [&list, &STANDARD.encode(&list)] {
+            let catalog = parse(input, true, normalize_node).unwrap();
+            assert_eq!(catalog.proxies.len(), 2);
+            assert_eq!(catalog.proxies[0], json!({"type":"warp","name":"WARP One","server":"2001:db8::5","port":2408,"udp":true,
+                "private-key":key,"public-key":key,"ip":"10.0.0.2","ipv6":"fd00::2","mtu":1280,"reserved-bits":[1,2,255],"persistent-keepalive":30}));
+        }
+        let minimal = uri.replace("&mtu=1280&reserved=1-2-255&persistent_keepalive_interval=30", "");
+        let defaults = node::parse(&minimal, None).unwrap();
+        assert_eq!(defaults["mtu"], 1420);
+        assert_eq!(defaults["persistent-keepalive"], 0);
+        assert_eq!(defaults["reserved-bits"], json!([0,0,0]));
+        for invalid in [
+            uri.replace("1-2-255", "1-2-256"), uri.replace(&key, "bad"),
+            uri.replace("10.0.0.2%2F32-", ""), uri.replace("&mtu=1280", "&mtu=1280&mtu=1400"),
+            uri.replace("&mtu=1280", "&enable_amnezia=true"), uri.replace("mtu=1280", "mtu=0"),
+        ] {
+            assert!(node::parse(&invalid, None).is_err());
+        }
+    }
+
+    #[test]
     fn clash_singbox_and_encoded_links_produce_the_same_endpoint() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let uri = "trojan://secret@example.org:443#fixture";

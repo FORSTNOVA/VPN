@@ -1,12 +1,13 @@
 name: smartvpn_windows
 description: SmartVPN Windows system proxy MVP
 publish_to: none
-version: 0.5.4-dev.29+88
+version: 0.5.4-dev.30+89
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
 
 dependencies:
+  crypto: ^3.0.7
   flutter:
     sdk: flutter
 
@@ -18,5 +19,6 @@ dev_dependencies:
 flutter:
   uses-material-design: true
   assets:
+    - assets/cfnext-pages-3.1.8.js.gz
     - assets/amiya_chibi.png
     - assets/amiya_pet_atlas.png

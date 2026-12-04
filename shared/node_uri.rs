@@ -214,6 +214,97 @@ pub(crate) fn ss_plugin(n: &mut Value, spec: &str) -> Result<()> {
     Ok(())
 }
 
+fn throne_warp(u: &Url) -> Result<Value> {
+    ensure!(
+        u.username().is_empty() && u.password().is_none() && u.path().is_empty(),
+        "invalid Throne WARP endpoint"
+    );
+    let server = u
+        .host_str()
+        .context("missing WARP server")?
+        .trim_matches(&['[', ']'][..])
+        .parse::<std::net::IpAddr>()
+        .context("WARP requires an IP endpoint")?;
+    let port = u.port().context("missing WARP port")?;
+    // Throne uses URL percent encoding. A literal '+' in a Base64 key is data.
+    let mut fields = std::collections::BTreeMap::new();
+    for part in u
+        .query()
+        .context("missing Throne WARP parameters")?
+        .split('&')
+    {
+        let (name, value) = part
+            .split_once('=')
+            .context("invalid Throne WARP parameter")?;
+        ensure!(
+            fields.insert(name, unescape(value)?).is_none(),
+            "duplicate Throne WARP parameter"
+        );
+    }
+    let mut node = json!({"type":"warp","server":server,"port":port,"udp":true,
+        "name":u.fragment().map(unescape).transpose()?});
+    for (field, key) in [("private_key", "private-key"), ("public_key", "public-key")] {
+        let value = fields
+            .remove(field)
+            .with_context(|| format!("missing WARP {field}"))?;
+        ensure!(
+            general_purpose::STANDARD
+                .decode(&value)
+                .is_ok_and(|v| v.len() == 32),
+            "invalid WARP {field}"
+        );
+        node[key] = json!(value);
+    }
+    for cidr in fields
+        .remove("local_address")
+        .context("missing WARP local_address")?
+        .split('-')
+    {
+        let addr = cidr
+            .parse::<ipnet::IpNet>()
+            .context("invalid WARP local_address")?
+            .addr();
+        let key = if addr.is_ipv4() { "ip" } else { "ipv6" };
+        ensure!(
+            node.get(key).is_none(),
+            "multiple WARP addresses of the same family"
+        );
+        node[key] = json!(addr);
+    }
+    ensure!(
+        node.get("ip").is_some() && node.get("ipv6").is_some(),
+        "WARP requires local IPv4 and IPv6 addresses"
+    );
+    let mut reserved = [0u8; 3];
+    if let Some(value) = fields.remove("reserved") {
+        let bytes = value
+            .split('-')
+            .map(str::parse::<u8>)
+            .collect::<Result<Vec<_>, _>>()
+            .context("invalid WARP reserved byte")?;
+        reserved = bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected three WARP reserved bytes"))?;
+    }
+    node["reserved-bits"] = json!(reserved);
+    // Throne omits the default MTU (1420) and omits keepalive when disabled.
+    let mtu = fields
+        .remove("mtu")
+        .map(|s| s.parse::<u16>())
+        .transpose()?
+        .unwrap_or(1420);
+    ensure!((1280..=65455).contains(&mtu), "invalid dual-stack WARP MTU");
+    node["mtu"] = json!(mtu);
+    node["persistent-keepalive"] = json!(fields
+        .remove("persistent_keepalive_interval")
+        .map(|s| s.parse::<u16>())
+        .transpose()
+        .context("invalid WARP keepalive")?
+        .unwrap_or(0));
+    ensure!(fields.is_empty(), "unsupported Throne WireGuard parameters");
+    Ok(node)
+}
+
 pub fn parse(uri: &str, label: Option<&str>) -> Result<Value> {
     let (scheme, rest) = uri.split_once("://").context("missing URI scheme")?;
     let normalized_scheme = scheme.to_ascii_lowercase();
@@ -222,7 +313,9 @@ pub fn parse(uri: &str, label: Option<&str>) -> Result<Value> {
         "socks" => "socks5",
         s => s,
     };
-    let mut node = if scheme == "vmess" {
+    let mut node = if scheme == "wg" {
+        throne_warp(&Url::parse(uri)?)?
+    } else if scheme == "vmess" {
         let v: Value = serde_json::from_str(&decode(rest)?)?;
         let port = match &v["port"] {
             Value::String(s) => s.parse::<u16>()?,

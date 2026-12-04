@@ -1,5 +1,6 @@
 //! Proxy transports for the standalone SmartVPN data plane.
 pub mod chain;
+pub mod cdn;
 pub mod hop_trace;
 pub mod dialer;
 pub mod warp;

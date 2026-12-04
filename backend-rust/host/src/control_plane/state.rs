@@ -266,11 +266,15 @@ pub struct PersistedState {
     #[serde(default)]
     pub auto_merge_hours: u64,
     #[serde(default)]
+    pub cfnext_panels: Vec<String>,
+    #[serde(default)]
     pub last_merge_at: i64,
     #[serde(default)]
     pub subscriptions: Vec<SavedSubscription>,
     #[serde(default)]
     pub merged_proxies: Vec<Value>,
+    #[serde(default)]
+    pub warp_selections: BTreeMap<String, smartvpn_engine::warp::SubscriptionSelection>,
     #[serde(default)]
     pub manual_nodes: Vec<ManualNode>,
     #[serde(default)]
@@ -318,9 +322,11 @@ impl Default for PersistedState {
             games_migrated: false,
             app_groups: Vec::new(),
             auto_merge_hours: 0,
+            cfnext_panels: Vec::new(),
             last_merge_at: 0,
             subscriptions: Vec::new(),
             merged_proxies: Vec::new(),
+            warp_selections: BTreeMap::new(),
             manual_nodes: Vec::new(),
             chains: Vec::new(),
             active_chain_id: String::new(),
@@ -513,6 +519,11 @@ impl RuntimeState {
 
     pub fn all_proxy_values(&self) -> Vec<Value> {
         let mut out = self.persisted.merged_proxies.clone();
+        for node in &mut out {
+            if let Some(selection) = node["name"].as_str().and_then(|name| self.persisted.warp_selections.get(name)) {
+                selection.apply(node);
+            }
+        }
         let mut seen: HashSet<String> = out
             .iter()
             .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))

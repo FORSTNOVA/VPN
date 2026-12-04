@@ -72,7 +72,12 @@ struct Proxy {
     rename_all_fields = "kebab-case"
 )]
 enum Protocol {
-    Warp { ip: std::net::Ipv4Addr, ipv6: std::net::Ipv6Addr, private_key: String, public_key: String, reserved_bits: [u8; 3] },
+    Warp {
+        ip: std::net::Ipv4Addr, ipv6: std::net::Ipv6Addr,
+        private_key: String, public_key: String, reserved_bits: [u8; 3],
+        #[serde(flatten)]
+        settings: crate::protocol::warp::TunnelSettings,
+    },
     Vmess {
         uuid: String,
         cipher: Option<String>,
@@ -299,11 +304,11 @@ impl Proxy {
             ..Default::default()
         };
         Ok(match self.protocol {
-            Protocol::Warp { ip, ipv6, private_key, public_key, reserved_bits } => {
+            Protocol::Warp { ip, ipv6, private_key, public_key, reserved_bits, settings } => {
                 let TargetAddr::Ip(peer) = server else { return Err(invalid("WARP requires an IP endpoint")); };
                 NodeSpec::Warp(crate::protocol::warp::Config {
                     peer, ip, ipv6, secret: crate::warp::key(&private_key)?,
-                    public: crate::warp::key(&public_key)?, reserved: reserved_bits,
+                    public: crate::warp::key(&public_key)?, reserved: reserved_bits, settings,
                 })
             }
             Protocol::Vmess {

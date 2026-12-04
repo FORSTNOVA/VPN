@@ -3,6 +3,8 @@ import 'ui/app_groups_dialog.dart';
 import 'ui/site_routes_dialog.dart';
 import 'ui/startup_tile.dart';
 import 'ui/chain_editor.dart';
+import 'ui/cdn_dialog.dart';
+import 'ui/cfnext_dialog.dart';
 import 'ui/subscription_policy_page.dart';
 import 'ui/probe_book.dart';
 import 'ui/platform_check.dart';
@@ -102,6 +104,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _mihomo = TextEditingController();
   final _wintun = TextEditingController();
   final _nodeSearch = TextEditingController();
+  late final _cfPanels = PanelWorkspace(
+      (change) => _request(change == null ? 'GET' : 'POST', '/api/cfnext/panels', body: change),
+      (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}));
   int? _port;
   String? _token;
   bool _connected = false;
@@ -545,6 +550,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_cfPanels.closeWeb());
     _stateTimer?.cancel();
     _trafficTimer?.cancel();
     _pathTimer?.cancel();
@@ -1901,7 +1907,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 autofocus: true,
                 decoration: InputDecoration(
                   labelText: '订阅链接或节点链接 (必填)',
-                  hintText: 'https://... 或 vmess://, vless://, hysteria2://...',
+                  hintText: '订阅地址或节点链接，如 wg://（Throne WARP）、vless://',
                   prefixIcon: const Icon(Icons.link_rounded, size: 18),
                   suffixIcon: Platform.isAndroid
                       ? _ScanLinkButton(onScanned: (link) => urlController.text = link)
@@ -3332,7 +3338,7 @@ class _AddNodeDialogState extends State<_AddNodeDialog> {
                   decoration: InputDecoration(
                     labelText: '节点链接',
                     hintText:
-                        'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic://',
+                        'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic:// / wg://',
                     prefixIcon: const Icon(Icons.link_rounded, size: 18),
                     suffixIcon: Platform.isAndroid
                         ? _ScanLinkButton(onScanned: (link) {

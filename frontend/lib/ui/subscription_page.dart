@@ -136,7 +136,7 @@ extension _SubscriptionPage on _HomePageState {
               labelText: '订阅地址',
               hintText: _isMergedSubscription
                   ? '当前正在使用多订阅合并；输入新链接保存将切换为单源直连'
-                  : 'https://… 或多个链接用 | 分隔，或直接粘贴 hysteria2:// 等节点',
+                    : 'https://… 或多个链接用 | 分隔，也可粘贴 Throne 的 wg:// 节点链接',
               prefixIcon: const Icon(Icons.link_rounded, size: 18),
             ),
           ),

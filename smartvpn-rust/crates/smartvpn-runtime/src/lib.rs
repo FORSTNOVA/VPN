@@ -328,7 +328,7 @@ impl Runtime {
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
-                        Some("/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
+                        Some("/api/cfnext/optimize" | "/api/nodes/cdn" | "/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
                     )
                     && req
                         .headers()
@@ -454,6 +454,28 @@ fn prepare_probe<P: TunnelDataPlane>(
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "request exceeds 1 MiB");
     let args: Value = serde_json::from_slice(&bytes)?;
+    if req.url().split('?').next() == Some("/api/cfnext/optimize") {
+        #[cfg(feature = "smartvpn-engine")]
+        {
+            use smartvpn_engine_core::cdn::PanelProbe;
+            let task: PanelProbe = serde_json::from_value(args)?;
+            let node = node::parse(&task.uri, Some(PanelProbe::NAME))
+                .map_err(|_| anyhow::anyhow!("无法解析面板下发的节点"))?;
+            return Ok(Box::new(move || Ok(serde_json::to_vec(&task.probe().run_blocking(&[node])?)?)));
+        }
+        #[cfg(not(feature = "smartvpn-engine"))]
+        anyhow::bail!("CDN 优选需要原生内核");
+    }
+    if req.url().split('?').next() == Some("/api/nodes/cdn") {
+        #[cfg(feature = "smartvpn-engine")]
+        {
+            let probe: smartvpn_engine_core::cdn::Probe = serde_json::from_value(args)?;
+            let catalog = store.configs()?;
+            return Ok(Box::new(move || Ok(serde_json::to_vec(&probe.run_blocking(&catalog)?)?)));
+        }
+        #[cfg(not(feature = "smartvpn-engine"))]
+        anyhow::bail!("CDN 优选需要原生内核");
+    }
     if req.url().split('?').next() == Some("/api/nodes/warp") {
         #[cfg(feature = "smartvpn-engine")]
         {
@@ -470,7 +492,7 @@ fn prepare_probe<P: TunnelDataPlane>(
             return Ok(Box::new(move || {
                 let mut store = Store::background(&dir)?;
                 let summary = smartvpn_engine_core::warp::provision_blocking(existing, path, |prior, node| {
-                    store.save_warp(prior, node).map_err(std::io::Error::other)
+                    store.save_generated(prior, node).map_err(std::io::Error::other)
                 })?;
                 Ok(serde_json::to_vec(&summary)?)
             }));
@@ -1072,7 +1094,27 @@ fn route<P: TunnelDataPlane>(
             }
             json_reply(200, store.update(&patch)?)
         }
+        ("GET", "/api/cfnext/panels") => json_reply(200,json!({"panels":store.cfnext_panels()?})),
+        ("POST", "/api/cfnext/panels") => {
+            #[path = "../../../../shared/cfnext_panel.rs"]
+            mod cfnext_panel;
+            let edit: cfnext_panel::Edit = serde_json::from_value(data()?)?;
+            let address = edit.address().map_err(anyhow::Error::msg)?;
+            let sql = match edit.action {
+                cfnext_panel::Action::Add => "INSERT INTO cfnext_panels(address) VALUES (?) ON CONFLICT DO NOTHING",
+                cfnext_panel::Action::Remove => "DELETE FROM cfnext_panels WHERE address=?",
+            };
+            store.db.execute(sql,[address])?;
+            json_reply(200,json!({"panels":store.cfnext_panels()?}))
+        }
         ("GET", "/api/nodes") => json_reply(200, store.nodes()?),
+        #[cfg(feature = "smartvpn-engine")]
+        ("POST", "/api/nodes/cdn/save") => {
+            let save: smartvpn_engine_core::cdn::Save = serde_json::from_value(data()?)?;
+            let node = save.node(&store.configs()?)?;
+            store.save_generated(None, &node)?;
+            json_reply(200,json!({"name":node["name"]}))
+        }
         ("GET", "/api/nodes/manual") => json_reply(
             200,
             json!({"nodes":store.manual_nodes()?,"running":plane.status()?.connected}),

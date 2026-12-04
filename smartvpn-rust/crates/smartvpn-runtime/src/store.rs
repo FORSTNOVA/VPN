@@ -62,6 +62,8 @@ impl Store {
         )? {
             tx.execute("ALTER TABLE probe_results ADD COLUMN report TEXT", [])?;
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS cfnext_panels(address TEXT PRIMARY KEY)")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS warp_selections(name TEXT PRIMARY KEY, selection TEXT NOT NULL)")?;
         tx.execute_batch(crate::history::SCHEMA)?;
         tx.execute_batch(crate::monitor::SCHEMA)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS catalogs(id TEXT PRIMARY KEY,doc TEXT NOT NULL,updated INTEGER NOT NULL);
@@ -196,7 +198,12 @@ impl Store {
             .into_iter()
             .filter_map(|n| crate::subscriptions::validate_node(n).ok())
             .collect();
-        nodes.extend(self.active_catalog()?.proxies);
+        let mut subscribed = self.active_catalog()?.proxies;
+        #[cfg(feature = "smartvpn-engine")]
+        for node in subscribed.iter_mut().filter(|n| n["type"] == "warp") {
+            Self::apply_warp_selection(&self.db, node)?;
+        }
+        nodes.extend(subscribed);
         let mut names = std::collections::HashSet::new();
         ensure!(
             nodes
@@ -357,23 +364,50 @@ impl Store {
             json!({"nodes":nodes,"selectedNode":selected,"selectionMode":"manual","chain":chain,"chains":serde_json::from_str::<Value>(&profiles)?,"chainSessions":serde_json::from_str::<Value>(&sessions)?,"wsEarlyDataSupported":true,"chainBackups":serde_json::from_str::<Value>(&backups)?,"appGroupChains":serde_json::from_str::<Value>(&names)?}),
         )
     }
+    pub fn cfnext_panels(&self) -> Result<Vec<Value>> {
+        self.values("SELECT json_quote(address) FROM cfnext_panels ORDER BY rowid")
+    }
+
     pub fn manual_nodes(&self) -> Result<Vec<Value>> {
         self.values("SELECT json_object('name',name,'type',json_extract(config,'$.type'),'server',json_extract(config,'$.server'),'port',json_extract(config,'$.port'),'addedAt',added_at) FROM manual_nodes ORDER BY rowid")
     }
     #[cfg(feature = "smartvpn-engine")]
     pub fn warp_input(&self, request: &smartvpn_engine_core::warp::Request) -> Result<Option<Value>> {
-        let rows = self.values("SELECT config FROM manual_nodes WHERE json_extract(config,'$.type')='warp'")?;
+        let rows = self.configs()?;
         Ok(request.existing(&rows)?.cloned())
     }
 
     #[cfg(feature = "smartvpn-engine")]
-    pub fn save_warp(&mut self, prior: Option<&Value>, node: &Value) -> Result<()> {
+    fn apply_warp_selection(db: &Connection, node: &mut Value) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = db.query_row("SELECT selection FROM warp_selections WHERE name=?", [node["name"].as_str().unwrap()], |r| r.get(0)).optional()?;
+        if let Some(raw) = raw {
+            serde_json::from_str::<smartvpn_engine_core::warp::SubscriptionSelection>(&raw)?.apply(node);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "smartvpn-engine")]
+    pub fn save_generated(&mut self, prior: Option<&Value>, node: &Value) -> Result<()> {
         let name = node["name"].as_str().unwrap();
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Some(old) = prior {
-            ensure!(tx.execute("UPDATE manual_nodes SET config=? WHERE name=? AND config=?", params![node.to_string(), name, old.to_string()])? == 1, "WARP 节点已修改或删除");
+            use rusqlite::OptionalExtension;
+            let manual: Option<String> = tx.query_row("SELECT config FROM manual_nodes WHERE name=?", [name], |r| r.get(0)).optional()?;
+            if let Some(raw) = manual {
+                ensure!(crate::subscriptions::validate_node(serde_json::from_str(&raw)?)? == *old, "WARP 节点已修改");
+                tx.execute("UPDATE manual_nodes SET config=? WHERE name=?", params![node.to_string(), name])?;
+            } else {
+                let raw: String = tx.query_row("SELECT value FROM active_catalog,json_each(doc,'$.proxies') WHERE json_extract(value,'$.name')=?", [name], |r| r.get(0)).context("订阅 WARP 节点已删除")?;
+                let source = crate::subscriptions::validate_node(serde_json::from_str(&raw)?)?;
+                let mut current = source.clone();
+                Self::apply_warp_selection(&tx, &mut current)?;
+                ensure!(current == *old, "测速期间订阅节点已变化，请重新优选");
+                let selection = smartvpn_engine_core::warp::SubscriptionSelection::new(&source,node)?;
+                tx.execute("INSERT INTO warp_selections(name,selection) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET selection=excluded.selection",params![name,serde_json::to_string(&selection)?])?;
+            }
         } else {
-            ensure!(tx.execute("INSERT INTO manual_nodes(name,uri,config,added_at) SELECT ?1,'',?2,unixepoch() WHERE NOT EXISTS(SELECT 1 FROM active_catalog, json_each(active_catalog.doc,'$.proxies') WHERE json_extract(value,'$.name')=?1)", params![name,node.to_string()])? == 1, "WARP 节点名称冲突");
+            ensure!(tx.execute("INSERT INTO manual_nodes(name,uri,config,added_at) SELECT ?1,'',?2,unixepoch() WHERE NOT EXISTS(SELECT 1 FROM active_catalog, json_each(active_catalog.doc,'$.proxies') WHERE json_extract(value,'$.name')=?1)", params![name,node.to_string()])? == 1, "已存在同名节点");
         }
         tx.commit()?;
         Ok(())
@@ -498,7 +532,7 @@ mod tests {
         let original = json!({"name":"warp-fixture","type":"warp","server":"192.0.2.9","port":2408,
             "ip":"10.8.0.2","ipv6":"fd00::2","public-key":key,"private-key":key,"reserved-bits":[3,2,1],
             "warp-endpoints":["192.0.2.9:2408"],"udp":true});
-        store.save_warp(None, &original)?;
+        store.save_generated(None, &original)?;
         store.select("warp-fixture")?;
         store.add_node(&json!({"name":"entry","uri":"socks5://127.0.0.1:1080"}))?;
         let chain = json!({"original":"","name":"test","hops":["entry","warp-fixture"]});
@@ -506,8 +540,8 @@ mod tests {
         store.set_chain(&chain)?;
         let mut optimized = original.clone();
         optimized["port"] = json!(1701);
-        store.save_warp(Some(&original), &optimized)?;
-        assert!(store.save_warp(Some(&original), &original).is_err());
+        store.save_generated(Some(&original), &optimized)?;
+        assert!(store.save_generated(Some(&original), &original).is_err());
         drop(store);
         let store = Store::open(dir.path())?;
         let request = serde_json::from_value(json!({"action":"optimize","name":"warp-fixture"}))?;
@@ -515,6 +549,38 @@ mod tests {
         let public = store.nodes()?;
         assert_eq!(public["chain"]["hops"], chain["hops"]);
         assert!(!public.to_string().contains(key));
+        Ok(())
+    }
+
+    #[cfg(feature = "smartvpn-engine")]
+    #[test]
+    fn subscribed_warp_selection_survives_reload_and_rejects_changed_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let mut base = json!({"name":"sub-warp","type":"warp","server":"192.0.2.9","port":2408,
+            "ip":"10.8.0.2","ipv6":"fd00::2","public-key":key,"private-key":key,"reserved-bits":[0,0,0]});
+        let publish = |store: &Store, base: &Value| -> Result<()> {
+            store.db.execute("INSERT OR REPLACE INTO active_catalog(singleton,doc) VALUES(1,?)",
+                [json!({"proxies":[base],"rules":[]}).to_string()])?;
+            Ok(())
+        };
+        publish(&store,&base)?;
+        let request = serde_json::from_value(json!({"action":"optimize","name":"sub-warp"}))?;
+        let original = store.warp_input(&request)?.unwrap();
+        let mut winner = original.clone();
+        winner["server"] = json!("162.159.192.42");
+        winner["warp-rankings"] = json!({"direct":{"label":"直连","entries":[]}});
+        store.save_generated(Some(&original),&winner)?;
+        drop(store);
+        let mut store = Store::open(dir.path())?;
+        publish(&store,&base)?;
+        assert_eq!(store.warp_input(&request)?,Some(winner.clone()));
+        assert!(store.manual_nodes()?.is_empty());
+        base["ip"] = json!("10.8.0.3");
+        publish(&store,&base)?;
+        assert!(store.save_generated(Some(&winner),&winner).is_err());
+        assert!(store.warp_input(&request)?.unwrap()["warp-rankings"].is_null());
         Ok(())
     }
 

@@ -66,6 +66,19 @@ class MainActivity : FlutterActivity() {
                             result.error("no_browser", "没有找到可以打开 GitHub 的应用", null)
                         }
                     }
+                    "openCfPanel" -> {
+                        val url = android.net.Uri.parse(call.arguments as String)
+                        if (url.scheme != "http" || url.host != "127.0.0.1" || url.port !in 1..65535 ||
+                            url.path != "/" || url.userInfo != null || url.query != null ||
+                            url.fragment?.matches(Regex("[A-Za-z0-9_-]{43}=")) != true) {
+                            result.error("invalid_url", "无效的本机面板地址", null)
+                        } else try {
+                            startActivity(Intent(Intent.ACTION_VIEW, url))
+                            result.success(null)
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            result.error("no_browser", "没有可用的浏览器", null)
+                        }
+                    }
                     "disconnect" -> {
                         SmartVpnService.stop(this)
                         result.success(null)

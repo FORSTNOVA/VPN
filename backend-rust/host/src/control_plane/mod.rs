@@ -1,3 +1,5 @@
+#[path = "../../../../shared/cfnext_panel.rs"]
+mod cfnext_panel;
 mod checks;
 #[path = "../../../../shared/node_ip.rs"]
 mod node_ip;
@@ -304,7 +306,66 @@ impl ControlPlane {
                 self.handle_nodes_fetch().await
             }
             (Method::PUT, "/api/nodes/select") => self.handle_select_node(&body).await,
+            (Method::GET, "/api/cfnext/panels") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK,json!({"panels":st.persisted.cfnext_panels}))
+            }
+            (Method::POST, "/api/cfnext/panels") => {
+                let edit: cfnext_panel::Edit = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+                };
+                let address = match edit.address() {Ok(v) => v,Err(e) => return text_resp(StatusCode::BAD_REQUEST,e)};
+                let mut st = self.state.lock().await;
+                let prior = st.persisted.cfnext_panels.clone();
+                match edit.action {
+                    cfnext_panel::Action::Add => {
+                        if !prior.contains(&address) { st.persisted.cfnext_panels.push(address); }
+                    }
+                    cfnext_panel::Action::Remove => st.persisted.cfnext_panels.retain(|p|p!=&address),
+                }
+                if let Err(e) = st.save() {
+                    st.persisted.cfnext_panels = prior;
+                    return text_resp(StatusCode::INTERNAL_SERVER_ERROR,&e);
+                }
+                json_resp(StatusCode::OK,json!({"panels":st.persisted.cfnext_panels}))
+            }
             (Method::POST, "/api/nodes/warp") => self.handle_warp(&body).await,
+            (Method::POST, "/api/nodes/cdn") => {
+                let probe: smartvpn_engine::cdn::Probe = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let catalog = self.state.lock().await.all_proxy_values();
+                match probe.run(&catalog).await {
+                    Ok(v) => json_resp(StatusCode::OK,v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/cfnext/optimize") => {
+                use smartvpn_engine::cdn::PanelProbe;
+                let task: PanelProbe = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let node = match node_uri::parse(&task.uri, Some(PanelProbe::NAME)) {
+                    Ok(v) => v, Err(_) => return text_resp(StatusCode::BAD_REQUEST, "无法解析面板下发的节点"),
+                };
+                match task.probe().run(&[node]).await {
+                    Ok(v) => json_resp(StatusCode::OK, v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/nodes/cdn/save") => {
+                let save: smartvpn_engine::cdn::Save = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let mut st = self.state.lock().await;
+                match save.node(&st.all_proxy_values()).and_then(|node| {
+                    Self::save_generated(&mut st,None,&node)?;
+                    Ok(json!({"name":node["name"]}))
+                }) {
+                    Ok(v) => json_resp(StatusCode::OK,v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+                }
+            }
             (Method::POST, "/api/nodes/manual") => self.handle_add_manual_node(&body).await,
             (Method::DELETE, "/api/nodes/manual") => self.handle_delete_manual_node(&query).await,
             (Method::PUT, "/api/nodes/chain") => self.handle_set_chain(&body).await,
@@ -694,7 +755,7 @@ impl ControlPlane {
         };
         let (prior, underlay) = {
             let st = self.state.lock().await;
-            let nodes: Vec<_> = st.persisted.manual_nodes.iter().filter(|n| n.proxy["type"] == "warp").map(|n| n.proxy.clone()).collect();
+            let nodes = st.all_proxy_values();
             let prior = match request.existing(&nodes) {
                 Ok(Some(_)) if st.connected && !request.via_current() => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
                 Ok(v) => v.cloned(), Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
@@ -710,15 +771,33 @@ impl ControlPlane {
             } else { None };
             (prior, underlay)
         };
-        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move { self.save_warp(old.as_ref(), &node).await }).await {
+        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move {
+            let mut st = self.state.lock().await;
+            Self::save_generated(&mut st, old.as_ref(), &node)
+        }).await {
             Ok(summary) => json_resp(StatusCode::OK,summary),
             Err(e) => text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
         }
     }
 
-    async fn save_warp(&self, prior: Option<&Value>, node:&Value) -> std::io::Result<()> {
-        let mut st = self.state.lock().await;
+    fn save_generated(st: &mut state::RuntimeState, prior: Option<&Value>, node:&Value) -> std::io::Result<()> {
         let name = node["name"].as_str().unwrap().to_owned();
+        if let Some((old, source)) = prior.and_then(|old| st.persisted.merged_proxies.iter()
+            .find(|p| p["name"] == name).map(|source| (old, source))) {
+            let mut current = source.clone();
+            if let Some(selection) = st.persisted.warp_selections.get(&name) {
+                selection.apply(&mut current);
+            }
+            if current != *old { return Err(std::io::Error::other("测速期间订阅节点已变化，请重新优选")); }
+            let selection = smartvpn_engine::warp::SubscriptionSelection::new(source, node)?;
+            let previous = st.persisted.warp_selections.clone();
+            st.persisted.warp_selections.insert(name, selection);
+            if let Err(e) = st.save() {
+                st.persisted.warp_selections = previous;
+                return Err(std::io::Error::other(e));
+            }
+            return Ok(());
+        }
         let previous = st.persisted.manual_nodes.clone();
         if let Some(old) = prior {
             let entry = st.persisted.manual_nodes.iter_mut().find(|m| &m.proxy == old)
@@ -726,7 +805,7 @@ impl ControlPlane {
             entry.proxy = node.clone();
         } else {
             if st.all_proxy_values().iter().any(|p| p["name"] == name) {
-                return Err(std::io::Error::other("WARP 节点名称冲突"));
+                return Err(std::io::Error::other("已存在同名节点"));
             }
             st.persisted.manual_nodes.push(ManualNode { name, uri: String::new(), proxy: node.clone() });
         }

@@ -108,36 +108,56 @@ impl Stage {
     }
 
     async fn candidate(&self, catalog: &[Value], name: &str) -> io::Result<Sample> {
-        let mut path = Vec::new();
-        let mut previous = None;
-        for node in self
-            .prefix
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once(name))
-        {
-            let mut proxy = catalog
-                .iter()
-                .find(|p| p["name"] == node)
-                .cloned()
-                .ok_or_else(|| io::Error::other(format!("找不到节点：{node}")))?;
-            let fields = proxy.as_object_mut().unwrap();
-            fields.remove("dialer-proxy");
-            if let Some(parent) = previous {
-                fields.insert("dialer-proxy".into(), json!(parent));
-            }
-            if let Some(mode) = self.sessions.get(node) {
-                fields.insert("smartvpn-session".into(), json!(mode));
-            }
-            path.push(proxy);
-            previous = Some(node);
-        }
-        let config = json!({"proxies":path,"rules":[],"proxy-groups":[],"mixed-port":0});
-        let router = build_router_from_clash_yaml(&config.to_string(), None)?.router;
-        let dialer = router
-            .outbounds
-            .get(name)
-            .ok_or_else(|| io::Error::other(format!("无法构建到 {name} 的代理路径")))?;
-        dialer.trace_handshake().await
+        explicit_path(resolve_path(catalog, &self.prefix, name)?, &self.sessions)?
+            .trace_handshake()
+            .await
     }
+}
+
+pub(crate) fn resolve_path(
+    catalog: &[Value],
+    prefix: &[String],
+    name: &str,
+) -> io::Result<Vec<Value>> {
+    prefix
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(name))
+        .map(|n| {
+            catalog
+                .iter()
+                .find(|p| p["name"] == n)
+                .cloned()
+                .ok_or_else(|| io::Error::other(format!("找不到节点：{n}")))
+        })
+        .collect()
+}
+
+pub(crate) fn explicit_path(
+    nodes: Vec<Value>,
+    sessions: &HashMap<String, String>,
+) -> io::Result<std::sync::Arc<dyn OutboundDialer>> {
+    let mut path = Vec::new();
+    let mut previous = None;
+    for mut proxy in nodes {
+        let node = proxy["name"].as_str().unwrap().to_owned();
+        let fields = proxy.as_object_mut().unwrap();
+        fields.remove("dialer-proxy");
+        if let Some(parent) = previous {
+            fields.insert("dialer-proxy".into(), json!(parent));
+        }
+        if let Some(mode) = sessions.get(&node) {
+            fields.insert("smartvpn-session".into(), json!(mode));
+        }
+        path.push(proxy);
+        previous = Some(node);
+    }
+    let config = json!({"proxies":path,"rules":[],"proxy-groups":[],"mixed-port":0});
+    let router = build_router_from_clash_yaml(&config.to_string(), None)?.router;
+    let name = previous.ok_or_else(|| io::Error::other("代理路径为空"))?;
+    router
+        .outbounds
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| io::Error::other(format!("无法构建到 {name} 的代理路径")))
 }

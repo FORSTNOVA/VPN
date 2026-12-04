@@ -100,6 +100,7 @@ extension _NodesPage on _HomePageState {
                           icon: const Icon(Icons.cloud_outlined, size: 16),
                           label: const Text('生成 WARP 节点'),
                         ),
+                      OutlinedButton(onPressed: _openCfPanels, child: const Text('CFNext 面板')),
                       const Text('选择模式', style: Tokens.hint),
                       if (!_chainEnabled) ...[
                         _ModeChip(
@@ -214,6 +215,7 @@ extension _NodesPage on _HomePageState {
                 (_connected ? '刷新' : '获取节点', !_busy),
                 ('添加节点', !_busy),
                 ('生成 WARP 节点', !_busy),
+                ('CFNext 面板', true),
                 if (!_chainEnabled) ...[('自动选择', !_busy), ('故障转移', !_busy)]
               ])
                 ListTile(
@@ -224,6 +226,9 @@ extension _NodesPage on _HomePageState {
             ])));
     if (!mounted || action == null) return;
     switch (action) {
+      case 'CFNext 面板':
+        await _openCfPanels();
+        break;
       case '订阅分组与分流':
         await _openPolicy();
         break;
@@ -419,8 +424,10 @@ extension _NodesPage on _HomePageState {
       final e = entries[i];
       final country = e['exitCountry'] as String?;
       final region = country == null ? '地区待测' : warpCountryLabel(country);
+      final speed = e['downloadMbps'] as num?;
+      final download = speed == null ? '下载未测' : '下载 ${speed.toStringAsFixed(2)} Mbps';
       rows.add('${i + 1}. 【$region】${e['endpoint']}  ·  TCP + UDP ${e['successes']}/2\n'
-          '冷 ${e['coldMs']} ms  ·  热 ${e['warmMs']} ms  ·  UDP ${e['udpMs']} ms');
+          '冷 ${e['coldMs']} ms  ·  热 ${e['warmMs']} ms  ·  UDP ${e['udpMs']} ms\n$download');
     }
     return rows.join('\n');
   }
@@ -432,11 +439,12 @@ extension _NodesPage on _HomePageState {
     final accepted = await showDialog<bool>(
       context: context,
       builder: (dialog) => StatefulBuilder(builder: (_, setDialogState) => AlertDialog(
-        title: Text(generating ? '生成 Cloudflare WARP 节点' : '重新优选 WARP 入口'),
+        title: Text(generating ? '生成 Cloudflare WARP 节点' : 'WARP IP 优选 · ${node!.name}'),
         content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
           SelectableText(generating
             ? 'SmartVPN 会向 Cloudflare 注册设备公钥，并通过实际隧道测试入口。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'
             : '使用「${node!.displayName}」已有的密钥测试入口，按前置路径保存最多三个 TCP 和 UDP 双验证通过的入口，连接时使用对应路径的第一名。'),
+          const Text('测试节点已有入口，并从 WARP 的两个 IPv4 网段各抽取 2 个新 IP。按成功次数和延迟选出最多 4 个入口，再通过各自的 WARP 隧道下载 2 MiB 排名。'),
           if (node != null && node.warpRankings.isNotEmpty)
             ExpansionTile(title: const Text('已保存的入口排名'), children: [
               for (final ranking in node.warpRankings.values)
@@ -478,7 +486,11 @@ extension _NodesPage on _HomePageState {
                   ? const LinearProgressIndicator()
                   : snapshot.hasError
                       ? SelectableText(snapshot.error.toString())
-                      : SelectableText(_warpRankingText(result!['ranking'] as Map<String, dynamic>))),
+                      : SelectableText([
+                          _warpRankingText(result!['ranking'] as Map<String, dynamic>),
+                          for (final error in result['downloadErrors'] as List)
+                            '下载测速失败　$error',
+                        ].join('\n'))),
               actions: [if (done) TextButton(
                 onPressed: () => Navigator.pop(dialog, !snapshot.hasError), child: const Text('关闭'))],
             ),
@@ -494,6 +506,17 @@ extension _NodesPage on _HomePageState {
     }
   }
 
+  Future<void> _openCfPanels() => showDialog<void>(
+    context: context, barrierDismissible: false, builder: (_) => CfNextDialog(workspace: _cfPanels));
+
+  Future<void> _openCdn(ProxyNode node) {
+    final index = _chainEnabled ? _chainHops.indexOf(node.name) : -1;
+    return showDialog<void>(context: context, barrierDismissible: false, builder: (_) => CdnDialog(
+      name: node.name, prefix: index > 0 ? _chainHops.take(index).toList() : const [],
+      sessions: _chainSessions?[_chainName] ?? const {}, panels: _cfPanels,
+      post: (route, body) => _request('POST', route, body: body), onSaved: _loadNodes));
+  }
+
   Widget _nodeRow(ProxyNode node) {
     final health = _nodeHealth[node.name];
     final region = _regionByName[node.name];
@@ -506,10 +529,13 @@ extension _NodesPage on _HomePageState {
     final measurements = Wrap(children: [
       PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
       PathSpeedButton(book: _speeds, hops: [node.name]),
-      if (node.manual && node.type.toLowerCase() == 'warp')
+      if (node.network == 'ws' && (node.tls || node.type == 'trojan') &&
+          const {'vless', 'vmess', 'trojan'}.contains(node.type))
+        TextButton(onPressed: _busy ? null : () => _openCdn(node), child: const Text('CDN 入口优选')),
+      if (node.type.toLowerCase() == 'warp')
         TextButton(
           onPressed: _busy ? null : () => _showWarp(node),
-          child: const Text('重新优选入口'),
+          child: const Text('WARP IP 优选'),
         ),
       PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
       TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
