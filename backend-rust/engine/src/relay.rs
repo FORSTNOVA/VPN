@@ -6,6 +6,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+const BUFFER_SIZE: usize = 64 * 1024;
+
 #[derive(Default)]
 struct Wait {
     since: Option<Instant>,
@@ -114,7 +116,7 @@ pub(crate) async fn copy<C: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + Async
     up: &mut U,
 ) -> io::Result<()> {
     if std::env::var_os("SMARTVPN_RELAY_TRACE").is_none() {
-        tokio::io::copy_bidirectional(client, up).await?;
+        tokio::io::copy_bidirectional_with_sizes(client, up, BUFFER_SIZE, BUFFER_SIZE).await?;
         return Ok(());
     }
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,7 +126,7 @@ pub(crate) async fn copy<C: AsyncRead + AsyncWrite + Unpin, U: AsyncRead + Async
         Timed::new(up, "upstream", id),
         Timed::new(client, "client", id),
     );
-    tokio::io::copy_bidirectional(&mut client, &mut upstream)
+    tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, BUFFER_SIZE, BUFFER_SIZE)
         .await
         .map(|_| ())
 }

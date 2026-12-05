@@ -233,12 +233,6 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
         protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
         #[cfg(windows)]
         if !addr.ip().is_loopback() { bind_windows_egress(&socket, addr.ip())?; }
-        #[cfg(windows)]
-        if !addr.ip().is_loopback() && socket.recv_buffer_size()? < 1024 * 1024 {
-            // Provision the receive buffer before SYN so Windows can advertise
-            // a scaled receive window on higher bandwidth-delay paths.
-            socket.set_recv_buffer_size(1024 * 1024)?;
-        }
         socket.set_nonblocking(true)?;
         match TcpSocket::from_std_stream(socket.into())
             .connect(addr)

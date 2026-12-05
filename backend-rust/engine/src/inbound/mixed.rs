@@ -196,6 +196,47 @@ pub(crate) async fn sniff(
     client: &mut (impl tokio::io::AsyncRead + Unpin),
     data: &mut Vec<u8>,
 ) -> io::Result<Option<String>> {
+    sniff_prefix(client, data, false).await
+}
+
+// The four-byte handshake header itself may span multiple TLS records.
+fn partial_client_hello(mut records: &[u8]) -> bool {
+    let mut header = [0; 4];
+    let mut seen = 0;
+    while !records.is_empty() {
+        if records[0] != 22 || records.get(1).is_some_and(|&major| major != 3) {
+            return false;
+        }
+        if records.len() < 5 {
+            return true;
+        }
+        let len = u16::from_be_bytes([records[3], records[4]]) as usize;
+        let payload = &records[5..];
+        let available = len.min(payload.len());
+        let take = header.len().saturating_sub(seen).min(available);
+        if take > 0 {
+            header[seen..seen + take].copy_from_slice(&payload[..take]);
+        }
+        seen += available;
+        if seen > 0 && header[0] != 1 {
+            return false;
+        }
+        if available < len {
+            return true;
+        }
+        if seen >= 4 + u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize {
+            return false;
+        }
+        records = &payload[len..];
+    }
+    true
+}
+
+async fn sniff_prefix(
+    client: &mut (impl tokio::io::AsyncRead + Unpin),
+    data: &mut Vec<u8>,
+    early: bool,
+) -> io::Result<Option<String>> {
     let read = async {
         let mut buf = [0; 2048];
         loop {
@@ -209,6 +250,20 @@ pub(crate) async fn sniff(
             {
                 return Ok(None);
             }
+            if early {
+                let partial = if data[0] == 22 {
+                    partial_client_hello(data)
+                } else {
+                    let mut headers = [httparse::EMPTY_HEADER; 128];
+                    matches!(
+                        httparse::Request::new(&mut headers).parse(data),
+                        Ok(httparse::Status::Partial)
+                    )
+                };
+                if !partial {
+                    return Ok(None);
+                }
+            }
             let n = client.read(&mut buf).await?;
             if n == 0 {
                 return Ok(None);
@@ -221,7 +276,22 @@ pub(crate) async fn sniff(
         Err(_) => Ok(None),
     }
 }
+
+async fn sniff_early(client: &mut TcpStream, data: &mut Vec<u8>) -> io::Result<Option<String>> {
+    if data.is_empty() {
+        let mut buf = [0; 2048];
+        match client.try_read(&mut buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    sniff_prefix(client, data, true).await
+}
+
 async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::Result<()> {
+    let _ = client.set_nodelay(true);
     let first = client.read_u8().await?;
     let mut req = if first == 5 {
         socks(&mut client).await?
@@ -243,7 +313,7 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
                 .as_ref()
                 .is_some_and(|p| p.is_fake_ip(a.ip()))
         {
-            req.host = sniff(&mut client, &mut req.prefix).await?;
+            req.host = sniff_early(&mut client, &mut req.prefix).await?;
         }
     }
     let result = router
@@ -305,4 +375,45 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
     upstream.flush().await?;
     crate::relay::copy(&mut client, &mut upstream).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn early_sniff_only_waits_for_incomplete_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut client, _) = listener.accept().await.unwrap();
+        for prefix in [
+            b"".as_slice(),
+            b"\0binary",
+            b"GET / HTTP/1.0\r\n\r\n",
+            &[22, 3, 3, 0, 2, 1, 0, 22, 3, 3, 0, 2, 0, 0],
+        ] {
+            let mut data = prefix.to_vec();
+            assert_eq!(
+                sniff_early(&mut client, &mut data)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap(),
+                None
+            );
+            assert_eq!(data, prefix);
+        }
+        let mut data = b"GET / HTTP/1.1\r\nHo".to_vec();
+        peer.write_all(b"st: early.test\r\n\r\n").await.unwrap();
+        assert_eq!(
+            sniff_early(&mut client, &mut data)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("early.test")
+        );
+        assert_eq!(data, b"GET / HTTP/1.1\r\nHost: early.test\r\n\r\n");
+    }
 }

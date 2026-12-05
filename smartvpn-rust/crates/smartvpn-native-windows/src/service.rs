@@ -393,6 +393,13 @@ impl TunnelDataPlane for Windows {
             smartvpn_engine::dialer::set_windows_egress(physical);
             Some(dev)
         } else {
+            if let Ok(raw) = std::env::var("SMARTVPN_WINDOWS_EGRESS_INDEX") {
+                let physical = raw
+                    .trim()
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid SMARTVPN_WINDOWS_EGRESS_INDEX: {raw}"))?;
+                smartvpn_engine::dialer::set_windows_egress(physical);
+            }
             None
         };
         let traffic_router = router.clone();

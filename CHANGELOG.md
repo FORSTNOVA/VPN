@@ -1,5 +1,12 @@
 # 更新记录
 
+## v0.5.4-dev.33 · Windows x64 / Android ARM64
+
+- 优化纯 Rust 内核热路径：双向转发改用 64 KiB 缓冲，消除 Mixed 入站 SOCKS5 / HTTP CONNECT 裸 IP 建连的 100 ms 嗅探空等并启用 `TCP_NODELAY`，`smartvpn-engine` 开启 `opt-level = 3`。
+- 优化 Windows 网络与进程归属：移除限制系统 TCP 接收窗口自动调优的固定 `SO_RCVBUF` 设定，大幅提升公网单流与多流下载吞吐；每线程复用 Windows 查表缓冲并增加 PID 路径短 TTL 缓存。
+- 优化协议层性能：AnyTLS v2 新增 LIFO 空闲会话池（30 秒 TTL）与读帧缓冲复用；Shadowsocks AEAD 缓存已初始化的加密器实例并消除读写每块堆分配。
+- 平台可用性检测扩展至 14 个主流平台：在原有 7 个平台基础上新增 TikTok、Spotify、Amazon Prime Video、Max (HBO)、巴哈姆特动画疯、Bilibili 港澳台与 AbemaTV（双端共享引擎同步生效）。
+
 ## v0.5.4-dev.32 · Windows x64 / Android ARM64
 
 - CFNext「仅自定义入口」订阅只下发已保存的优选入口。应用会核对实际下发的地址与面板配置。

@@ -38,3 +38,6 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.smartvpn-engine]
+opt-level = 3

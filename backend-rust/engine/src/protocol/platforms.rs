@@ -24,11 +24,34 @@ enum Platform {
     Gemini,
     DisneyPlus,
     OpenAiApi,
+    TikTok,
+    Spotify,
+    PrimeVideo,
+    HboMax,
+    Bahamut,
+    BilibiliHktw,
+    AbemaTv,
 }
-use Platform::{ChatGpt, Claude, DisneyPlus, Gemini, Netflix, OpenAiApi, YouTube};
+use Platform::{
+    AbemaTv, Bahamut, BilibiliHktw, ChatGpt, Claude, DisneyPlus, Gemini, HboMax, Netflix,
+    OpenAiApi, PrimeVideo, Spotify, TikTok, YouTube,
+};
 
-const PLATFORMS: [Platform; 7] = [
-    ChatGpt, Netflix, YouTube, Claude, Gemini, DisneyPlus, OpenAiApi,
+const PLATFORMS: [Platform; 14] = [
+    ChatGpt,
+    Netflix,
+    YouTube,
+    Claude,
+    Gemini,
+    DisneyPlus,
+    OpenAiApi,
+    TikTok,
+    Spotify,
+    PrimeVideo,
+    HboMax,
+    Bahamut,
+    BilibiliHktw,
+    AbemaTv,
 ];
 
 impl Platform {
@@ -41,6 +64,21 @@ impl Platform {
             Gemini => ("Gemini", "gemini.google.com", "/app"),
             DisneyPlus => ("Disney+", "www.disneyplus.com", "/"),
             OpenAiApi => ("OpenAI API", "api.openai.com", "/v1/models"),
+            TikTok => ("TikTok", "www.tiktok.com", "/"),
+            Spotify => ("Spotify", "open.spotify.com", "/"),
+            PrimeVideo => ("Amazon Prime Video", "www.primevideo.com", "/"),
+            HboMax => ("Max (HBO)", "www.hbomax.com", "/"),
+            Bahamut => (
+                "巴哈姆特动画疯",
+                "ani.gamer.com.tw",
+                "/ajax/token.php?adID=89422&sn=14667",
+            ),
+            BilibiliHktw => (
+                "Bilibili 港澳台",
+                "api.bilibili.com",
+                "/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi",
+            ),
+            AbemaTv => ("AbemaTV", "api.abema.io", "/v1/ip/check?device=android"),
         }
     }
 }
@@ -67,6 +105,22 @@ fn youtube_context(html: &str) -> Option<Value> {
         .into_iter::<Value>()
         .next()?
         .ok()
+}
+
+fn json_string_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":\"");
+    let (_, tail) = text.split_once(&needle)?;
+    let (val, _) = tail.split_once('"')?;
+    Some(val)
+}
+
+fn valid_region(s: &str) -> Option<String> {
+    let up = s.trim().to_ascii_uppercase();
+    if up.len() == 2 && up.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(up)
+    } else {
+        None
+    }
 }
 
 // Examine stand-alone headings and notices. A restriction string in a bundled
@@ -96,7 +150,28 @@ fn page_region_notice(platform: Platform, mut html: &str) -> bool {
             "disney+ isn't available in your region",
             "disney+ is not available in your country",
         ],
-        ChatGpt | OpenAiApi => return false,
+        TikTok => &[
+            "tiktok isn't available in your region",
+            "tiktok is not available in your region",
+            "tiktok is not available in your country",
+        ],
+        Spotify => &[
+            "spotify is currently not available in your country",
+            "spotify is not available in your country",
+        ],
+        PrimeVideo => &[
+            "prime video isn't available in your location",
+            "prime video is not available in your country",
+            "service area restriction",
+        ],
+        HboMax => &[
+            "hbo max is not available in your region",
+            "hbo max isn't available in your region",
+            "max is not available in your region",
+            "max isn't available in your region",
+            "not available in your region yet",
+        ],
+        ChatGpt | OpenAiApi | Bahamut | BilibiliHktw | AbemaTv => return false,
     };
     while let Some((_, after)) = html.split_once('<') {
         if after.starts_with("!--") {
@@ -167,6 +242,25 @@ fn classify(
                 return outcome("auth_required","HTTP 401，OpenAI 的 /v1/models 返回缺少 Bearer 认证。接口可达，模型调用未验证。");
             }
         }
+    }
+    if matches!(platform, AbemaTv) && code == 403 {
+        if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+            if payload["message"] == "anonymous_ip" {
+                return outcome(
+                    "region_blocked",
+                    "HTTP 403，AbemaTV 判定当前出口为代理或机房 IP（anonymous_ip）。",
+                );
+            }
+        }
+    }
+    if matches!(platform, Bahamut)
+        && code == 403
+        && (raw.contains("巴哈姆特") || raw.contains("系統異常回報"))
+    {
+        return outcome(
+            "region_blocked",
+            "HTTP 403，巴哈姆特动画疯拒绝当前出口访问（非台湾原生或触发风控）。",
+        );
     }
     if matches!(code, 200 | 403 | 451) && page_region_notice(platform, &html) {
         return outcome(
@@ -267,6 +361,152 @@ fn classify(
                 "HTTP 200，响应中未识别到完整的 YouTube 网页客户端配置。",
             )
         }
+        TikTok
+            if html.contains("<title>tiktok")
+                || html.contains("property=\"og:site_name\" content=\"tiktok\"") =>
+        {
+            let mut row = outcome(
+                "reachable",
+                "HTTP 200，已识别 TikTok 官方网页。账号登录和视频播放未验证。",
+            );
+            if let Some(region) = raw
+                .split_once("\"webapp.app-context\"")
+                .and_then(|(_, tail)| json_string_field(tail, "region"))
+                .and_then(valid_region)
+            {
+                row["region"] = json!(region);
+                row["detail"] = json!("HTTP 200，已识别 TikTok 网页并读取客户端 region 字段。账号登录和视频播放未验证。");
+            }
+            row
+        }
+        TikTok
+            if html.contains("tiktok_web_login_static") || html.contains("_wafchallengeid") =>
+        {
+            outcome(
+                "challenge",
+                "HTTP 200，TikTok 返回了网页风控验证脚本，需浏览器环境进一步确认。",
+            )
+        }
+        Spotify
+            if html.contains("<title>spotify")
+                || html.contains("property=\"og:site_name\" content=\"spotify\"") =>
+        {
+            outcome(
+                "reachable",
+                "HTTP 200，已识别 Spotify 官方网页播放器。账号注册与播放未验证。",
+            )
+        }
+        PrimeVideo
+            if html.contains("<title>prime video")
+                || html.contains("<title>welcome to prime video")
+                || html.contains("property=\"og:site_name\" content=\"prime video\"") =>
+        {
+            let mut row = outcome(
+                "reachable",
+                "HTTP 200，已识别 Amazon Prime Video 官方首页。订阅片库和播放未验证。",
+            );
+            if let Some(region) = json_string_field(&raw, "currentTerritory").and_then(valid_region)
+            {
+                row["region"] = json!(region);
+                row["detail"] = json!("HTTP 200，已识别 Prime Video 首页并读取 currentTerritory 地区字段。订阅和播放未验证。");
+            }
+            row
+        }
+        HboMax
+            if (html.contains("property=\"og:site_name\" content=\"hbo max\"")
+                || html.contains("property=\"og:site_name\" content=\"max\""))
+                && (html.contains("property=\"og:url\" content=\"https://www.hbomax.com")
+                    || html.contains("property=\"og:url\" content=\"https://www.max.com")) =>
+        {
+            outcome(
+                "reachable",
+                "HTTP 200，已识别 Max (HBO) 官方流媒体首页。订阅和实际播放未验证。",
+            )
+        }
+        Bahamut => {
+            if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+                if payload.get("animeSn").is_some() && payload.get("error").is_none() {
+                    let mut row = outcome(
+                        "reachable",
+                        "HTTP 200，巴哈姆特动画疯接口返回有效片目令牌（台湾地区可用）。",
+                    );
+                    row["region"] = json!("TW");
+                    return row;
+                }
+                if let Some(err) = payload.get("error") {
+                    let msg = err["message"].as_str().unwrap_or("");
+                    if err["code"] == 1007 {
+                        let mut row = outcome(
+                            "reachable",
+                            "HTTP 200，巴哈姆特动画疯通过台湾地区校验（匿名探测返回 code 1007 装置验证提示）。",
+                        );
+                        row["region"] = json!("TW");
+                        return row;
+                    }
+                    if err["code"] == 1001
+                        || msg.contains("台灣")
+                        || msg.contains("地區")
+                        || msg.contains("地区")
+                    {
+                        return outcome(
+                            "region_blocked",
+                            "HTTP 200，巴哈姆特动画疯明确提示仅限台湾地区使用。",
+                        );
+                    }
+                }
+            }
+            outcome(
+                "unknown",
+                "HTTP 200，巴哈姆特动画疯接口未返回可判定的令牌或地区错误。",
+            )
+        }
+        BilibiliHktw => {
+            if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+                match payload["code"].as_i64() {
+                    Some(0) => {
+                        return outcome(
+                            "reachable",
+                            "HTTP 200，Bilibili 港澳台番剧接口返回 code 0（地区解锁）。",
+                        );
+                    }
+                    Some(-10403) => {
+                        return outcome(
+                            "region_blocked",
+                            "HTTP 200，Bilibili 港澳台番剧接口返回 code -10403（当前地区不可观看）。",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            outcome(
+                "unknown",
+                "HTTP 200，Bilibili 港澳台接口未返回预期的状态码。",
+            )
+        }
+        AbemaTv => {
+            if let Ok(payload) = serde_json::from_slice::<Value>(body) {
+                if let Some(region) = payload["isoCountryCode"].as_str().and_then(valid_region) {
+                    if region == "JP" {
+                        let mut row = outcome(
+                            "reachable",
+                            "HTTP 200，AbemaTV 地区接口确认当前出口为日本（JP）。",
+                        );
+                        row["region"] = json!("JP");
+                        return row;
+                    }
+                    let mut row = outcome(
+                        "region_blocked",
+                        format!("HTTP 200，AbemaTV 识别当前出口地区为 {region}（仅限日本 JP）。"),
+                    );
+                    row["region"] = json!(region);
+                    return row;
+                }
+            }
+            outcome(
+                "unknown",
+                "HTTP 200，AbemaTV 接口未返回 isoCountryCode 字段。",
+            )
+        }
         _ => outcome(
             "unknown",
             "HTTP 200，已读取的响应中未识别到预期的平台页面。",
@@ -310,7 +550,13 @@ fn redirect(platform: Platform, value: &str, code: u16) -> Redirect {
         DisneyPlus => {
             target_host == host && matches!(path, "/login" | "/login/" | "/identity/login")
         }
-        OpenAiApi => false,
+        OpenAiApi | Bahamut | BilibiliHktw | AbemaTv => false,
+        TikTok => target_host == host && (path == "/login" || path.starts_with("/login/")),
+        Spotify => target_host == "accounts.spotify.com",
+        PrimeVideo => {
+            target_host == host && (path.starts_with("/auth/") || path.starts_with("/signin"))
+        }
+        HboMax => target_host == host && matches!(path, "/login" | "/login/" | "/signin"),
         YouTube | Gemini => {
             target_host == "accounts.google.com"
                 && (path == "/ServiceLogin" || path.starts_with("/v3/signin/"))
@@ -320,6 +566,12 @@ fn redirect(platform: Platform, value: &str, code: u16) -> Redirect {
         return Redirect::Report(outcome(
             "login_required",
             format!("HTTP {code}，平台指向官方登录页。"),
+        ));
+    }
+    if matches!(platform, HboMax) && target_host == host && path.starts_with("/geo-availability") {
+        return Redirect::Report(outcome(
+            "region_blocked",
+            format!("HTTP {code}，Max (HBO) 重定向至地区不可用页面。"),
         ));
     }
     if (matches!(platform, YouTube) && target_host == "consent.youtube.com")
@@ -647,6 +899,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_streaming_platforms_classify_reachable_region_and_blocks() {
+        let tt = classify_body(
+            TikTok,
+            200,
+            r#"<title>TikTok - Make Your Day</title><script>{"webapp.app-context":{"language":"en","region":"JP"}}</script>"#,
+        );
+        assert_eq!(tt["status"], "reachable");
+        assert_eq!(tt["region"], "JP");
+
+        let sp = classify_body(Spotify, 200, "<title>Spotify - Web Player</title>");
+        assert_eq!(sp["status"], "reachable");
+
+        let pv = classify_body(
+            PrimeVideo,
+            200,
+            r#"<title>Prime Video: Watch movies</title><script>{"currentTerritory":"US"}</script>"#,
+        );
+        assert_eq!(pv["status"], "reachable");
+        assert_eq!(pv["region"], "US");
+
+        let max = classify_body(
+            HboMax,
+            200,
+            r#"<meta property="og:site_name" content="HBO Max"/><meta property="og:url" content="https://www.hbomax.com"/>"#,
+        );
+        assert_eq!(max["status"], "reachable");
+        assert!(matches!(
+            redirect(HboMax, "/geo-availability", 302),
+            Redirect::Report(r) if r["status"] == "region_blocked"
+        ));
+
+        let baha_ok = classify_body(Bahamut, 200, r#"{"animeSn":14667,"time":1}"#);
+        assert_eq!(baha_ok["status"], "reachable");
+        assert_eq!(baha_ok["region"], "TW");
+        assert_eq!(
+            classify_body(Bahamut, 403, "<title>巴哈姆特電玩資訊站 - 系統異常回報</title>")["status"],
+            "region_blocked"
+        );
+
+        assert_eq!(
+            classify_body(BilibiliHktw, 200, r#"{"code":0,"result":{}}"#)["status"],
+            "reachable"
+        );
+        assert_eq!(
+            classify_body(BilibiliHktw, 200, r#"{"code":-10403,"message":"抱歉您所在地区不可观看！"}"#)["status"],
+            "region_blocked"
+        );
+
+        let abema_jp = classify_body(AbemaTv, 200, r#"{"isoCountryCode":"JP"}"#);
+        assert_eq!(abema_jp["status"], "reachable");
+        assert_eq!(abema_jp["region"], "JP");
+        let abema_us = classify_body(AbemaTv, 200, r#"{"isoCountryCode":"US"}"#);
+        assert_eq!(abema_us["status"], "region_blocked");
+        assert_eq!(abema_us["region"], "US");
+        assert_eq!(
+            classify_body(AbemaTv, 403, r#"{"message":"anonymous_ip"}"#)["status"],
+            "region_blocked"
+        );
+    }
+
     #[tokio::test]
     async fn all_probes_use_selected_dialer_and_keep_failures_separate() {
         struct Closed(Mutex<Vec<String>>);
@@ -678,12 +991,19 @@ mod tests {
         assert_eq!(
             hosts,
             [
+                "ani.gamer.com.tw",
+                "api.abema.io",
+                "api.bilibili.com",
                 "api.openai.com",
                 "chatgpt.com",
                 "claude.ai",
                 "gemini.google.com",
+                "open.spotify.com",
                 "www.disneyplus.com",
+                "www.hbomax.com",
                 "www.netflix.com",
+                "www.primevideo.com",
+                "www.tiktok.com",
                 "www.youtube.com"
             ]
         );

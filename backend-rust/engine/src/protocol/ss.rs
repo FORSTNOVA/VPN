@@ -18,9 +18,11 @@ use rand::RngCore;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
+#[cfg(unix)]
+use crate::dialer::protect_socket_fd;
 use crate::dialer::{
-    protect_socket_fd, BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer,
-    TargetAddr, UdpPacketSocket,
+    BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
+    UdpPacketSocket,
 };
 
 const MAX_CHUNK_SIZE: usize = 0x3FFF;
@@ -152,17 +154,32 @@ pub fn derive_subkey(master_key: &[u8], salt: &[u8], key_len: usize) -> io::Resu
     Ok(out)
 }
 
+enum CipherImpl {
+    Aes128Gcm(Box<Aes128Gcm>),
+    Aes256Gcm(Box<Aes256Gcm>),
+    ChaCha20Poly1305(Box<ChaCha20Poly1305>),
+}
+
 pub struct AeadCipher {
-    kind: ShadowsocksCipher,
-    key: Vec<u8>,
+    cipher: Option<CipherImpl>,
     nonce: [u8; 12],
 }
 
 impl AeadCipher {
     pub fn new(kind: ShadowsocksCipher, subkey: &[u8]) -> Self {
+        let cipher = match kind {
+            ShadowsocksCipher::Aes128Gcm => {
+                Aes128Gcm::new_from_slice(subkey).ok().map(|c| CipherImpl::Aes128Gcm(Box::new(c)))
+            }
+            ShadowsocksCipher::Aes256Gcm => {
+                Aes256Gcm::new_from_slice(subkey).ok().map(|c| CipherImpl::Aes256Gcm(Box::new(c)))
+            }
+            ShadowsocksCipher::ChaCha20Poly1305 => ChaCha20Poly1305::new_from_slice(subkey)
+                .ok()
+                .map(|c| CipherImpl::ChaCha20Poly1305(Box::new(c))),
+        };
         Self {
-            kind,
-            key: subkey.to_vec(),
+            cipher,
             nonce: [0u8; 12],
         }
     }
@@ -176,63 +193,70 @@ impl AeadCipher {
         }
     }
 
-    fn encrypt_in_place(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+    fn encrypt_in_place_slice(&mut self, buf: &mut [u8]) -> io::Result<[u8; TAG_LEN]> {
         let nonce = Nonce::from_slice(&self.nonce);
-        let res = match self.kind {
-            ShadowsocksCipher::Aes128Gcm => {
-                let cipher = Aes128Gcm::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.encrypt_in_place(nonce, b"", buf)
-            }
-            ShadowsocksCipher::Aes256Gcm => {
-                let cipher = Aes256Gcm::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.encrypt_in_place(nonce, b"", buf)
-            }
-            ShadowsocksCipher::ChaCha20Poly1305 => {
-                let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.encrypt_in_place(nonce, b"", buf)
-            }
-        };
-        res.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD encrypt failed"))?;
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
+        let tag = match cipher {
+            CipherImpl::Aes128Gcm(c) => c.encrypt_in_place_detached(nonce, b"", buf),
+            CipherImpl::Aes256Gcm(c) => c.encrypt_in_place_detached(nonce, b"", buf),
+            CipherImpl::ChaCha20Poly1305(c) => c.encrypt_in_place_detached(nonce, b"", buf),
+        }
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD encrypt failed"))?;
         self.bump_nonce();
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_slice());
+        Ok(out)
+    }
+
+    fn encrypt_in_place(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        let tag = self.encrypt_in_place_slice(buf.as_mut_slice())?;
+        buf.extend_from_slice(&tag);
         Ok(())
     }
 
-    fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+    fn decrypt_in_place_slice(&mut self, buf: &mut [u8], tag: &[u8]) -> io::Result<()> {
         let nonce = Nonce::from_slice(&self.nonce);
-        let res = match self.kind {
-            ShadowsocksCipher::Aes128Gcm => {
-                let cipher = Aes128Gcm::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.decrypt_in_place(nonce, b"", buf)
-            }
-            ShadowsocksCipher::Aes256Gcm => {
-                let cipher = Aes256Gcm::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.decrypt_in_place(nonce, b"", buf)
-            }
-            ShadowsocksCipher::ChaCha20Poly1305 => {
-                let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
-                cipher.decrypt_in_place(nonce, b"", buf)
-            }
+        let cipher = self
+            .cipher
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key"))?;
+        let tag = aes_gcm::Tag::from_slice(tag);
+        let res = match cipher {
+            CipherImpl::Aes128Gcm(c) => c.decrypt_in_place_detached(nonce, b"", buf, tag),
+            CipherImpl::Aes256Gcm(c) => c.decrypt_in_place_detached(nonce, b"", buf, tag),
+            CipherImpl::ChaCha20Poly1305(c) => c.decrypt_in_place_detached(nonce, b"", buf, tag),
         };
         res.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD decrypt failed"))?;
         self.bump_nonce();
         Ok(())
     }
 
+    fn decrypt_in_place(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
+        if buf.len() < TAG_LEN {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "AEAD decrypt failed"));
+        }
+        let plain_len = buf.len() - TAG_LEN;
+        let (data, tag) = buf.split_at_mut(plain_len);
+        self.decrypt_in_place_slice(data, tag)?;
+        buf.truncate(plain_len);
+        Ok(())
+    }
+
     pub fn seal_chunk(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         for chunk in payload.chunks(MAX_CHUNK_SIZE) {
-            let mut len_buf = (chunk.len() as u16).to_be_bytes().to_vec();
-            self.encrypt_in_place(&mut len_buf)?;
-            out.extend_from_slice(&len_buf);
+            let mut len_bytes = (chunk.len() as u16).to_be_bytes();
+            let len_tag = self.encrypt_in_place_slice(&mut len_bytes)?;
+            out.reserve(2 + TAG_LEN + chunk.len() + TAG_LEN);
+            out.extend_from_slice(&len_bytes);
+            out.extend_from_slice(&len_tag);
 
-            let mut data_buf = chunk.to_vec();
-            self.encrypt_in_place(&mut data_buf)?;
-            out.extend_from_slice(&data_buf);
+            let start = out.len();
+            out.extend_from_slice(chunk);
+            let data_tag = self.encrypt_in_place_slice(&mut out[start..])?;
+            out.extend_from_slice(&data_tag);
         }
         Ok(())
     }
@@ -241,7 +265,7 @@ impl AeadCipher {
 enum ReadState {
     Salt { buf: Vec<u8>, filled: usize },
     Len { buf: [u8; 2 + TAG_LEN], filled: usize },
-    Payload { buf: Vec<u8>, filled: usize },
+    Payload { target_len: usize, filled: usize },
 }
 
 pub struct ShadowsocksStream {
@@ -253,6 +277,7 @@ pub struct ShadowsocksStream {
     read_state: ReadState,
     plain_buf: Vec<u8>,
     plain_pos: usize,
+    plain_len: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_plain_len: usize,
@@ -278,6 +303,7 @@ impl ShadowsocksStream {
             },
             plain_buf: Vec::new(),
             plain_pos: 0,
+            plain_len: 0,
             write_buf: Vec::new(),
             write_pos: 0,
             pending_plain_len: 0,
@@ -311,14 +337,14 @@ impl AsyncRead for ShadowsocksStream {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         loop {
-            if self.plain_pos < self.plain_buf.len() {
-                let avail = &self.plain_buf[self.plain_pos..];
+            if self.plain_pos < self.plain_len {
+                let avail = &self.plain_buf[self.plain_pos..self.plain_len];
                 let n = avail.len().min(out.remaining());
                 out.put_slice(&avail[..n]);
                 self.plain_pos += n;
-                if self.plain_pos == self.plain_buf.len() {
-                    self.plain_buf.clear();
+                if self.plain_pos == self.plain_len {
                     self.plain_pos = 0;
+                    self.plain_len = 0;
                 }
                 return Poll::Ready(Ok(()));
             }
@@ -376,20 +402,22 @@ impl AsyncRead for ShadowsocksStream {
                             Poll::Pending => return Poll::Pending,
                         }
                     }
-                    let mut len_vec = buf.to_vec();
+                    let (len_data, len_tag) = buf.split_at_mut(2);
                     this.read_cipher
                         .as_mut()
                         .expect("read_cipher initialized")
-                        .decrypt_in_place(&mut len_vec)?;
-                    let payload_len = u16::from_be_bytes([len_vec[0], len_vec[1]]) as usize & 0x3FFF;
+                        .decrypt_in_place_slice(len_data, len_tag)?;
+                    let payload_len = u16::from_be_bytes([len_data[0], len_data[1]]) as usize & 0x3FFF;
+                    let target_len = payload_len + TAG_LEN;
+                    this.plain_buf.resize(target_len, 0);
                     this.read_state = ReadState::Payload {
-                        buf: vec![0u8; payload_len + TAG_LEN],
+                        target_len,
                         filled: 0,
                     };
                 }
-                ReadState::Payload { buf, filled } => {
-                    while *filled < buf.len() {
-                        let mut rb = ReadBuf::new(&mut buf[*filled..]);
+                ReadState::Payload { target_len, filled } => {
+                    while *filled < *target_len {
+                        let mut rb = ReadBuf::new(&mut this.plain_buf[*filled..*target_len]);
                         match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
@@ -405,13 +433,12 @@ impl AsyncRead for ShadowsocksStream {
                             Poll::Pending => return Poll::Pending,
                         }
                     }
-                    let mut plain = std::mem::take(buf);
                     this.read_cipher
                         .as_mut()
                         .expect("read_cipher initialized")
-                        .decrypt_in_place(&mut plain)?;
-                    this.plain_buf = plain;
+                        .decrypt_in_place(&mut this.plain_buf)?;
                     this.plain_pos = 0;
+                    this.plain_len = this.plain_buf.len();
                     this.read_state = ReadState::Len {
                         buf: [0u8; 2 + TAG_LEN],
                         filled: 0,

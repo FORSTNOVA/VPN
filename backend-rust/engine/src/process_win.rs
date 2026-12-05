@@ -1,5 +1,7 @@
 use crate::router::ProcessResolver;
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::OsString,
     io,
     mem::size_of,
@@ -9,31 +11,35 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::PathBuf,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, NO_ERROR},
     NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
         MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     },
     Networking::WinSock::{AF_INET, AF_INET6},
     System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     },
 };
 
 pub struct WindowsProcessResolver;
 
 fn owner(src: SocketAddr, udp: bool) -> io::Result<Option<u32>> {
+    thread_local! {
+        static TABLE: RefCell<Vec<u32>> = RefCell::new(vec![0; 8192]);
+    }
+    TABLE.with_borrow_mut(|words| socket_owner(src, udp, words))
+}
+
+fn socket_owner(src: SocketAddr, udp: bool, words: &mut Vec<u32>) -> io::Result<Option<u32>> {
     let family = if src.is_ipv4() { AF_INET } else { AF_INET6 };
-    let mut words: Vec<u32> = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = std::mem::size_of_val(words.as_slice()) as u32;
     loop {
-        let buffer = if words.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            words.as_mut_ptr().cast()
-        };
+        let buffer = words.as_mut_ptr().cast();
         let status = unsafe {
             if udp {
                 GetExtendedUdpTable(buffer, &mut bytes, 0, family.into(), UDP_TABLE_OWNER_PID, 0)
@@ -132,7 +138,27 @@ fn owner(src: SocketAddr, udp: bool) -> io::Result<Option<u32>> {
     })
 }
 
+fn image_path(handle: &OwnedHandle, path: &mut [u16]) -> io::Result<PathBuf> {
+    let mut len = path.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OsString::from_wide(&path[..len as usize]).into())
+}
+
 fn process_path(src: SocketAddr, udp: bool) -> io::Result<Option<PathBuf>> {
+    const TTL: Duration = Duration::from_secs(5);
+    const LIMIT: usize = 512;
+    static PATHS: LazyLock<Mutex<HashMap<u32, (u64, PathBuf, Instant)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let lock_paths = || {
+        PATHS
+            .lock()
+            .map_err(|_| io::Error::other("process path cache poisoned"))
+    };
+
     let Some(pid) = owner(src, udp)? else {
         return Ok(None);
     };
@@ -141,15 +167,42 @@ fn process_path(src: SocketAddr, udp: bool) -> io::Result<Option<PathBuf>> {
         return Err(io::Error::last_os_error());
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut path = vec![0u16; 32768];
-    let mut len = path.len() as u32;
-    if unsafe { QueryFullProcessImageNameW(handle.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) }
-        == 0
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    if unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    let path = OsString::from_wide(&path[..len as usize]);
-    Ok(Some(path.into()))
+    let creation_time =
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    if let Some((stamp, path, at)) = lock_paths()?.get(&pid) {
+        if *stamp == creation_time && at.elapsed() < TTL {
+            return Ok(Some(path.clone()));
+        }
+    }
+
+    let path = match image_path(&handle, &mut [0; 1024]) {
+        Err(e) if e.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => {
+            image_path(&handle, &mut vec![0; 32768])?
+        }
+        result => result?,
+    };
+    let mut paths = lock_paths()?;
+    if paths.len() == LIMIT {
+        paths.retain(|_, (_, _, at)| at.elapsed() < TTL);
+        if paths.len() == LIMIT && !paths.contains_key(&pid) {
+            paths.clear();
+        }
+    }
+    paths.insert(pid, (creation_time, path.clone(), Instant::now()));
+    Ok(Some(path))
 }
 impl ProcessResolver for WindowsProcessResolver {
     fn resolve(&self, src: SocketAddr, dst: SocketAddr, is_udp: bool) -> Option<String> {
