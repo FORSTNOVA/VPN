@@ -16,8 +16,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ### 当前预发布包
 
-- [Windows x64 纯 Rust 便携版 v0.5.4-dev.33](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.33/SmartVPN-0.5.4-dev.33-windows-x64.zip)
-- [Android ARM64 v0.5.4-dev.33](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.33/SmartVPN-0.5.4-dev.33-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.33)
+- [Windows x64 纯 Rust 便携版 v0.5.4-dev.34](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.34/SmartVPN-0.5.4-dev.34-windows-x64.zip)
+- [Android ARM64 v0.5.4-dev.34](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.34/SmartVPN-0.5.4-dev.34-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.34)
 - [Android ARM64 纯 Rust 预览版 v0.4.0-alpha.21](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.5/SmartVPN-0.4.0-alpha.21-rust-pure-arm64-v8a.apk)（已有手机安装后启动闪退的反馈）
 
 ### v0.5.3 · Android Rust 预发布版（2026-11-25）
@@ -46,7 +46,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 - **CFNext 面板与上报**。在线路页打开「CFNext 面板 → 一键部署 Pages」，填写账户 ID、具有 Pages 编辑和 Workers KV Storage 编辑权限的令牌及面板密码。SmartVPN 创建独立 Pages 项目和专用 KV，保存生产域名并自动登录，即可开始 IP 优选。也可连接已有面板或部署单文件 Worker。保存的面板地址可在下次启动时再次选择，密码、API 令牌和会话不写入面板地址簿。从测速结果勾选入口后，可在同一个管理页追加到目标面板的自定义订阅，按 IP 和端口去重并回读确认。部署模块校验固定版本 Worker 的 SHA-256。[Next_Kit](https://github.com/PAICNI/Next_Kit) · [CFNext](https://github.com/PAICNI/CFNext/tree/ee96768ee553da3535d15ca69d607d29d98b8914)
   CFNext 由 PAICNI 开发。应用内的 Pages 资源来自原作者发布的 CFNext 3.1.8 单文件部署包。
 
-- **多订阅与单节点管理**：支持 Clash YAML 与 Base64/URI（`vmess` / `vless` / `trojan` / `ss` / `hysteria2` / `socks5`）订阅拉取、公告伪节点过滤、保底缓存、多源前缀合并、独立刷新 `Subscription-Userinfo` 剩余流量，以及单节点粘贴导入。
+- **多订阅、静态出口 IP 导入与协议支持**：支持 Clash YAML、sing-box JSON、Base64/URI（`vmess` / `vless` / `trojan` / `ss` / `ss2022`（含多用户 EIH） / `anytls` / `hysteria2` / `tuic` / `warp` / `socks5`）及纯文本 `host:port:user:pass` 静态 SOCKS5 列表订阅拉取；内置公告伪节点过滤、不支持节点容错跳过、保底缓存、多源前缀合并、独立刷新 `Subscription-Userinfo` 剩余流量，以及专用「**导入出口 IP**」批量粘贴/网页表格识别/单条表单弹窗。
+- **14 平台可用性检测**：内置节点与代理链出口检测，支持 TikTok、Spotify、Amazon Prime Video、Max (HBO)、巴哈姆特动画疯、Bilibili 港澳台、AbemaTV 等 14 个主流平台（Windows / Android 共享纯 Rust 引擎）。
 - **2–8 跳代理链与真连接测速**：支持自定义多跳代理链（`dialer-proxy`），选节点面板支持**实时搜索**与**按订阅分组筛选/折叠**；支持单节点、前置路径与整链 HTTPS 延迟测速并持久化。
 - **智能分流与防泄露**：
   - 自动抓取并缓存国内 IPv4/IPv6 CIDR 地址表（`SmartVPNChina`）实现国内直连；支持「国内加速」与软件分组分流。旧游戏名单升级后迁入「游戏直连」分组；Windows 可按进程名或完整路径匹配，Android 按应用包名在 VPN 内分流。一个软件只能加入一个分组，停用的分组也保留归属；要移动软件，先从原组移除。
@@ -73,31 +74,25 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ## 构建与测试
 
-### v0.4.x 纯 Rust 轨道（`smartvpn-rust/`）
+### Windows x64（纯 Rust 单二进制 `smartvpn-engine`）与 Android ARM64
 ```powershell
 # Rust 单元测试
 . .\smartvpn-rust\build-env.ps1
 cargo test --manifest-path smartvpn-rust/Cargo.toml
+cargo test --manifest-path backend-rust/engine/Cargo.toml
+cargo test --manifest-path backend-rust/host/Cargo.toml
 
-# 打包 Windows x64 便携 ZIP 与 Android arm64-v8a APK
-powershell -ExecutionPolicy Bypass -File smartvpn-rust\package-windows.ps1
-powershell -ExecutionPolicy Bypass -File smartvpn-rust\package-android.ps1
-```
-
-### v0.3.x 轨道
-```powershell
-# Windows 便携包 / Android 单架构 arm64-v8a APK（传 -Abi arm64-v8a,x86_64 打双架构）
-powershell -ExecutionPolicy Bypass -File .\package.ps1
+# 打包 Windows x64 纯 Rust 便携 ZIP 与 Android arm64-v8a Release APK
+powershell -ExecutionPolicy Bypass -File smartvpn-rust\package-native-windows.ps1
 powershell -ExecutionPolicy Bypass -File .\android.ps1 -Release
 
-# 运行测试
-cd backend; & ..\.tools\go\bin\go.exe test ./...
-cd ..\frontend; & ..\.tools\flutter\bin\flutter.bat test
+# 运行 Flutter 测试
+cd frontend; & ..\.tools\flutter\bin\flutter.bat test
 ```
 
 ---
 
 ## 许可说明
 
-- **v0.4.x 纯 Rust 轨道**内置 `Watfaq/clash-rs`（**Apache-2.0**），不含 Mihomo 与 GPL-3.0 组件。
-- **v0.3.x / v0.2.x 轨道**随包分发 Mihomo（**GPL-3.0**）与 WireGuard `wintun.dll`，完整许可文件位于 `licenses/` 及发行包 `LICENSES/` 目录。
+- **当前纯 Rust 发行版**基于自研 `smartvpn-engine`（Windows 便携包随附 WireGuard `wintun.dll`），不含 Mihomo 与 GPL-3.0 组件。
+- 历史 **v0.3.x / v0.2.x 轨道**曾随包分发 Mihomo（**GPL-3.0**），完整许可文件位于 `licenses/` 及对应历史发行包 `LICENSES/` 目录。

@@ -3,12 +3,10 @@
   Assembles the portable bundle: one zip the recipient can unzip and run.
 
 .DESCRIPTION
-  Builds both halves first, then stages the window, the local service, the helper
-  the Windows proxy needs, the Mihomo kernel and wintun.dll, plus the licence
-  material and a short start-here note. The kernel and the library are taken from
-  the local installation, which is where a working copy lives; without the kernel
-  the package cannot connect at all, so that is an error unless
-  -AllowMissingKernel says otherwise.
+  Builds both halves first, then stages the window, the local service, the Rust
+  host/engine libraries, the Windows proxy helper and wintun.dll, plus the
+  licence material and a short start-here note. wintun.dll is taken from the
+  local installation; pass -AllowMissingKernel if you want to package without it.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File package.ps1
@@ -19,7 +17,6 @@ param(
   [string]$ReleaseDir = '',
   [switch]$SkipBuild,
   [switch]$SkipFrontendBuild,
-  [ValidateSet('Rust','Go')][string]$BackendMode='Rust',
   [string]$RustHostPath = '',
   [switch]$AllowMissingKernel
 )
@@ -72,8 +69,7 @@ $serviceName='smartvpn-service-current.exe'
 if($SkipBuild){
   $service=Join-Path $release $serviceName
   $metadata=(& (Join-Path $tools 'go/bin/go.exe') version -m $service | Out-String)
-  if($BackendMode -eq 'Rust' -and $metadata -notmatch 'main\.releaseBackend=rust'){throw 'Selected service was not built for the Rust distribution'}
-  if($BackendMode -eq 'Go' -and $metadata -notmatch 'main\.releaseBackend=go'){throw 'Selected service was not built for the Go rollback distribution'}
+  if($metadata -notmatch 'main\.releaseBackend=rust'){throw 'Selected service was not built for the Rust distribution'}
   Copy-Item -LiteralPath $service -Destination $stage
 }else{
   $env:GOOS='windows'
@@ -82,10 +78,9 @@ if($SkipBuild){
   $env:GOCACHE=Join-Path $tools 'go-cache'
   $env:GOPATH=Join-Path $tools 'gopath'
   $env:GOTOOLCHAIN='local'
-  $tags=if($BackendMode -eq 'Rust'){@('-tags','rustcore')}else{@()}
   Push-Location $backend
   try {
-    & (Join-Path $tools 'go/bin/go.exe') build @tags "-ldflags=-s -w -X main.releaseBackend=$($BackendMode.ToLowerInvariant())" -o (Join-Path $stage $serviceName) .
+    & (Join-Path $tools 'go/bin/go.exe') build -tags rustcore "-ldflags=-s -w -X main.releaseBackend=rust" -o (Join-Path $stage $serviceName) .
     if($LASTEXITCODE){throw 'Service build failed'}
   }finally{Pop-Location}
 }
@@ -96,44 +91,29 @@ try {
   $reader.BaseStream.Position=$reader.ReadInt32()
   if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664){throw 'The packaged service must be Windows x64'}
 }finally{$reader.Dispose()}
-if($BackendMode -eq 'Rust'){
-  if($SkipBuild){
-    foreach($file in 'smartvpn_core.dll','smartvpn_store.dll','smartvpn_engine.dll','smartvpn-host.exe'){Copy-Item -LiteralPath (Join-Path $release $file) -Destination $stage}
-  }else{ & "$root/backend-rust/build-distribution.ps1" -Destination $stage }
-}
+if($SkipBuild){
+  foreach($file in 'smartvpn_core.dll','smartvpn_store.dll','smartvpn_engine.dll','smartvpn-host.exe'){Copy-Item -LiteralPath (Join-Path $release $file) -Destination $stage}
+}else{ & "$root/backend-rust/build-distribution.ps1" -Destination $stage }
 if($RustHostPath){
-  if($BackendMode -eq 'Go'){throw 'RustHostPath requires BackendMode Rust'}
   Copy-Item -LiteralPath (Resolve-Path -LiteralPath $RustHostPath).Path -Destination (Join-Path $stage 'smartvpn-host.exe') -Force
 }
 Copy-Item (Join-Path $backend 'proxy.ps1') $stage
 
-$missing = @()
-foreach ($name in 'mihomo.exe', 'wintun.dll') {
-  $source = Join-Path $dataDir $name
-  if (Test-Path $source) {
-    Copy-Item $source $stage
-  } else {
-    $missing += $name
-  }
-}
-if ($missing.Count -gt 0) {
-  $message = "not found in $dataDir : $($missing -join ', ')"
+$wintunSource = Join-Path $dataDir 'wintun.dll'
+if (Test-Path $wintunSource) {
+  Copy-Item $wintunSource $stage
+} else {
+  $message = "not found in $dataDir : wintun.dll"
   if ($AllowMissingKernel) {
-    Write-Warning "$message - the package will not work until the recipient supplies them"
+    Write-Warning "$message - TUN mode will not work until the recipient supplies wintun.dll"
   } else {
-    throw "$message - a package without them cannot connect; put them there first, or pass -AllowMissingKernel"
+    throw "$message - TUN mode requires wintun.dll; put it there first, or pass -AllowMissingKernel"
   }
 }
 
 # What the package redistributes, and where its source lives.
-$kernelVersion = ''
-if (Test-Path (Join-Path $dataDir 'mihomo.exe')) {
-  $reported = & (Join-Path $dataDir 'mihomo.exe') -v 2>&1 | Select-Object -First 1
-  if ($reported) { $kernelVersion = [string]$reported }
-}
 $licenses = Join-Path $stage 'LICENSES'
 New-Item -ItemType Directory -Path $licenses | Out-Null
-Copy-Item (Join-Path $root 'licenses\GPL-3.0.txt') $licenses
 Copy-Item (Join-Path $root 'licenses\使用说明.txt') $stage
 
 # The marker that makes this copy self-contained: with it beside the executable,
@@ -152,12 +132,6 @@ Copy-Item (Join-Path $root 'licenses\使用说明.txt') $stage
 @(
   'This package contains the following third-party components.',
   '',
-  'Mihomo (the proxy kernel, mihomo.exe)',
-  '  Licence: GNU General Public License v3 - the full text is in LICENSES/GPL-3.0.txt',
-  '  Source:  https://github.com/MetaCubeX/mihomo',
-  $(if ($kernelVersion) { "  Version: $kernelVersion" } else { '  Version: unknown (mihomo.exe could not be queried)' }),
-  '  Redistributed unmodified; the source of this exact version is at the address above.',
-  '',
   'wintun (the TUN driver library, wintun.dll)',
   '  Provided by WireGuard LLC and redistributed unmodified under the terms it',
   '  publishes: https://www.wintun.net/',
@@ -175,7 +149,6 @@ Copy-Item (Join-Path $root 'licenses\使用说明.txt') $stage
 if ($OutputDir -eq '') { $OutputDir = Join-Path $root 'dist' }
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $zip = Join-Path $OutputDir "SmartVPN-$version-portable.zip"
-if ($BackendMode -eq "Go") { $zip = Join-Path $OutputDir "SmartVPN-$version-portable-go-rollback.zip" }
 if (Test-Path $zip) { Remove-Item $zip -Force }
 
 Write-Host '== compressing =='
@@ -192,5 +165,5 @@ Write-Host ''
 Write-Host "package: $zip ($size MB)"
 Write-Host 'contents: smartvpn_windows.exe, flutter_windows.dll, data\,'
 Write-Host '          smartvpn-service-current.exe,'
-if ($BackendMode -eq 'Rust') { Write-Host '          smartvpn-host.exe, smartvpn_core.dll, smartvpn_store.dll, smartvpn_engine.dll,' }
-Write-Host '          proxy.ps1, mihomo.exe, wintun.dll, portable.txt, 使用说明.txt, LICENSES\'
+Write-Host '          smartvpn-host.exe, smartvpn_core.dll, smartvpn_store.dll, smartvpn_engine.dll,'
+Write-Host '          proxy.ps1, wintun.dll, portable.txt, 使用说明.txt, LICENSES\'

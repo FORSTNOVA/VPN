@@ -6,6 +6,7 @@ import 'ui/chain_editor.dart';
 import 'ui/cdn_dialog.dart';
 import 'ui/cfnext_dialog.dart';
 import 'ui/share_dialog.dart';
+import 'ui/socks_import_dialog.dart';
 import 'ui/subscription_policy_page.dart';
 import 'ui/probe_book.dart';
 import 'ui/platform_check.dart';
@@ -1270,7 +1271,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ]),
                     if (_kernelRunning)
                       Padding(
-                          padding: EdgeInsets.symmetric(vertical: 8),
+                          padding: const EdgeInsets.symmetric(vertical: 8),
                           child: Text(Platform.isWindows ? '修改正在使用的链路会自动重新连接，已有连接可能短暂中断。' : '断开连接后可切换代理链')),
                     for (final entry in _chains.entries)
                       Card(
@@ -1672,21 +1673,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _loadSubscriptions() async {
     if (_port == null) return;
     try {
-      final value = await _request('GET', '/api/subscriptions');
-      if (!mounted) return;
-      setState(() {
-        _savedSubscriptions =
-            (value['subscriptions'] as List<dynamic>? ?? const [])
-                .whereType<Map<String, dynamic>>()
-                .map(SavedSubscription.fromJson)
-                .toList(growable: false);
-        _subscriptionsFromCache = value['fromCache'] as bool? ?? false;
-        _kernelRunning = value['running'] as bool? ?? false;
-        _autoMergeHours = (value['autoMergeHours'] as num?)?.toInt() ?? 0;
-      });
+      await _refreshSubscriptionList();
     } catch (_) {
       // The connection page already reports a service that has gone away.
     }
+  }
+
+  Future<void> _refreshSubscriptionList() async {
+    final value = await _request('GET', '/api/subscriptions');
+    if (!mounted) return;
+    setState(() {
+      _savedSubscriptions =
+          (value['subscriptions'] as List<dynamic>)
+              .cast<Map<String, dynamic>>()
+              .map(SavedSubscription.fromJson)
+              .toList(growable: false);
+      _subscriptionsFromCache = value['fromCache'] as bool? ?? false;
+      _kernelRunning = value['running'] as bool? ?? false;
+      _autoMergeHours = (value['autoMergeHours'] as num?)?.toInt() ?? 0;
+    });
   }
 
   Future<void> _setAutoMergeHours(int hours) async {
@@ -1959,11 +1964,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     prefixController.dispose();
 
     if (confirmed != true || rawURL.isEmpty) return;
+    await _addSubscription(rawURL, label, prefix, '已保存订阅。勾选后可手动合并。');
+  }
+
+  Future<void> _showSocksImportDialog() async {
+    final request = await showDialog<SocksImportRequest>(
+      context: context,
+      builder: (_) => const SocksImportDialog(),
+    );
+    if (request == null || !mounted) return;
+    await _addSubscription(request.source, request.label, '',
+        '已导入 ${request.count} 个出口节点。勾选订阅后可合并。');
+  }
+
+  Future<void> _addSubscription(
+      String rawURL, String label, String prefix, String message) async {
 
     setState(() {
       _busy = true;
       _error = null;
     });
+    var saved = false;
     try {
       await _request('POST', '/api/subscriptions/add', body: {
         'url': rawURL,
@@ -1971,14 +1992,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         'prefix': prefix,
         'enabled': false,
       });
-      await _loadSubscriptions();
+      saved = true;
+      await _refreshSubscriptionList();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('已保存订阅。勾选后可手动合并。'),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(message),
       ));
     } catch (e) {
       if (mounted) {
-        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+        final detail = e.toString().replaceFirst('Exception: ', '');
+        setState(() => _error = saved ? '订阅已保存，刷新列表失败：$detail' : detail);
       }
     } finally {
       if (mounted) setState(() => _busy = false);

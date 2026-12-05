@@ -1,4 +1,7 @@
-//! Shadowsocks AEAD outbound dialer (`aes-128-gcm`, `aes-256-gcm`, `chacha20-poly1305`).
+//! Shadowsocks AEAD and AEAD-2022 outbound dialer.
+
+#[path = "ss2022.rs"]
+mod ss2022;
 
 use std::{
     io,
@@ -62,12 +65,62 @@ impl ShadowsocksCipher {
 pub struct ShadowsocksConfig {
     pub server: TargetAddr,
     pub cipher: ShadowsocksCipher,
-    pub password: String,
+    pub password: ShadowsocksPassword,
+}
+
+#[derive(Clone)]
+pub struct ShadowsocksPassword(Credential);
+
+impl std::fmt::Debug for ShadowsocksPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone)]
+enum Credential {
+    Legacy(String),
+    Psk(Arc<ss2022::Keys>),
+}
+
+impl<T: Into<String>> From<T> for ShadowsocksPassword {
+    fn from(value: T) -> Self {
+        Self(Credential::Legacy(value.into()))
+    }
+}
+
+impl ShadowsocksConfig {
+    pub fn parse(server: TargetAddr, method: &str, password: String) -> io::Result<Self> {
+        let method = method.trim().to_ascii_lowercase();
+        let cipher = match method.as_str() {
+            "2022-blake3-aes-128-gcm" => ShadowsocksCipher::Aes128Gcm,
+            "2022-blake3-aes-256-gcm" => ShadowsocksCipher::Aes256Gcm,
+            "2022-blake3-chacha20-poly1305" => ShadowsocksCipher::ChaCha20Poly1305,
+            _ => return Ok(Self {
+                server,
+                cipher: ShadowsocksCipher::from_str(&method)?,
+                password: password.into(),
+            }),
+        };
+        let keys = ss2022::Keys::parse(cipher, &password)?;
+        Ok(Self {
+            server,
+            cipher,
+            password: ShadowsocksPassword(Credential::Psk(Arc::new(keys))),
+        })
+    }
+}
+
+#[derive(Clone)]
+enum Keys {
+    Legacy(Vec<u8>),
+    Sip022(Arc<ss2022::Keys>),
 }
 
 pub struct ShadowsocksDialer {
-    cfg: ShadowsocksConfig,
-    master_key: Vec<u8>,
+    server: TargetAddr,
+    cipher: ShadowsocksCipher,
+    keys: Keys,
     underlay: Option<Arc<dyn OutboundDialer>>,
 }
 
@@ -81,10 +134,14 @@ impl ShadowsocksDialer {
     }
 
     fn build(cfg: ShadowsocksConfig, underlay: Option<Arc<dyn OutboundDialer>>) -> Self {
-        let master_key = evp_bytes_to_key(cfg.password.as_bytes(), cfg.cipher.key_len());
+        let keys = match cfg.password.0 {
+            Credential::Legacy(password) => Keys::Legacy(evp_bytes_to_key(password.as_bytes(), cfg.cipher.key_len())),
+            Credential::Psk(keys) => Keys::Sip022(keys),
+        };
         Self {
-            cfg,
-            master_key,
+            server: cfg.server,
+            cipher: cfg.cipher,
+            keys,
             underlay,
         }
     }
@@ -100,30 +157,37 @@ impl OutboundDialer for ShadowsocksDialer {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut raw = self.underlay.as_deref().unwrap_or(&DirectDialer).dial_tcp(&self.cfg.server).await?;
+            let mut raw = self.underlay.as_deref().unwrap_or(&DirectDialer).dial_tcp(&self.server).await?;
 
-            let key_len = self.cfg.cipher.key_len();
+            let key_len = self.cipher.key_len();
             let mut salt = vec![0u8; key_len];
             rand::thread_rng().fill_bytes(&mut salt);
 
-            let write_subkey = derive_subkey(&self.master_key, &salt, key_len)?;
-            let mut write_cipher = AeadCipher::new(self.cfg.cipher, &write_subkey);
-
-            let mut addr_buf = Vec::with_capacity(64);
-            target.write_socks_addr(&mut addr_buf)?;
-
-            let mut init_packet = Vec::with_capacity(salt.len() + 2 + TAG_LEN + addr_buf.len() + TAG_LEN);
-            init_packet.extend_from_slice(&salt);
-            write_cipher.seal_chunk(&addr_buf, &mut init_packet)?;
+            let mut init_packet = salt.clone();
+            let (master_key, write_cipher, read_state) = match &self.keys {
+                Keys::Legacy(key) => {
+                    let subkey = derive_subkey(key, &salt, key_len)?;
+                    let mut cipher = AeadCipher::new(self.cipher, &subkey);
+                    let mut addr = Vec::new();
+                    target.write_socks_addr(&mut addr)?;
+                    cipher.seal_chunk(&addr, &mut init_packet)?;
+                    (key.as_slice(), cipher, ReadState::Salt { buf: vec![0; key_len], filled: 0 })
+                }
+                Keys::Sip022(keys) => {
+                    let cipher = keys.request(self.cipher, target, &salt, &mut init_packet)?;
+                    (keys.user(), cipher, ReadState::ResponseHeader { request_salt: salt })
+                }
+            };
 
             raw.write_all(&init_packet).await?;
             raw.flush().await?;
 
             Ok(Box::new(ShadowsocksStream::new(
                 raw,
-                self.cfg.cipher,
-                self.master_key.clone(),
+                self.cipher,
+                master_key.to_vec(),
                 write_cipher,
+                read_state,
             )) as BoxedStream)
         })
     }
@@ -247,22 +311,27 @@ impl AeadCipher {
 
     pub fn seal_chunk(&mut self, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         for chunk in payload.chunks(MAX_CHUNK_SIZE) {
-            let mut len_bytes = (chunk.len() as u16).to_be_bytes();
-            let len_tag = self.encrypt_in_place_slice(&mut len_bytes)?;
-            out.reserve(2 + TAG_LEN + chunk.len() + TAG_LEN);
-            out.extend_from_slice(&len_bytes);
-            out.extend_from_slice(&len_tag);
-
-            let start = out.len();
-            out.extend_from_slice(chunk);
-            let data_tag = self.encrypt_in_place_slice(&mut out[start..])?;
-            out.extend_from_slice(&data_tag);
+            self.seal_frame(chunk, out)?;
         }
+        Ok(())
+    }
+
+    fn seal_frame(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let mut len_bytes = (chunk.len() as u16).to_be_bytes();
+        let len_tag = self.encrypt_in_place_slice(&mut len_bytes)?;
+        out.reserve(2 + TAG_LEN + chunk.len() + TAG_LEN);
+        out.extend_from_slice(&len_bytes);
+        out.extend_from_slice(&len_tag);
+        let start = out.len();
+        out.extend_from_slice(chunk);
+        let data_tag = self.encrypt_in_place_slice(&mut out[start..])?;
+        out.extend_from_slice(&data_tag);
         Ok(())
     }
 }
 
 enum ReadState {
+    ResponseHeader { request_salt: Vec<u8> },
     Salt { buf: Vec<u8>, filled: usize },
     Len { buf: [u8; 2 + TAG_LEN], filled: usize },
     Payload { target_len: usize, filled: usize },
@@ -275,6 +344,7 @@ pub struct ShadowsocksStream {
     write_cipher: AeadCipher,
     read_cipher: Option<AeadCipher>,
     read_state: ReadState,
+    max_chunk_size: usize,
     plain_buf: Vec<u8>,
     plain_pos: usize,
     plain_len: usize,
@@ -289,18 +359,21 @@ impl ShadowsocksStream {
         kind: ShadowsocksCipher,
         master_key: Vec<u8>,
         write_cipher: AeadCipher,
+        read_state: ReadState,
     ) -> Self {
-        let salt_len = kind.key_len();
+        let max_chunk_size = if matches!(read_state, ReadState::ResponseHeader { .. }) {
+            u16::MAX as usize
+        } else {
+            MAX_CHUNK_SIZE
+        };
         Self {
             inner,
             kind,
             master_key,
             write_cipher,
             read_cipher: None,
-            read_state: ReadState::Salt {
-                buf: vec![0u8; salt_len],
-                filled: 0,
-            },
+            read_state,
+            max_chunk_size,
             plain_buf: Vec::new(),
             plain_pos: 0,
             plain_len: 0,
@@ -351,6 +424,22 @@ impl AsyncRead for ShadowsocksStream {
 
             let this = self.as_mut().get_mut();
             match &mut this.read_state {
+                ReadState::ResponseHeader { request_salt } => {
+                    // SIP022 requires salt and the fixed header in one underlying read.
+                    let size = 2 * this.kind.key_len() + 11 + TAG_LEN;
+                    let mut header = [0; 2 * 32 + 11 + TAG_LEN];
+                    let mut rb = ReadBuf::new(&mut header[..size]);
+                    std::task::ready!(Pin::new(&mut this.inner).poll_read(cx, &mut rb))?;
+                    if rb.filled().len() != size {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+                            "truncated Shadowsocks 2022 response header")));
+                    }
+                    let (cipher, len) = ss2022::response(this.kind, &this.master_key, request_salt, &mut header[..size])?;
+                    this.read_cipher = Some(cipher);
+                    let target_len = len + TAG_LEN;
+                    this.plain_buf.resize(target_len, 0);
+                    this.read_state = ReadState::Payload { target_len, filled: 0 };
+                }
                 ReadState::Salt { buf, filled } => {
                     while *filled < buf.len() {
                         let mut rb = ReadBuf::new(&mut buf[*filled..]);
@@ -407,7 +496,7 @@ impl AsyncRead for ShadowsocksStream {
                         .as_mut()
                         .expect("read_cipher initialized")
                         .decrypt_in_place_slice(len_data, len_tag)?;
-                    let payload_len = u16::from_be_bytes([len_data[0], len_data[1]]) as usize & 0x3FFF;
+                    let payload_len = u16::from_be_bytes([len_data[0], len_data[1]]) as usize & this.max_chunk_size;
                     let target_len = payload_len + TAG_LEN;
                     this.plain_buf.resize(target_len, 0);
                     this.read_state = ReadState::Payload {
@@ -471,11 +560,11 @@ impl AsyncWrite for ShadowsocksStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let take = buf.len().min(MAX_CHUNK_SIZE);
+        let take = buf.len().min(self.max_chunk_size);
         let this = self.as_mut().get_mut();
         this.write_buf.clear();
         this.write_pos = 0;
-        this.write_cipher.seal_chunk(&buf[..take], &mut this.write_buf)?;
+        this.write_cipher.seal_frame(&buf[..take], &mut this.write_buf)?;
         this.pending_plain_len = take;
         match self.as_mut().flush_write_buf(cx) {
             Poll::Ready(Ok(())) => {
@@ -511,7 +600,12 @@ struct ShadowsocksUdpSocket {
     carrier: SsUdpCarrier,
     server: TargetAddr,
     cipher: ShadowsocksCipher,
-    master_key: Vec<u8>,
+    session: UdpSession,
+}
+
+enum UdpSession {
+    Legacy(Vec<u8>),
+    Sip022(ss2022::UdpSession),
 }
 
 impl OutboundUdpDialer for ShadowsocksDialer {
@@ -523,7 +617,7 @@ impl OutboundUdpDialer for ShadowsocksDialer {
                 ))?;
                 SsUdpCarrier::Relay(u.dial_udp().await?)
             } else {
-                let server_ip = match &self.cfg.server {
+                let server_ip = match &self.server {
                     TargetAddr::Ip(addr) => *addr,
                     TargetAddr::Domain(host, port) => {
                         crate::dialer::resolve_endpoint((host.as_str(), *port))
@@ -560,9 +654,12 @@ impl OutboundUdpDialer for ShadowsocksDialer {
             };
             Ok(Box::new(ShadowsocksUdpSocket {
                 carrier,
-                server: self.cfg.server.clone(),
-                cipher: self.cfg.cipher,
-                master_key: self.master_key.clone(),
+                server: self.server.clone(),
+                cipher: self.cipher,
+                session: match &self.keys {
+                    Keys::Legacy(key) => UdpSession::Legacy(key.clone()),
+                    Keys::Sip022(keys) => UdpSession::Sip022(ss2022::UdpSession::new(keys.clone())),
+                },
             }) as Box<dyn UdpPacketSocket>)
         })
     }
@@ -575,20 +672,20 @@ impl UdpPacketSocket for ShadowsocksUdpSocket {
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            let key_len = self.cipher.key_len();
-            let mut salt = vec![0u8; key_len];
-            rand::thread_rng().fill_bytes(&mut salt);
-            let subkey = derive_subkey(&self.master_key, &salt, key_len)?;
-            let mut cipher = AeadCipher::new(self.cipher, &subkey);
-
-            let mut plain = Vec::with_capacity(64 + payload.len() + TAG_LEN);
-            target.write_socks_addr(&mut plain)?;
-            plain.extend_from_slice(payload);
-            cipher.encrypt_in_place(&mut plain)?;
-
-            let mut packet = Vec::with_capacity(salt.len() + plain.len());
-            packet.extend_from_slice(&salt);
-            packet.extend_from_slice(&plain);
+            let packet = match &self.session {
+                UdpSession::Sip022(session) => session.encode(self.cipher, target, payload)?,
+                UdpSession::Legacy(key) => {
+                    let key_len = self.cipher.key_len();
+                    let mut packet = vec![0u8; key_len];
+                    rand::thread_rng().fill_bytes(&mut packet);
+                    let subkey = derive_subkey(key, &packet, key_len)?;
+                    target.write_socks_addr(&mut packet)?;
+                    packet.extend_from_slice(payload);
+                    let tag = AeadCipher::new(self.cipher, &subkey).encrypt_in_place_slice(&mut packet[key_len..])?;
+                    packet.extend_from_slice(&tag);
+                    packet
+                }
+            };
 
             match &self.carrier {
                 SsUdpCarrier::Direct(sock) => {
@@ -615,20 +712,23 @@ impl UdpPacketSocket for ShadowsocksUdpSocket {
                     n
                 }
             };
-            let key_len = self.cipher.key_len();
-            if n < key_len + TAG_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated Shadowsocks UDP packet",
-                ));
-            }
-            let (salt, rest) = pkt[..n].split_at(key_len);
-            let subkey = derive_subkey(&self.master_key, salt, key_len)?;
-            let mut cipher = AeadCipher::new(self.cipher, &subkey);
-            let mut plain = rest.to_vec();
-            cipher.decrypt_in_place(&mut plain)?;
-
-            let mut cur = io::Cursor::new(plain.as_slice());
+            let plain = match &self.session {
+                UdpSession::Sip022(session) => {
+                    return session.decode(self.cipher, &mut pkt[..n], buf).await;
+                }
+                UdpSession::Legacy(key) => {
+                    let key_len = self.cipher.key_len();
+                    if n < key_len + TAG_LEN {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated Shadowsocks UDP packet"));
+                    }
+                    let (salt, rest) = pkt[..n].split_at_mut(key_len);
+                    let subkey = derive_subkey(key, salt, key_len)?;
+                    let (plain, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
+                    AeadCipher::new(self.cipher, &subkey).decrypt_in_place_slice(plain, tag)?;
+                    plain
+                }
+            };
+            let mut cur = io::Cursor::new(&*plain);
             let addr = TargetAddr::read_socks_addr(&mut cur).await?;
             let pos = cur.position() as usize;
             let data = &plain[pos..];

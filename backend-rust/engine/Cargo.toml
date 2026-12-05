@@ -29,6 +29,8 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 # WARP's WAN-facing stack needs room for multiple gaps in out-of-order TCP data.
 smoltcp-warp = { package = "smoltcp", version = "0.14", default-features = false, features = ["assembler-max-segment-count-32"] }
 aes-gcm = "0.10"
+aes = "0.8"
+blake3 = "1"
 base64 = "0.22"
 bytes = "1"
 blake2 = "0.10"

@@ -1,5 +1,12 @@
 # 更新记录
 
+## v0.5.4-dev.34 · Windows x64 / Android ARM64
+
+- 原生 Rust 引擎（`smartvpn-engine`）新增 **Shadowsocks 2022（SIP022 / SIP023）** 客户端支持：覆盖 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` 的 TCP 与 UDP，支持单用户 PSK 及冒号分隔的多用户 EIH（`server_psk:user_psk`）。
+- 修复 Android 端订阅导入过严问题：与桌面端对齐，遇到个别引擎暂不支持的节点时自动跳过并计入 `skipped`，不再导致整份订阅拉取失败，同时保留对非法规则字段与全无效订阅的严格校验。
+- 新增专用「**导入出口 IP**」模块（Windows / Android 共用）：支持从供应商网页表格直接批量粘贴（自动忽略表头/时间/状态并拼接国家与城市作节点名）、`host:port:user:pass`、`user:pass@host:port`、`host:port`、`socks5://` 实时预览与单条表单录入；底层同步支持拉取远程纯文本静态 SOCKS5 列表订阅。
+- 精简发布打包脚本：移除 `package.ps1` 与 `android.ps1` 中的 Go 回退逻辑与 `mihomo.exe` 分发，Windows 端统一使用纯 Rust 单二进制 `smartvpn-native-windows` 打包。
+
 ## v0.5.4-dev.33 · Windows x64 / Android ARM64
 
 - 优化纯 Rust 内核热路径：双向转发改用 64 KiB 缓冲，消除 Mixed 入站 SOCKS5 / HTTP CONNECT 裸 IP 建连的 100 ms 嗅探空等并启用 `TCP_NODELAY`，`smartvpn-engine` 开启 `opt-level = 3`。

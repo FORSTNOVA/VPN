@@ -288,7 +288,8 @@ pub fn parse_catalog(payload: &str) -> Result<Catalog, String> {
 }
 
 pub(super) fn parse(payload: &str) -> anyhow::Result<Catalog> {
-    catalog::parse(payload, true, |n| {
+    const STRICT_RULES: bool = true;
+    catalog::parse(payload, STRICT_RULES, |n| {
         let n = catalog::normalize_node(n)?;
         smartvpn_engine::config_bridge::validate_node(&n)?;
         Ok(n)
@@ -445,12 +446,41 @@ mod rule_tests {
     }
 
     #[test]
+    fn imports_mixed_clash_subscription_with_ss2022_at_position_five() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let password = format!("{}:{}", STANDARD.encode([1; 16]), STANDARD.encode([2; 16]));
+        let mut yaml = String::from("proxies:\n");
+        for i in 0..68 {
+            let fields = match i {
+                4..=34 => format!("type: ss, cipher: 2022-blake3-aes-128-gcm, password: '{password}'"),
+                35..=37 => "type: hysteria2, password: fixture".into(),
+                _ => "type: anytls, password: fixture".into(),
+            };
+            yaml.push_str(&format!("  - {{name: node-{i}, server: example.org, port: 443, {fields}}}\n"));
+        }
+        let full = parse_catalog(&yaml).unwrap();
+        assert_eq!((full.proxies.len(), full.skipped), (68, 0));
+        assert_eq!(full.proxies[4]["password"], password);
+        yaml.push_str("  - {name: future, type: unknown, server: example.org, port: 443}\n");
+        yaml.push_str("  - {name: bad, type: ss, cipher: unknown, password: x, server: example.org, port: 443}");
+        let partial = parse_catalog(&yaml).unwrap();
+        assert_eq!(partial.proxies, full.proxies);
+        assert_eq!(partial.skipped, 2);
+        assert!(parse_catalog("proxies: [").is_err());
+    }
+
+    #[test]
     fn validates_rule_list_and_applies_supported_policies() {
         let catalog = "proxies: [{name: example, type: socks5, server: localhost, port: 1080}]\n";
         let super::Catalog { rules, .. } = parse_catalog(&format!("{catalog}rules: ['DOMAIN,example.org,DIRECT', 'DOMAIN,blocked.example,REJECT', 'DOMAIN,proxy.example,Group']")).unwrap();
         assert!(parse_catalog(&format!("{catalog}rules: true")).is_err());
         assert!(parse_catalog(&format!("{catalog}rules: [null]")).is_err());
-        assert!(parse_catalog("trojan://test@example.org:443#one\ninvalid-link").is_err());
+        let mixed = parse_catalog("trojan://test@example.org:443#one\ninvalid-link").unwrap();
+        assert_eq!(mixed.proxies.len(), 1);
+        assert_eq!(mixed.proxies[0]["name"], "one");
+        assert_eq!(mixed.skipped, 1);
+        assert_eq!(parse_catalog("unknown://example.org\ninvalid-link").err().unwrap(),
+            "subscription contains no usable nodes");
         let mut settings = PersistedState::default();
         settings.domestic_web = false;
         settings.dns_protection = true;

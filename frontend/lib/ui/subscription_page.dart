@@ -23,6 +23,11 @@ extension _SubscriptionPage on _HomePageState {
               icon: const Icon(Icons.add_rounded, size: 16),
               label: const Text('添加订阅'),
             ),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _showSocksImportDialog,
+              icon: const Icon(Icons.public_rounded, size: 16),
+              label: const Text('导入出口 IP'),
+            ),
             if (!_isMergedSubscription && enabledCount > 0)
               OutlinedButton.icon(
                 onPressed:

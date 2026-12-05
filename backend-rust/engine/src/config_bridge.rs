@@ -4,7 +4,7 @@ use crate::{
     protocol::{
         anytls::AnyTlsConfig,
         hysteria2::Hysteria2Config,
-        ss::{ShadowsocksCipher, ShadowsocksConfig},
+        ss::ShadowsocksConfig,
         trojan::TrojanConfig,
         vless::{VlessConfig, VlessNetwork, VlessSecurity},
     },
@@ -289,6 +289,37 @@ pub fn validate_node(node: &serde_json::Value) -> io::Result<()> {
     proxy.into_spec().map(|_| ())
 }
 
+#[cfg(test)]
+mod ss2022_tests {
+    use super::*;
+    use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine};
+    use serde_json::json;
+
+    #[test]
+    fn validates_ss2022_keys_at_import() {
+        for (cipher, len, eih) in [
+            ("2022-blake3-aes-128-gcm", 16, true),
+            ("2022-blake3-aes-256-gcm", 32, true),
+            ("2022-blake3-chacha20-poly1305", 32, false),
+        ] {
+            let validate = |password: &str| validate_node(&json!({
+                "name":"fixture", "type":"ss", "server":"example.org", "port":443, "cipher":cipher, "password":password
+            }));
+            let padded = STANDARD.encode(vec![0xfb; len]);
+            let unpadded = STANDARD_NO_PAD.encode(vec![0xff; len]);
+            validate(&padded).unwrap();
+            validate(&unpadded).unwrap();
+            let multi = validate(&format!("{padded}:{unpadded}:{padded}"));
+            if eih { multi.unwrap(); } else { assert_eq!(multi.unwrap_err().kind(), io::ErrorKind::InvalidInput); }
+            for bad in [String::new(), format!(":{padded}"), format!("{padded}:"), format!("{padded}:?"),
+                format!("{}:{padded}", STANDARD.encode(vec![0; len - 1])), STANDARD.encode(vec![0; len + 1]),
+                format!("{padded}=")] {
+                assert_eq!(validate(&bad).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+}
+
 impl Proxy {
     fn into_spec(self) -> io::Result<NodeSpec> {
         if self.server.is_empty() || self.port == 0 {
@@ -394,11 +425,9 @@ impl Proxy {
                 };
                 NodeSpec::Socks5(server, credentials)
             }
-            Protocol::Ss { cipher, password } => NodeSpec::Shadowsocks(ShadowsocksConfig {
-                server,
-                cipher: ShadowsocksCipher::from_str(&cipher)?,
-                password,
-            }),
+            Protocol::Ss { cipher, password } => NodeSpec::Shadowsocks(
+                ShadowsocksConfig::parse(server, &cipher, password)?
+            ),
             Protocol::Trojan { password, network, ws_opts, grpc_opts, alpn } => {
                 tls.alpn = alpn.into_iter().map(String::into_bytes).collect();
                 if tls.alpn.is_empty() && network.as_deref() == Some("grpc") {

@@ -43,6 +43,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn static_socks_list_round_trips_credentials_and_names() {
+        let input =
+            "# exports\n192.0.2.1:1080:al%ice:p@:/?%+\nbob:p@ss@[2001:db8::2]:65535#英国 London";
+        let catalog = parse(input, true, normalize_node).unwrap();
+        assert_eq!(catalog.proxies.len(), 2);
+        for (node, (name, user, pass)) in catalog.proxies.iter().zip([
+            ("192.0.2.1:1080", "al%ice", "p@:/?%+"),
+            ("英国 London", "bob", "p@ss"),
+        ]) {
+            assert_eq!(node["name"], name);
+            assert_eq!(node["username"], user);
+            assert_eq!(node["password"], pass);
+            let OriginalNode::Link(link) = &catalog.originals[name] else {
+                panic!("expected URI")
+            };
+            assert_eq!(node::parse(link, None).unwrap(), *node);
+        }
+    }
+
+    #[test]
+    fn socks_uri_list_rejects_one_sided_authentication() {
+        for line in ["socks5://alice@host:80", "socks://:pass@host:80"] {
+            let text = format!("socks5://example.test:1080#First\n{line}");
+            let error = parse(&text, true, normalize_node).err().unwrap();
+            assert!(
+                error.to_string().contains("同时提供用户名和密码"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_socks_list_rejects_whole_source_on_invalid_line() {
+        for bad in [
+            "not a node",
+            "host:x:u:p",
+            "host:0:u:p",
+            "host:65536:u:p",
+            "host:80:user",
+            "host:80::pass",
+            "u:@host:80",
+            "bad/host:80:u:p",
+            "999.0.0.1:80:u:p",
+        ] {
+            let text = format!("first.example:1234:user:pass\n{bad}");
+            let err = parse(&text, true, normalize_node).err().unwrap();
+            assert!(err.to_string().contains("line 2"), "{err}");
+        }
+    }
+
+    #[test]
     fn throne_warp_subscription_preserves_keys_addresses_and_peer_settings() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let key = STANDARD.encode([251; 32]);
@@ -223,7 +274,19 @@ pub(crate) fn normalize_node(mut n: Value) -> Result<Value> {
         "invalid node endpoint or name"
     );
     let required: &[&str] = match n["type"].as_str() {
-        Some("socks5") => &[],
+        Some("socks5") => {
+            ensure!(
+                match (n.get("username"), n.get("password")) {
+                    (None, None) => true,
+                    (Some(u), Some(p)) =>
+                        u.as_str().is_some_and(|v| !v.is_empty())
+                            && p.as_str().is_some_and(|v| !v.is_empty()),
+                    _ => false,
+                },
+                "SOCKS5 认证需要同时提供用户名和密码"
+            );
+            &[]
+        }
         Some("ss") => &["cipher", "password"],
         Some("vless" | "vmess") => &["uuid"],
         Some("tuic") => &["uuid", "password"],
@@ -298,33 +361,138 @@ pub(crate) fn sanitize_provider(name: &str, def: &Value) -> Option<Value> {
     )
 }
 
+fn has_uri_scheme(line: &str) -> bool {
+    line.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+fn proxy_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+}
+
+fn host_field(text: &str) -> Result<(&str, &str)> {
+    if text.starts_with('[') {
+        let end = text.find("]:").context("expected [IPv6]:port")? + 1;
+        Ok((&text[..end], &text[end + 1..]))
+    } else {
+        text.split_once(':').context("expected SOCKS5 host:port")
+    }
+}
+
+// Identify endpoint syntax without treating YAML mapping keys as proxy lines.
+fn looks_like_static_socks(line: &str) -> bool {
+    !has_uri_scheme(line)
+        && !line.starts_with(['{', '"', '\''])
+        && host_field(line).is_ok_and(|(field, rest)| {
+            !field.is_empty()
+                && !field.chars().any(char::is_whitespace)
+                && !rest.starts_with(char::is_whitespace)
+                && (rest.contains(':') || rest.contains('@'))
+        })
+}
+
+fn static_socks_uri(line: &str) -> Result<String> {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    ensure!(
+        !line.chars().any(|c| c.is_control() || c == '\u{fffd}'),
+        "invalid character in SOCKS5 proxy line"
+    );
+    let (address, name) = line.split_once('#').unwrap_or((line, ""));
+    let (first, rest) = host_field(address)?;
+    let (host, port, user, pass) = match rest.split_once(':') {
+        Some((port, auth)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            let (user, pass) = auth
+                .split_once(':')
+                .context("SOCKS5 认证需要同时提供用户名和密码")?;
+            (first, port, user, pass)
+        }
+        _ if address.contains('@') => {
+            let (auth, endpoint) = address.rsplit_once('@').unwrap();
+            let (user, pass) = auth
+                .split_once(':')
+                .context("SOCKS5 认证需要同时提供用户名和密码")?;
+            let (host, port) = host_field(endpoint)?;
+            (host, port, user, pass)
+        }
+        Some(_) => bail!("invalid SOCKS5 port"),
+        None => bail!("expected authenticated SOCKS5 proxy line"),
+    };
+    let valid_host = if host.starts_with('[') && host.ends_with(']') {
+        host[1..host.len() - 1]
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        host.parse::<std::net::Ipv4Addr>().is_ok()
+    } else {
+        let domain = host.strip_suffix('.').unwrap_or(host);
+        domain.len() <= 253
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    };
+    ensure!(valid_host, "invalid SOCKS5 host");
+    ensure!(
+        port.bytes().all(|b| b.is_ascii_digit()),
+        "invalid SOCKS5 port"
+    );
+    let port = port.parse::<u16>().context("invalid SOCKS5 port")?;
+    ensure!(port > 0, "invalid SOCKS5 port");
+    ensure!(
+        !user.is_empty() && !pass.is_empty(),
+        "SOCKS5 认证需要同时提供用户名和密码"
+    );
+    let endpoint = format!("{host}:{port}");
+    let name = if name.trim().is_empty() {
+        &endpoint
+    } else {
+        name.trim()
+    };
+    Ok(format!(
+        "socks5://{}:{}@{endpoint}#{}",
+        utf8_percent_encode(user, NON_ALPHANUMERIC),
+        utf8_percent_encode(pass, NON_ALPHANUMERIC),
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    ))
+}
+
 pub(crate) fn parse(
     text: &str,
-    strict: bool,
+    strict_rules: bool,
     validate_node: impl Fn(Value) -> Result<Value>,
 ) -> Result<Catalog> {
     let text = text.trim_start_matches('\u{feff}');
     let plain = text.trim();
-    if !plain.contains("://")
-        && !plain.contains("proxies:")
-        && !plain.starts_with('{')
-        && notice(plain)
-    {
+    let first_uri = proxy_lines(plain).next().is_some_and(|(_, line)| has_uri_scheme(line));
+    let has_raw = proxy_lines(plain).any(|(_, line)| looks_like_static_socks(line));
+    let inline = first_uri || has_raw;
+    if !inline && !plain.contains("proxies:") && !plain.starts_with('{') && notice(plain) {
         return Err(Announcement.into());
     }
-    let doc: Value = if plain
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .is_some_and(|l| {
-            l.split_once("://")
-                .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric()))
-        }) {
+    let doc: Value = if first_uri || (has_raw && proxy_lines(plain).all(|(_, line)| {
+        has_uri_scheme(line) || looks_like_static_socks(line)
+    })) {
         Value::Null
     } else {
-        yaml_serde::from_str(text).map_err(|_| anyhow!("invalid subscription syntax"))?
+        // A mixed candidate can be a structured profile or a broken proxy list.
+        // Only the list parser can report the offending physical line in the latter.
+        match yaml_serde::from_str(text) {
+            Ok(value) => value,
+            Err(_) if has_raw => Value::Null,
+            Err(_) => bail!("invalid subscription syntax"),
+        }
     };
     let mut rule_providers = BTreeMap::new();
+    let mut strict_socks_list = false;
     let (nodes, rules) = if doc.is_object() {
         let nodes = if let Some(outbounds) = doc.get("outbounds") {
             outbounds
@@ -356,7 +524,7 @@ pub(crate) fn parse(
             }
         }
         let rules = match doc.get("rules") {
-            Some(rules) if strict => {
+            Some(rules) if strict_rules => {
                 serde_json::from_value(rules.clone()).context("invalid subscription rules")?
             }
             Some(rules) => rules
@@ -371,39 +539,50 @@ pub(crate) fn parse(
         (nodes, rules)
     } else {
         let decoded;
-        let lines = if text.contains("://") {
+        let lines = if inline {
             text
         } else {
             decoded = node::decode(&text.split_whitespace().collect::<String>())
                 .map_err(|_| anyhow!("invalid subscription encoding"))?;
             &decoded
         };
-        if !lines.contains("://") && notice(lines) {
+        let mut schemes =
+            proxy_lines(lines).filter_map(|(_, line)| line.split_once("://").map(|(s, _)| s));
+        let socks_scheme =
+            |s: &str| s.eq_ignore_ascii_case("socks5") || s.eq_ignore_ascii_case("socks");
+        strict_socks_list = proxy_lines(lines).any(|(_, line)| looks_like_static_socks(line))
+            || (schemes.next().is_some_and(socks_scheme) && schemes.all(socks_scheme));
+        if !strict_socks_list && !lines.contains("://") && notice(lines) {
             return Err(Announcement.into());
         }
-        let nodes = lines
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|line| {
-                let original = if text.contains("://") {
+        let nodes = proxy_lines(lines)
+            .map(|(number, line)| -> Result<_> {
+                let normalized;
+                let line = if strict_socks_list && !has_uri_scheme(line) {
+                    normalized =
+                        static_socks_uri(line).map_err(|e| anyhow!("line {number}: {e}"))?;
+                    &normalized
+                } else {
+                    line
+                };
+                let original = if inline {
                     OriginalNode::Link(line.to_owned())
                 } else {
                     OriginalNode::Base64(line.to_owned())
                 };
                 let parsed = (|| {
-                // Providers also put notices in fragments of intentionally unusable URIs.
-                if let Some((_, fragment)) = line.rsplit_once('#') {
-                    let name = percent_encoding::percent_decode_str(fragment).decode_utf8()?;
-                    if notice(&name) {
-                        return Err(Announcement.into());
+                    // Providers also put notices in fragments of intentionally unusable URIs.
+                    if let Some((_, fragment)) = line.rsplit_once('#') {
+                        let name = percent_encoding::percent_decode_str(fragment).decode_utf8()?;
+                        if notice(&name) {
+                            return Err(Announcement.into());
+                        }
                     }
-                }
                     node::parse(line, None).map_err(|_| anyhow!("invalid subscription node URI"))
                 })();
-                (parsed, original)
+                Ok((parsed, original))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         (nodes, Vec::new())
     };
     let mut proxies = Vec::new();
@@ -412,7 +591,7 @@ pub(crate) fn parse(
     let mut announcements = 0;
     let mut skipped = 0;
     let total = nodes.len();
-    for (index, (candidate, original)) in nodes.into_iter().enumerate() {
+    for (candidate, original) in nodes {
         let candidate = candidate.and_then(|node| {
             if node["name"].as_str().is_some_and(notice) {
                 return Err(Announcement.into());
@@ -430,12 +609,7 @@ pub(crate) fn parse(
                 }
             }
             Err(error) if error.is::<Announcement>() => announcements += 1,
-            Err(error) if strict && doc.get("outbounds").is_none() => {
-                return Err(error.context(format!(
-                    "invalid subscription node at position {}",
-                    index + 1
-                )));
-            }
+            Err(error) if strict_socks_list => return Err(error),
             // sing-box profiles and partial-import sources may contain non-proxy entries.
             Err(_) => skipped += 1,
         }

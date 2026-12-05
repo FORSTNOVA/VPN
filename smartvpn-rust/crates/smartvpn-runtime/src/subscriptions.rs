@@ -72,8 +72,8 @@ pub(crate) fn source_label(source: &str) -> Result<String> {
     if is_web_source(source) {
         return Ok(crate::store::web_url(source)?.host_str().unwrap().into());
     }
-    let node = validate_node(node::parse(source, None)?)?;
-    Ok(node["name"].as_str().unwrap().into())
+    let catalog = parse(source)?;
+    Ok(catalog.proxies[0]["name"].as_str().unwrap().into())
 }
 fn is_web_source(source: &str) -> bool {
     source.split_once(':').is_some_and(|(scheme, _)| {
@@ -654,6 +654,49 @@ mod tests {
 #[cfg(test)]
 mod download_tests {
     use super::*;
+    #[test]
+    fn saves_and_fetches_multiline_inline_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let source = "socks5://a:b@one.example:1080#First\nsocks5://two.example:1081#Second";
+        let label = source_label(source).unwrap();
+        assert_eq!(label, "First");
+        let sub = store
+            .add_sub(&json!({"label":label, "url":source}))
+            .unwrap();
+        let fetched = store
+            .fetch(sub["id"].as_str().unwrap(), true, None)
+            .unwrap();
+        assert_eq!(fetched["nodes"], 2);
+    }
+    #[test]
+    fn refreshes_remote_static_socks_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr();
+        let mock = std::thread::spawn(move || {
+            for body in [
+                "one.test:1080:user:pass",
+                "one.test:1080:user:newpass\ntwo.test:1081:user:pass",
+            ] {
+                let request = server.recv().unwrap();
+                assert_eq!(request.url(), "/download");
+                request
+                    .respond(tiny_http::Response::from_string(body))
+                    .unwrap();
+            }
+        });
+        let sub = store
+            .add_sub(&json!({"label":"fixture","url":format!("http://{addr}/download")}))
+            .unwrap();
+        let id = sub["id"].as_str().unwrap();
+        for expected in [1, 2] {
+            assert_eq!(store.fetch(id, true, None).unwrap()["nodes"], expected);
+        }
+        mock.join().unwrap();
+    }
+
     #[test]
     fn follows_redirect_and_retries_announcements_with_clash_format() {
         let dir = tempfile::tempdir().unwrap();
