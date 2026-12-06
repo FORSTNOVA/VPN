@@ -1,5 +1,15 @@
 part of '../main.dart';
 
+/// Engine identity reported by GET /api/state across the two Rust hosts.
+String? _rustKernelName(Map<String, dynamic> state) {
+  if (state['edition'] == 'rust-pure') return state['kernel'] as String;
+  if (state['mihomoPath'] == 'pure-rust-engine' ||
+      state['mihomoResolved'] == 'libsmartvpn_engine.so') {
+    return 'smartvpn-engine';
+  }
+  return null;
+}
+
 /// The Rhodes Island Subscription & Kernel Operations (订阅 / 内核).
 /// Manages multi-subscription merge, single-source quota, manual overrides,
 /// and secondary advanced kernel/TUN environments.
@@ -187,10 +197,12 @@ extension _SubscriptionPage on _HomePageState {
         padding: EdgeInsets.zero,
         child: ExpansionTile(
             title: const Text('内核与底层环境'),
-            subtitle: const Text('程序路径、权限与 TUN 配置'),
+            subtitle: const Text('代理内核、权限与 TUN 配置'),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             expandedCrossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (_rustKernel case final kernel?)
+                _KeyValueRow(label: '代理内核', value: '纯 Rust 引擎 ($kernel)'),
               if (Platform.isAndroid) ...[
                 const Text(
                   '内核随应用原生编译打包，没有外置路径需要配置；底层虚拟网卡由 Android VpnService 统一管理。',
@@ -209,17 +221,18 @@ extension _SubscriptionPage on _HomePageState {
                   valueColor: _elevated ? Tokens.ok : Tokens.warn,
                 ),
               ] else ...[
-                TextField(
-                  controller: _mihomo,
-                  enabled: !_connected && !_busy,
-                  decoration: InputDecoration(
-                    labelText: 'Mihomo 程序路径',
-                    hintText: _mihomoResolved.isEmpty
-                        ? '留空则使用配置目录下的 mihomo.exe'
-                        : '留空则使用 $_mihomoResolved',
-                    prefixIcon: const Icon(Icons.memory_rounded, size: 18),
-                  ),
-                ),
+                if (_rustKernel == null && _mihomoResolved.isNotEmpty)
+                  TextField(
+                    controller: _mihomo,
+                    enabled: !_connected && !_busy,
+                    decoration: InputDecoration(
+                      labelText: 'Mihomo 程序路径',
+                      hintText: '留空则使用 $_mihomoResolved',
+                      prefixIcon: const Icon(Icons.memory_rounded, size: 18),
+                    ),
+                  )
+                else if (_rustKernel == null)
+                  const _KeyValueRow(label: '代理内核', value: '尚未取得内核信息'),
                 const SizedBox(height: 16),
                 Row(children: [
                   Icon(

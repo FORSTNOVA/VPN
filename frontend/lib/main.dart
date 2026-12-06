@@ -88,7 +88,9 @@ class SmartVpnApp extends StatelessWidget {
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.startupConnect = false});
+  const HomePage({super.key, this.startupConnect = false, this.serviceRequest});
+  final Future<Map<String, dynamic>> Function(String method, String route,
+      {Map<String, dynamic>? body})? serviceRequest;
   final bool startupConnect;
 
   @override
@@ -156,7 +158,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       failed: 0,
       lastError: '');
   HealthSummary? _health;
-  String _lockedRegion = '';
+  final _regionLock = ValueNotifier<String>('');
+  String get _lockedRegion => _regionLock.value;
   String _activeRegion = '';
   bool _blocked = false;
   String _blockReason = '';
@@ -248,6 +251,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _homePath = '';
   bool _portable = false;
   String _mihomoResolved = '';
+  String? _rustKernel;
 
   int get _poolSize => _health?.poolSize ?? 0;
   HealthParams get _healthParams =>
@@ -269,7 +273,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _lifecycle.setMethodCallHandler(_handleLifecycleCall);
     unawaited(_loadDesktopPetSettings());
-    unawaited(_startService());
+    unawaited(widget.serviceRequest == null ? _startService() : _loadState());
     if (Platform.isWindows) unawaited(_startupSetting());
   }
 
@@ -564,6 +568,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _mihomo.dispose();
     _wintun.dispose();
     _nodeSearch.dispose();
+    _regionLock.dispose();
     super.dispose();
   }
 
@@ -682,7 +687,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await _host.invokeMethod<void>('disconnect');
   }
 
-  Future<Map<String, dynamic>> _request(
+  late final _request = widget.serviceRequest ?? _requestLocalService;
+
+  Future<Map<String, dynamic>> _requestLocalService(
     String method,
     String route, {
     Map<String, dynamic>? body,
@@ -750,6 +757,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _homePath = value['home'] as String? ?? '';
       _portable = value['portable'] as bool? ?? false;
       _mihomoResolved = value['mihomoResolved'] as String? ?? '';
+      _rustKernel = _rustKernelName(value);
     });
     await _loadNodes();
     await _loadRegions();
@@ -762,7 +770,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _applyRegionState(Map<String, dynamic> value) {
-    _lockedRegion = value['lockedRegion'] as String? ?? '';
+    _regionLock.value = value['lockedRegion'] as String? ?? '';
     _activeRegion = value['activeRegion'] as String? ?? '';
     _blocked = value['blocked'] as bool? ?? false;
     _blockReason = value['blockReason'] as String? ?? '';
@@ -2097,7 +2105,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _regionPool = (value['pool'] as List<dynamic>? ?? const [])
           .whereType<String>()
           .toList(growable: false);
-      _lockedRegion = value['lockedRegion'] as String? ?? _lockedRegion;
+      _regionLock.value = value['lockedRegion'] as String? ?? _lockedRegion;
       _regionJob =
           RegionJob.fromJson(value['job'] as Map<String, dynamic>? ?? const {});
     });
@@ -2826,12 +2834,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _showMobileMoreSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: Tokens.surfaceElevated,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (context) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -2860,77 +2870,47 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ],
               ),
               const SizedBox(height: 14),
-              ListTile(
-                dense: true,
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Tokens.surface,
-                    borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                    border: Border.all(color: Tokens.hairline),
-                  ),
-                  child: const Icon(Icons.security_rounded,
-                      size: 18, color: Tokens.yellow),
-                ),
-                title: const Text('保护策略',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                subtitle: Text(
-                  _lockedRegion.isEmpty
-                      ? '地区锁定与健康池管理'
-                      : '已锁定 $_lockedRegion (候选池: $_poolSize)',
-                  style: Tokens.hint,
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-                onTap: () {
-                  Navigator.pop(context);
-                  _goTo(_AppPage.region);
-                },
-              ),
-              ListTile(
-                dense: true,
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Tokens.surface,
-                    borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                    border: Border.all(color: Tokens.hairline),
-                  ),
-                  child: const Icon(Icons.build_circle_outlined,
-                      size: 18, color: Tokens.cyan),
-                ),
-                title: const Text('工具',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                subtitle: const Text('网络诊断、定向巡检与测速', style: Tokens.hint),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-                onTap: () {
-                  Navigator.pop(context);
-                  _goTo(_AppPage.checks);
-                },
-              ),
-              ListTile(
-                dense: true,
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Tokens.surface,
-                    borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                    border: Border.all(color: Tokens.hairline),
-                  ),
-                  child: const Icon(Icons.receipt_long_rounded,
-                      size: 18, color: Tokens.yellow),
-                ),
-                title: const Text('日志中心',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                subtitle: const Text('代理链测速、节点切换、内核与服务日志', style: Tokens.hint),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-                onTap: () {
-                  Navigator.pop(context);
-                  _goTo(_AppPage.logs);
-                },
-              ),
+              LayoutBuilder(builder: (context, constraints) {
+                const gap = 8.0;
+                final width = (constraints.maxWidth - gap) / 2;
+                return Wrap(spacing: gap, runSpacing: gap, children: [
+                  for (final (page, title, subtitle) in [
+                    (_AppPage.region, '保护策略', ValueListenableBuilder<String>(
+                      valueListenable: _regionLock,
+                      builder: (context, region, child) => Text(
+                        region.isEmpty ? '未锁定' : '已锁定 $region', style: Tokens.hint),
+                    )),
+                    (_AppPage.checks, '工具', const Text('诊断 · 定时通路检测', style: Tokens.hint)),
+                    (_AppPage.logs, '日志中心', const Text('连接与内核日志', style: Tokens.hint)),
+                  ])
+                    SizedBox(
+                      width: width,
+                      child: OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          alignment: Alignment.centerLeft,
+                          padding: const EdgeInsets.all(12),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(context);
+                          _goTo(page);
+                        },
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              Icon(page.icon, size: 18,
+                                  color: page == _AppPage.checks ? Tokens.cyan : Tokens.yellow),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(title)),
+                            ]),
+                            const SizedBox(height: 4),
+                            subtitle,
+                          ],
+                        ),
+                      ),
+                    ),
+                ]);
+              }),
               if (Platform.isWindows) ...[
                 const Divider(height: 18),
                 SwitchListTile(

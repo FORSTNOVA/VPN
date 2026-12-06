@@ -681,9 +681,10 @@ class _EmptyState extends StatelessWidget {
 
 /// A readout line: label in muted type, value in tabular figures.
 class _Stats extends StatelessWidget {
-  const _Stats({required this.items});
+  const _Stats({required this.items, this.actions = const {}});
 
   final List<(String, String)> items;
+  final Map<String, VoidCallback?> actions;
 
   @override
   Widget build(BuildContext context) => Wrap(
@@ -691,13 +692,19 @@ class _Stats extends StatelessWidget {
         runSpacing: 12,
         children: [
           for (final (label, value) in items)
-            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(label, style: Tokens.hint),
-              const SizedBox(height: 3),
-              Text(value, style: Tokens.number),
-            ]),
+            _item(label, value),
         ],
       );
+
+  Widget _item(String label, String value) {
+    final content = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: Tokens.hint),
+      const SizedBox(height: 3),
+      Text(value, style: Tokens.number),
+    ]);
+    final action = actions[label];
+    return action == null ? content : InkWell(onTap: action, child: content);
+  }
 }
 
 /// Tactical Key-Value Row with technical formatting.
@@ -757,6 +764,7 @@ class _PathSurface extends StatelessWidget {
     required this.connected,
     required this.stats,
     this.onTapNode,
+    this.onTapRegion,
   });
 
   final String stateLabel;
@@ -765,6 +773,7 @@ class _PathSurface extends StatelessWidget {
   final bool connected;
   final List<(String, String)> stats;
   final VoidCallback? onTapNode;
+  final VoidCallback? onTapRegion;
 
   @override
   Widget build(BuildContext context) {
@@ -829,7 +838,7 @@ class _PathSurface extends StatelessWidget {
         const SizedBox(height: 14),
         const Divider(),
         const SizedBox(height: 12),
-        _Stats(items: stats),
+        _Stats(items: stats, actions: {'锁定地区': onTapRegion}),
       ]),
     );
   }
@@ -891,11 +900,14 @@ class _PathSurface extends StatelessWidget {
         ),
       );
 
-  Widget _buildExitBadge(bool isConnected) => _Badge(
-        label: regionLabel,
-        color: isConnected ? Tokens.cyan : Tokens.inkMuted,
-        tint: isConnected ? Tokens.cyanTint : Tokens.idleTint,
-        showDot: true,
+  Widget _buildExitBadge(bool isConnected) => InkWell(
+        onTap: onTapRegion,
+        child: _Badge(
+          label: regionLabel,
+          color: isConnected ? Tokens.cyan : Tokens.inkMuted,
+          tint: isConnected ? Tokens.cyanTint : Tokens.idleTint,
+          showDot: true,
+        ),
       );
 }
 

@@ -81,6 +81,7 @@ extension _ConnectPage on _HomePageState {
           : (_lockedRegion.isNotEmpty ? '锁定 $_lockedRegion' : '未锁定'),
       connected: _protectedNow,
       onTapNode: () => _goTo(_AppPage.nodes),
+      onTapRegion: () => _goTo(_AppPage.region),
       stats: [
         (
           '出口',
@@ -103,6 +104,12 @@ extension _ConnectPage on _HomePageState {
       probe: Wrap(children: [
         hops.isEmpty ? const Tooltip(message: '选择具体节点或连接后可测当前路径', child: TextButton(onPressed: null, child: Text('测试真连接延迟'))) : PathProbeButton(book: _probes.forBackups(_homeSpeedBackups), hops: hops, title: '测试真连接延迟'),
         PathSpeedButton(book: _speeds, hops: hops, backups: _homeSpeedBackups),
+        _chainShortcut(),
+        TextButton.icon(
+          onPressed: () => _goTo(_AppPage.checks),
+          icon: const Icon(Icons.build_circle_outlined, size: 16),
+          label: const Text('诊断与工具'),
+        ),
       ]),
       onToggle: _toggleConnection,
       statusDetail: protectionStateDetail(
@@ -220,14 +227,12 @@ extension _ConnectPage on _HomePageState {
 
       const SizedBox(height: 22),
 
-      // 6. Purposeful Core Configuration Sections
+      _quickControls(tunMode),
+      const SizedBox(height: 14),
       _Panel(
         padding: EdgeInsets.zero,
         child: ExpansionTile(
-            title: const Text('代理模式与分流'),
-            subtitle: Text(Platform.isAndroid
-                ? 'VPN 全设备'
-                : (tunMode ? 'TUN 全设备' : '系统代理')),
+            title: const Text('高级与系统设置'),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             expandedCrossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -256,29 +261,6 @@ extension _ConnectPage on _HomePageState {
                     trailing: const Icon(Icons.edit_outlined),
                     onTap: _busy || _connected ? null : _editSocksPort,
                   ),
-                SizedBox(
-                  width: 320,
-                  child: SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(
-                        value: 'system-proxy',
-                        label: Text('系统代理'),
-                        icon: Icon(Icons.language_rounded, size: 16),
-                      ),
-                      ButtonSegment(
-                        value: 'tun',
-                        label: Text('TUN 全设备'),
-                        icon: Icon(Icons.vpn_lock_rounded, size: 16),
-                      ),
-                    ],
-                    selected: {_connectionMode},
-                    onSelectionChanged: _busy || _connected
-                        ? null
-                        : (selection) =>
-                            unawaited(_setConnectionMode(selection.first)),
-                  ),
-                ),
-                const SizedBox(height: 12),
                 Text(
                   tunMode
                       ? 'TUN 由内核创建虚拟网卡接管系统默认路由，不遵循系统代理的命令行及后台程序也会进入隧道。'
@@ -286,77 +268,7 @@ extension _ConnectPage on _HomePageState {
                   style: Tokens.small,
                 ),
               ],
-              const SizedBox(height: 14),
-              const Divider(),
               const SizedBox(height: 12),
-              if (tunMode || Platform.isAndroid) ...[
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('国内加速'),
-                  subtitle: const Text(
-                      '国内服务的 TCP 连接直连，包括网页和游戏端口。开启时同时启用两项保护，可分别调整。',
-                      style: Tokens.small),
-                  value: _domesticWeb,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          domesticWeb: value)),
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('WebRTC 防泄露'),
-                  subtitle: const Text('公网 UDP 经节点中继；节点不支持时阻断，通话可能受影响。',
-                      style: Tokens.small),
-                  value: _webRTCProtection,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          webRTCProtection: value)),
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('DNS 防泄露'),
-                  subtitle: const Text('国内名单走国内加密 DNS；国外及未识别域名经节点加密解析。',
-                      style: Tokens.small),
-                  value: _dnsProtection,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          dnsProtection: value)),
-                ),
-              ],
-              if (_siteRoutes case final routes?)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('网址分流'),
-                  subtitle: Text(_connected ? '共 ${routes.length} 条 · 断开连接后可修改' : '共 ${routes.length} 条 · 按域名选择路由策略'),
-                  trailing: const Icon(Icons.edit_outlined),
-                  enabled: !_busy && !_connected,
-                  onTap: () async {
-                    final result = await editSiteRoutes(context, routes, _nodes.map((n) => n.name).toList(), _probes, _speeds, nodeLabels: _displayLabels);
-                    if (result != null && mounted) {
-                      await _updateTunnelSettings({'siteRoutes': result});
-                    }
-                  },
-                ),
-              if (_appGroups ?? const [] case final groups)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('软件分组分流'),
-                  subtitle: Text(groups.isEmpty
-                      ? '未配置分组'
-                      : '已启用 ${groups.where((g) => g['enabled'] == true).length}/${groups.length} 个分组（共 ${groups.fold<int>(0, (sum, g) => sum + (g['apps'] as List).length)} 项应用）'),
-                  trailing: const Icon(Icons.edit_outlined),
-                  enabled: !_busy && !_connected,
-                  onTap: () async {
-                    final result = await editAppGroups(context, groups,
-                        _nodes.map((n) => n.name).toList(), Platform.isAndroid,
-                        probes: _probes, speeds: _speeds, nodeLabels: _displayLabels, chains: _appGroupChains);
-                    if (result != null && mounted) {
-                      await _updateTunnelSettings({'appGroups': result});
-                    }
-                  },
-                ),
               if (_domesticWeb ||
                   !(_webRTCProtection || _dnsProtection) ||
                   !(tunMode || Platform.isAndroid))
@@ -382,6 +294,103 @@ extension _ConnectPage on _HomePageState {
           ),
         ),
     ]);
+  }
+
+  Widget _quickControls(bool tunMode) {
+    final editable = !_busy && !_connected;
+    final routes = _siteRoutes;
+    final groups = _appGroups;
+    return _Panel(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('快捷控制与分流', style: Tokens.section),
+        if (_connected) const Text('断开连接后可切换模式或修改分流。', style: Tokens.hint),
+        const SizedBox(height: 10),
+        if (Platform.isWindows) ...[
+          SizedBox(
+            width: 320,
+            child: SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'system-proxy',
+                  label: Text('系统代理'),
+                  icon: Icon(Icons.language_rounded, size: 16),
+                ),
+                ButtonSegment(
+                  value: 'tun',
+                  label: Text('TUN 全设备'),
+                  icon: Icon(Icons.vpn_lock_rounded, size: 16),
+                ),
+              ],
+              selected: {_connectionMode},
+              onSelectionChanged: !editable
+                  ? null
+                  : (selection) =>
+                      unawaited(_setConnectionMode(selection.first)),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          if (tunMode || Platform.isAndroid) ...[
+            FilterChip(
+              label: const Text('国内加速'),
+              tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',
+              selected: _domesticWeb,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, domesticWeb: v)
+                  : null,
+            ),
+            FilterChip(
+              label: const Text('WebRTC 防泄露'),
+              tooltip: '公网 UDP 经节点中继，节点不支持时阻断。',
+              selected: _webRTCProtection,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, webRTCProtection: v)
+                  : null,
+            ),
+            FilterChip(
+              label: const Text('DNS 防泄露'),
+              tooltip: '国内名单走国内加密 DNS，其他域名经节点加密解析。',
+              selected: _dnsProtection,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, dnsProtection: v)
+                  : null,
+            ),
+          ],
+          OutlinedButton.icon(
+            icon: const Icon(Icons.language_rounded, size: 16),
+            label: Text(routes == null ? '网址分流' : '网址分流 (${routes.length})'),
+            onPressed: editable && routes != null
+                ? () async {
+                    final result = await editSiteRoutes(context, routes,
+                        _nodes.map((n) => n.name).toList(), _probes, _speeds,
+                        nodeLabels: _displayLabels);
+                    if (mounted && result != null) {
+                      await _updateTunnelSettings({'siteRoutes': result});
+                    }
+                  }
+                : null,
+          ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.apps_rounded, size: 16),
+            label: Text(groups == null
+                ? '软件分组'
+                : '软件分组 (${groups.where((g) => g['enabled'] == true).length}/${groups.length})'),
+            onPressed: editable && groups != null
+                ? () async {
+                    final result = await editAppGroups(context, groups,
+                        _nodes.map((n) => n.name).toList(), Platform.isAndroid,
+                        probes: _probes, speeds: _speeds,
+                        nodeLabels: _displayLabels, chains: _appGroupChains);
+                    if (mounted && result != null) {
+                      await _updateTunnelSettings({'appGroups': result});
+                    }
+                  }
+                : null,
+          ),
+        ]),
+      ]),
+    );
   }
 
   Future<void> _openGitHubRelease() async {

@@ -1,0 +1,304 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:smartvpn_windows/main.dart';
+import 'package:smartvpn_windows/tokens.dart';
+
+class _Service {
+  _Service(this.state);
+
+  final Map<String, dynamic> state;
+  final patches = <Map<String, dynamic>>[];
+  final probe = Completer<Map<String, dynamic>>();
+
+  Future<Map<String, dynamic>> request(String method, String route,
+      {Map<String, dynamic>? body}) async {
+    return switch ((method, route)) {
+      ('GET', '/api/state') => state,
+      ('GET', '/api/nodes') => {
+          'nodes': [
+            {'name': 'A', 'type': 'vless'}
+          ]
+        },
+      ('GET', '/api/nodes/probes') => {'results': []},
+      ('GET', '/api/regions') => {'lockedRegion': state['lockedRegion']},
+      ('GET', '/api/tun') => {'mode': state['connectionMode']},
+      ('GET', '/api/subscription/policy') => {'groups': [], 'rules': []},
+      ('GET', '/api/cfnext/panels') => {'panels': []},
+      ('GET', '/api/logs') => {
+          'events': [],
+          'serviceLogs': [],
+          'kernelLogs': []
+        },
+      ('POST', '/api/nodes/chain/probe') => await probe.future,
+      ('PUT', '/api/settings') => save(body!),
+      _ => throw UnsupportedError('$method $route'),
+    };
+  }
+
+  Map<String, dynamic> save(Map<String, dynamic> patch) {
+    patches.add(patch);
+    state.addAll(patch);
+    return {'ok': true};
+  }
+}
+
+Future<_Service> _pumpHome(WidgetTester tester, Map<String, dynamic> state,
+    {Size size = const Size(360, 640)}) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  const lifecycle = MethodChannel('smartvpn/lifecycle');
+  final channels = tester.binding.defaultBinaryMessenger;
+  channels.setMockMethodCallHandler(
+      lifecycle,
+      (call) async => switch (call.method) {
+            'getPetSettings' => {'enabled': false},
+            'startupConnect' => false,
+            'setStatus' => null,
+            _ => throw UnsupportedError(call.method),
+          });
+  addTearDown(() => channels.setMockMethodCallHandler(lifecycle, null));
+  final service = _Service(state);
+  await tester.pumpWidget(MaterialApp(
+    theme: Tokens.theme(),
+    home: HomePage(serviceRequest: service.request),
+  ));
+  await tester.pumpAndSettle();
+  return service;
+}
+
+Future<void> tap(WidgetTester tester, Finder target) async {
+  await tester.ensureVisible(target);
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+Finder nav(String label) =>
+    find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
+
+void main() {
+  testWidgets('route shortcuts measure, open tools and keep the full menu',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'chain': {
+        'enabled': true,
+        'hops': ['A', 'B']
+      },
+    });
+    await tap(tester, nav('线路'));
+    final measure = find.text('测全部延迟');
+    await tester.tap(measure);
+    await tester.pump();
+    final measuring = find.widgetWithText(OutlinedButton, '已测 0/1');
+    expect(tester.widget<OutlinedButton>(measuring).onPressed, isNull);
+    service.probe.complete({
+      'hops': ['A'],
+      'delay': 17,
+      'measured': 100
+    });
+    await tester.pumpAndSettle();
+    expect(measure, findsOneWidget);
+
+    await tap(tester, find.text('代理链 (2跳)'));
+    expect(find.text('新建代理链'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('订阅分流'));
+    expect(find.text('订阅分组与分流'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('CFNext 面板'));
+    expect(find.widgetWithText(AlertDialog, 'CFNext 面板'), findsOneWidget);
+    await tap(tester, find.text('关闭'));
+    await tap(tester, find.text('生成 WARP'));
+    expect(find.text('同意并生成'), findsOneWidget);
+    await tap(tester, find.text('取消'));
+    await tap(tester, find.byTooltip('线路工具'));
+    expect(find.text('测全部节点'), findsOneWidget);
+    expect(find.text('添加节点'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('home route badge, lock metric, chain and diagnostics navigate',
+      (tester) async {
+    await _pumpHome(tester, {
+      'lockedRegion': 'JP',
+      'chain': {
+        'enabled': true,
+        'hops': ['A', 'B']
+      },
+    });
+    for (final label in ['锁定 JP', '锁定地区']) {
+      await tap(tester, find.text(label));
+      expect(find.text('地区锁定'), findsOneWidget);
+      await tap(tester, nav('总览'));
+    }
+    await tap(tester, find.text('代理链 (2跳)'));
+    expect(find.text('新建代理链'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('诊断与工具'));
+    expect(find.text('全面连接检测'), findsOneWidget);
+  });
+
+  testWidgets('more sheet places destinations in two columns at 360px',
+      (tester) async {
+    await _pumpHome(tester, {'lockedRegion': 'JP'});
+    await tap(tester, nav('更多'));
+    Finder card(String title) => find.widgetWithText(OutlinedButton, title);
+    final region = tester.getRect(card('保护策略'));
+    final tools = tester.getRect(card('工具'));
+    final logs = tester.getRect(card('日志中心'));
+    expect(region.top, tools.top);
+    expect(region.right, lessThan(tools.left));
+    expect(logs.left, region.left);
+    expect(logs.top, greaterThan(region.bottom));
+    expect(find.text('已锁定 JP'), findsOneWidget);
+    await tap(tester, card('日志中心'));
+    expect(find.byTooltip('刷新日志'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final size in [const Size(360, 640), const Size(1280, 800)]) {
+    testWidgets('quick controls save changes at ${size.width}px',
+        (tester) async {
+      final service = await _pumpHome(
+          tester,
+          {
+            'connectionMode': 'tun',
+            'siteRoutes': [
+              {
+                'host': 'example.org',
+                'action': 'direct',
+                'includeSubdomains': true
+              }
+            ],
+            'appGroups': [
+              {
+                'name': '测试',
+                'enabled': true,
+                'apps': ['app.exe'],
+                'targetType': 'direct'
+              }
+            ],
+          },
+          size: size);
+      expect(find.text('SOCKS5 代理端口'), findsNothing);
+      for (final (label, field) in [
+        ('国内加速', 'domesticWeb'),
+        ('WebRTC 防泄露', 'webRTCProtection'),
+        ('DNS 防泄露', 'dnsProtection'),
+      ]) {
+        await tap(tester, find.text(label));
+        expect(service.patches.last, {'connectionMode': 'tun', field: true},
+            reason: label);
+        expect(
+            tester
+                .widget<FilterChip>(find.widgetWithText(FilterChip, label))
+                .selected,
+            isTrue);
+      }
+      await tap(tester, find.text('网址分流 (1)'));
+      await tap(tester, find.byTooltip('删除规则'));
+      await tap(tester, find.text('保存'));
+      expect(service.patches.last, {'siteRoutes': []});
+      expect(find.text('网址分流 (0)'), findsOneWidget);
+
+      await tap(tester, find.text('软件分组 (1/1)'));
+      await tap(
+          tester,
+          find.descendant(
+              of: find.byType(AlertDialog), matching: find.byType(Switch)));
+      await tap(tester, find.text('保存'));
+      expect(service.patches.last['appGroups'].single['enabled'], false);
+      expect(find.text('软件分组 (0/1)'), findsOneWidget);
+
+      await tap(tester, find.text('高级与系统设置'));
+      expect(find.byType(FilterChip), findsNWidgets(3));
+      if (Platform.isWindows) {
+        expect(find.text('SOCKS5 代理端口'), findsOneWidget);
+        await tap(tester, find.text('系统代理'));
+        expect(service.patches.last, {'connectionMode': 'system-proxy'});
+        expect(find.byType(FilterChip), findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('connected quick controls are read-only at ${size.width}px',
+        (tester) async {
+      await _pumpHome(
+          tester,
+          {
+            'connectionMode': 'tun',
+            'connected': true,
+            'tunActive': true,
+            'domesticWeb': true,
+            'siteRoutes': [],
+            'appGroups': [],
+          },
+          size: size);
+      expect(find.text('断开连接后可切换模式或修改分流。'), findsOneWidget);
+      if (Platform.isWindows) {
+        expect(
+            tester
+                .widget<SegmentedButton<String>>(
+                    find.byType(SegmentedButton<String>))
+                .onSelectionChanged,
+            isNull);
+      }
+      expect(tester.widgetList<FilterChip>(find.byType(FilterChip)).length, 3);
+      for (final chip
+          in tester.widgetList<FilterChip>(find.byType(FilterChip))) {
+        expect(chip.onSelected, isNull);
+      }
+      for (final label in ['网址分流 (0)', '软件分组 (0/0)']) {
+        expect(
+            tester
+                .widget<OutlinedButton>(
+                    find.widgetWithText(OutlinedButton, label))
+                .onPressed,
+            isNull);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final (state, expected) in <(Map<String, dynamic>, String)>[
+    (
+      {'edition': 'rust-pure', 'kernel': 'smartvpn-engine', 'mihomoPath': ''},
+      '纯 Rust 引擎 (smartvpn-engine)'
+    ),
+    (
+      {'edition': 'rust-pure', 'kernel': 'clash-rs', 'mihomoPath': 'old.exe'},
+      '纯 Rust 引擎 (clash-rs)'
+    ),
+    (
+      {
+        'mihomoPath': 'pure-rust-engine',
+        'mihomoResolved': 'libsmartvpn_engine.so'
+      },
+      '纯 Rust 引擎 (smartvpn-engine)'
+    ),
+    ({'mihomoPath': '', 'mihomoResolved': 'bin/mihomo.exe'}, 'Mihomo 程序路径'),
+  ]) {
+    testWidgets('subscription kernel reflects $state', (tester) async {
+      await _pumpHome(tester, state);
+      await tap(tester, nav('订阅'));
+      await tap(tester, find.text('内核与底层环境'));
+      expect(find.text(expected), findsOneWidget);
+      final field = find.widgetWithText(TextField, 'Mihomo 程序路径');
+      if (expected == 'Mihomo 程序路径') {
+        expect(tester.widget<TextField>(field).enabled, isTrue);
+        expect(find.text('留空则使用 bin/mihomo.exe'), findsOneWidget);
+      } else {
+        expect(field, findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    }, skip: Platform.isAndroid);
+  }
+}

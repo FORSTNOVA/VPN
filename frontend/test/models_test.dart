@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1164,12 +1165,12 @@ void main() {
       }
 
       // The connection page owns the power control and the route readout.
-      expect(find.text('代理模式与分流'), findsOneWidget);
-      await tester.ensureVisible(find.byType(ExpansionTile).first);
-      await tester.tap(find.byType(ExpansionTile).first);
-      await tester.pumpAndSettle();
-      expect(find.text('系统代理'), findsWidgets);
-      expect(find.text('TUN 全设备'), findsOneWidget);
+      expect(find.text('快捷控制与分流'), findsOneWidget);
+      expect(find.text('高级与系统设置'), findsOneWidget);
+      if (Platform.isWindows) {
+        expect(find.text('系统代理'), findsWidgets);
+        expect(find.text('TUN 全设备'), findsOneWidget);
+      }
       expect(find.text('本机'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, '启动代理连接'), findsOneWidget);
       // The connection page does not show the TUN panel in system-proxy mode.
@@ -1241,10 +1242,8 @@ void main() {
       await tester.ensureVisible(find.byType(ExpansionTile));
       await tester.tap(find.byType(ExpansionTile));
       await tester.pumpAndSettle();
-      expect(find.text('Mihomo 程序路径'), findsOneWidget);
-      // The path is the service's to decide, and the field says so rather than
-      // guessing a directory of its own.
-      expect(find.textContaining('留空则使用配置目录'), findsOneWidget);
+      expect(find.text('Mihomo 程序路径'), findsNothing);
+      expect(find.text('尚未取得内核信息'), findsOneWidget);
       // Offline the service has not reported a profile yet.
       expect(find.text('配置目录'), findsOneWidget);
       expect(find.text('订阅诊断'), findsOneWidget);

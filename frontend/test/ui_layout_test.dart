@@ -13,7 +13,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(const SmartVpnApp());
     await tester.pumpAndSettle();
-    final section = find.text('代理模式与分流');
+    final section = find.text('高级与系统设置');
     await tester.ensureVisible(section);
     await tester.tap(section);
     await tester.pumpAndSettle();
@@ -58,6 +58,8 @@ void main() {
     expect(tester.takeException(),isNull);
   });
   for (final size in [
+    const Size(360, 640),
+    const Size(1280, 800),
     const Size(390, 844),
     const Size(411, 890),
     const Size(800, 900),

@@ -32,7 +32,7 @@ extension _NodesPage on _HomePageState {
         (Platform.isAndroid &&
             MediaQuery.sizeOf(context).shortestSide < Tokens.mobileBreakpoint);
     return Column(children: [
-      if (mobile)
+      if (mobile) ...[
         Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Row(children: [
@@ -41,8 +41,40 @@ extension _NodesPage on _HomePageState {
                   tooltip: "线路工具",
                   icon: const Icon(Icons.tune),
                   onPressed: _mobileRouteTools)
-            ]))
-      else
+            ])),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: OutlinedButtonTheme(
+            data: OutlinedButtonThemeData(
+              style: OutlinedButtonTheme.of(context).style!.copyWith(
+                padding: const WidgetStatePropertyAll(
+                    EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+                minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
+              ),
+            ),
+            child: Row(spacing: 6, children: [
+              _measureAllNodesButton(label: '测全部延迟'),
+              _chainShortcut(),
+              OutlinedButton.icon(
+                onPressed: _openPolicy,
+                icon: const Icon(Icons.rule_folder_outlined, size: 16),
+                label: const Text('订阅分流'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _openCfPanels,
+                icon: const Icon(Icons.cloud_sync_outlined, size: 16),
+                label: const Text('CFNext 面板'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _showWarp(),
+                icon: const Icon(Icons.cloud_outlined, size: 16),
+                label: const Text('生成 WARP'),
+              ),
+            ]),
+          ),
+        ),
+      ] else
         Padding(
           padding: EdgeInsets.fromLTRB(
             narrow ? 14 : 28,
@@ -739,10 +771,22 @@ extension _NodesPage on _HomePageState {
         ),
       );
 
-  Widget _measureAllNodesButton() => OutlinedButton.icon(
+  Widget _chainShortcut() => OutlinedButton.icon(
+        onPressed: _busy ? null : _editChain,
+        style: _chainEnabled
+            ? OutlinedButton.styleFrom(
+                foregroundColor: Tokens.yellow,
+                side: const BorderSide(color: Tokens.yellow),
+              )
+            : null,
+        icon: const Icon(Icons.account_tree_outlined, size: 16),
+        label: Text(_chainEnabled ? '代理链 (${_chainHops.length}跳)' : '代理链'),
+      );
+
+  Widget _measureAllNodesButton({String label = '测全部节点'}) => OutlinedButton.icon(
         onPressed: _measuringNodes || _nodes.isEmpty ? null : _measureAllNodes,
         icon: const Icon(Icons.speed_rounded, size: 16),
-        label: Text(_measuringNodes ? '已测 $_probeDone/$_probeTotal' : '测全部节点'),
+        label: Text(_measuringNodes ? '已测 $_probeDone/$_probeTotal' : label),
       );
 
   Widget _reloadNodesButton() => OutlinedButton.icon(
