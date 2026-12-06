@@ -1,5 +1,112 @@
 # 更新记录
 
+## v0.5.4-dev.38 · Windows x64 / Android ARM64
+
+- 优化 TUN 模式高负载下的 DNS 响应稳定性：`backend-rust/engine/src/tun/stack.rs` 为 UDP 53（DNS）应答拆分独立高优先级通道（容量 256）并在每次主循环及普通数据包发送前有界排空，消除大流量上传时 TCP 拥塞拖慢 DNS 应答导致的超时抖动。
+- 强化 Windows TUN DNS 防泄露：`smartvpn-rust/crates/smartvpn-win-service/src/dns_guard.rs` 在保留原有动态 WFP 拦截非 TUN 网卡 53/853 端口的基础上，自动安装 `Comment="SmartVPN-TUN"` 的临时 Windows NRPT 全局策略（强制 `.` 命名空间仅走 `198.18.0.2`，安装前清理残留、断开 TUN 时自动移除），彻底避免 Windows 多宿主解析回落到物理网卡 DNS 引发 Event ID 1014 超时。
+
+## v0.5.4-dev.37 · Windows x64 / Android ARM64
+
+- 修复删除代理链或更换节点后持续提示「找不到代理链」的问题：在 `backend-rust` 中新增 `sanitize_chain_references`，删除代理链时同步停用仍引用该链的「应用分组」（保留应用成员不丢失），并在启动加载持久化状态时自动自愈已失效的 `active_chain_id` 与应用分组链引用；设置代理链按 `id` 激活前校验存在性，编译隧道失败时错误提示明确标出对应应用分组名称。
+
+## v0.5.4-dev.36 · Windows x64 / Android ARM64
+
+- 修复 Windows TUN 下 UDP/QUIC 双向并发转发帧损坏问题：`tun/udp.rs` 拆分上行与下行独立循环并共用 60 秒原子活跃计时，彻底消除 `tokio::select!` 取消 `VlessUdpSocket::recv_from` 半帧 `read_exact` 导致的 YouTube HTTP/3（QUIC）卡死与无法播放问题。
+- 优化国内加速 + DNS 防泄露下的域名分类延迟：`Router::classify_address` 增加域名归一化与同域名并发去重（singleflight，取消或失败不缓存错误），`domestic.rs` 新增按 `Router` 隔离的 HTTP/1.1 Keep-Alive DoH 连接复用，显著缩短 YouTube 等多 CDN 域名切换时的首包等待。
+- 优化 Android / Windows TUN 吞吐：解除 `tun/stack.rs` 中 `smoltcp` 32 段突发发包（`MAX_TX_BURST`）的 `#[cfg(windows)]` 限制，并将 TCP 收发缓冲与 `duplex` 升至 256 KiB、上下行临时缓冲升至 32 KiB 堆分配、输出/单流输入通道容量升至 512 / 128。
+
+## v0.5.4-dev.35 · Windows x64 / Android ARM64
+
+- 优化手机端「线路」页交互：搜索框下方新增横向滚动快捷操作条，直接外露 `测全部延迟`、`代理链`（启用时高亮并显示跳数）、`订阅分流`、`CFNext 面板` 与 `生成 WARP`，保留右上角完整工具菜单。
+- 优化「总览」首页布局：拆分默认折叠的「代理模式与分流」，新增「快捷控制与分流」面板直接外露 Windows `系统代理 / TUN` 切换、`国内加速 / WebRTC / DNS 防泄露` 开关胶囊及 `网址分流 / 软件分组` 直达按钮；低频设置收进「高级与系统设置」；路径卡片支持点击「锁定地区」直达保护策略，操作区新增 `代理链` 与 `诊断与工具` 直达入口。
+- 精简「订阅」页内核设置：纯 Rust 引擎下隐藏历史遗留的「Mihomo 程序路径」输入框，改为只读内核信息展示。
+- 手机端底部「更多」抽屉改造成带实时状态的 2 列紧凑卡片宫格，并补齐 360px 窄屏与 1280px 宽屏跨页面 0 溢出布局测试。
+
+## v0.5.4-dev.34 · Windows x64 / Android ARM64
+
+- 原生 Rust 引擎（`smartvpn-engine`）新增 **Shadowsocks 2022（SIP022 / SIP023）** 客户端支持：覆盖 `2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305` 的 TCP 与 UDP，支持单用户 PSK 及冒号分隔的多用户 EIH（`server_psk:user_psk`）。
+- 修复 Android 端订阅导入过严问题：与桌面端对齐，遇到个别引擎暂不支持的节点时自动跳过并计入 `skipped`，不再导致整份订阅拉取失败，同时保留对非法规则字段与全无效订阅的严格校验。
+- 新增专用「**导入出口 IP**」模块（Windows / Android 共用）：支持从供应商网页表格直接批量粘贴（自动忽略表头/时间/状态并拼接国家与城市作节点名）、`host:port:user:pass`、`user:pass@host:port`、`host:port`、`socks5://` 实时预览与单条表单录入；底层同步支持拉取远程纯文本静态 SOCKS5 列表订阅。
+- 精简发布打包脚本：移除 `package.ps1` 与 `android.ps1` 中的 Go 回退逻辑与 `mihomo.exe` 分发，Windows 端统一使用纯 Rust 单二进制 `smartvpn-native-windows` 打包。
+
+## v0.5.4-dev.33 · Windows x64 / Android ARM64
+
+- 优化纯 Rust 内核热路径：双向转发改用 64 KiB 缓冲，消除 Mixed 入站 SOCKS5 / HTTP CONNECT 裸 IP 建连的 100 ms 嗅探空等并启用 `TCP_NODELAY`，`smartvpn-engine` 开启 `opt-level = 3`。
+- 优化 Windows 网络与进程归属：移除限制系统 TCP 接收窗口自动调优的固定 `SO_RCVBUF` 设定，大幅提升公网单流与多流下载吞吐；每线程复用 Windows 查表缓冲并增加 PID 路径短 TTL 缓存。
+- 优化协议层性能：AnyTLS v2 新增 LIFO 空闲会话池（30 秒 TTL）与读帧缓冲复用；Shadowsocks AEAD 缓存已初始化的加密器实例并消除读写每块堆分配。
+- 平台可用性检测扩展至 14 个主流平台：在原有 7 个平台基础上新增 TikTok、Spotify、Amazon Prime Video、Max (HBO)、巴哈姆特动画疯、Bilibili 港澳台与 AbemaTV（双端共享引擎同步生效）。
+
+## v0.5.4-dev.32 · Windows x64 / Android ARM64
+
+- CFNext「仅自定义入口」订阅只下发已保存的优选入口。应用会核对实际下发的地址与面板配置。
+- 完整面板由 SmartVPN 实测 Cloudflare 入口的 TCP 延迟，并显示连接失败原因。
+- 节点名称显示已验证的出口国家。节点分享支持原始格式、协议链接、Base64、Clash YAML / JSON 和 sing-box JSON。
+- 节点二维码直接编码可导入的协议链接，订阅二维码编码所选客户端格式的订阅链接。
+
+## v0.5.4-dev.31 · Windows x64 / Android ARM64
+
+- CFNext Pages 和 Workers 节点改用独立站点测延迟，修复节点可用但测速全部失败的问题。
+- CFNext 一键部署会等待 Pages 项目、部署记录和面板会话就绪，处理刚创建时的短暂 404 和 522。
+- 小面板支持将已选入口上报到 CFNext，启用自定义订阅模式，并读回配置、检查订阅是否包含上报入口。
+
+## v0.5.4-dev.30 · Windows x64 / Android ARM64
+
+- 双端支持导入 Throne 分享的 `wg://` WARP 节点，也支持从明文或 Base64 订阅中导入这些节点。
+- WARP 按 DNS 应答的有效期复用解析结果，同一域名的并发连接共享一次查询。扩大隧道内 TCP 的乱序重组容量，改善持续下载。
+- 手动和订阅中的 WARP 节点均可重新优选入口。先测延迟，再通过 WARP 隧道实测下载速度。
+- 节点详情新增 Cloudflare CDN 入口优选。CFNext 管理页支持一键部署 Pages、获取订阅链接、解析订阅中的域名入口、选择下载测速数量并上报结果。
+
+## v0.5.4-dev.18 · Windows x64 / Android ARM64
+
+- 代理链编辑器新增逐跳连接检测，使用当前复用、保活和候选节点设置，显示每一跳的握手耗时及失败阶段。
+- 软件分组和网址分流支持多节点策略组。新连接按可达性和延迟选优，代理链的每一跳也支持自动选优。
+- 在分组选择器内可直接测试候选节点的首次连接延迟、连接后延迟和下行带宽。
+
+## v0.5.4-dev.15 · Windows x64 / Android ARM64
+
+- 修复两端导入 VLESS REALITY 分享链接的兼容性。
+- Windows 开启 TUN 后，节点连接可自动使用物理网络出口。
+- Android 可在添加节点或订阅时扫描二维码。
+
+## v0.5.4-dev.14 · Windows x64 / Android ARM64
+
+- Windows 原生内核按国家数据库匹配带 `no-resolve` 的 GEOIP 规则，修复后续规则意外命中的问题。
+- 系统代理连接计入实时流量和历史记录。已关闭连接的流量在历史记录写入成功后结算。
+- 修复 DIRECT 节点测速和切换节点成功后的状态码。三跳代理链的备用节点健康检查支持指定本地测试地址。
+- Android 断开 VPN 时主动关闭 TUN 隧道并释放文件描述符，修复断开后其他应用无法及时恢复底层网络的问题。
+
+## v0.5.4-dev.13 · Windows x64 / Android ARM64
+
+- 恢复「节点」列表中每个节点的「IP 检测」。查询经过所选节点，展示 IPPure 返回的出口 IP、归属地、ASN、运营商、住宅属性及欺诈风险分，并显示 Cloudflare 独立观测的出口 IP。来源查询失败时分别展示错误。
+
+## v0.5.4-dev.12 · Windows x64 / Android ARM64
+
+- 修复连接 SmartVPN 后仍需另开 VPN 才能刷新远程订阅的问题。Android 使用当前 TUN 的路由，Windows 使用当前内核的本地混合代理端口。用量刷新、单源刷新和合并更新使用同一连接策略。
+- Windows 在使用订阅缓存时提示本次拉取失败，订阅列表显示最近一次成功获取节点的时间。
+- 尚未连接 SmartVPN 时，远程订阅仍需要当前网络可以直达。
+
+## v0.5.4-dev.11-r2 · Windows x64 / Android ARM64
+
+- Android VPN 和 Windows TUN 开启后，使用 HTTPS 引导 DNS 解析代理节点域名。Android 通过 VpnService 保护上游连接。
+- Android 节点巡检沿用当前隧道的套接字保护状态，保护状态随隧道启动和断开更新。
+- Windows 并行处理延迟探测，客户端持续读取服务诊断输出。Wintun 网卡与出口路由在同一次网络配置中完成设置。
+
+## v0.5.4-dev.11 · Windows x64 / Android ARM64
+
+- Windows 和 Android 的代理链编辑器支持按节点开启「WebSocket 首包合并」。适用于通过 TLS 连接、服务端接受 `Sec-WebSocket-Protocol` 早期数据的 VLESS WebSocket 节点。新建代理链默认使用普通连接。
+- Windows 便携版使用独立的 smartvpn-engine 内核，支持 Wintun 和系统代理。
+- Windows 和 Android 新增首次连接延迟和连接复用后的统一延迟，默认使用 Cloudflare HTTPS 探测地址。
+- 双端支持 VLESS REALITY 的 X25519MLKEM768 混合密钥交换。
+- Shadowsocks 多跳 UDP 严格沿前置节点转发。前置节点不支持 UDP 时报告不可用，单跳仍可直接转发。
+- Windows 在建立上游 TCP 连接前预设接收缓冲区。
+
+## v0.5.3 — 2026-11-25（Android Rust 预发布）
+
+- Rust 后台支持下载和校验国内 IPv4、IPv6 地址列表，也能读取已有缓存。更新失败时显示原因，完整列表发生变化时提示重新连接。
+- 国内加速按目的地址对 TCP 连接分流。应用分组指定的节点或代理链优先；开启 DNS 保护时，国内域名名单使用国内加密 DNS，其余域名经当前代理解析。
+- 代理链每一跳可配置备用节点。Android 前台通知随隧道状态更新。
+- 真机验证了国内网站经 Wi-Fi 直连。境外 HTTPS 请求仍观察到偶发连接重置。
+
 ## v0.4.0-alpha.5 — 2026-11-22（纯 Rust + `clash-rs` 预览轨道）
 
 独立纯 Rust 轨道（`smartvpn-rust/`，零 Go 运行时、零嵌入式 Mihomo，Apache-2.0 内核）迎来真机问题集中修复与全功能对齐，Android `arm64-v8a` APK 体积缩减至 **~16.7 MiB**、Windows 便携 ZIP 缩减至 **~27.1 MiB**：

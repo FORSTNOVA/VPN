@@ -2,7 +2,28 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 class ProbeBook extends ChangeNotifier {
-  ProbeBook(this.send);
+  ProbeBook(this.send, {this.sendPolicy});
+  final Future<Map<String, dynamic>> Function(
+      List<String>, Map<String, List<String>>)? sendPolicy;
+  final _scopes = <String, ProbeBook>{};
+  ProbeBook forBackups(Map<String, List<String>> backups) {
+    if (backups.isEmpty) return this;
+    final members = {
+      for (final e in backups.entries) e.key: List<String>.of(e.value)
+    };
+    return _scopes.putIfAbsent(
+        jsonEncode(members),
+        () => ProbeBook((hops) {
+              final subset = {
+                for (final name in hops)
+                  if (members.containsKey(name)) name: members[name]!
+              };
+              return subset.isEmpty || hops.length == 1
+                  ? send(hops)
+                  : sendPolicy!(hops, subset);
+            }));
+  }
+
   final Future<Map<String, dynamic>> Function(List<String>) send;
   final _results = <String, Map<String, dynamic>>{};
   final _pending = <String, Future<void>>{};
@@ -45,6 +66,13 @@ class ProbeBook extends ChangeNotifier {
     return '${hops.length} 跳 · ${hops.join(" → ")}\n${row["target"] ?? "https://www.gstatic.com/generate_204"}\n$time$entry$stage\n${row["error"] ?? label(hops)}${row["warmError"] == null ? "" : "\n${row["warmError"]}"}';
   }
 
+  List<Map<String, dynamic>> get allRows {
+    final rows = _results.values.toList();
+    rows.sort((a, b) =>
+        ((b['measured'] as int?) ?? 0).compareTo((a['measured'] as int?) ?? 0));
+    return rows;
+  }
+
   List<List<String>> pathsTo(String name) => _results.values
       .where((r) {
         final h = r['hops'] as List;
@@ -56,6 +84,13 @@ class ProbeBook extends ChangeNotifier {
   void restore(List rows) {
     _results.clear();
     for (final row in rows.cast<Map<String, dynamic>>()) {
+      if (row['backups'] case final Map raw when raw.isNotEmpty) {
+        final book = forBackups(raw
+            .map((k, v) => MapEntry(k as String, (v as List).cast<String>())));
+        book._results[key((row['hops'] as List).cast<String>())] = row;
+        book.notifyListeners();
+        continue;
+      }
       _results[key((row['hops'] as List).cast<String>())] = row;
     }
     notifyListeners();
@@ -70,6 +105,7 @@ class ProbeBook extends ChangeNotifier {
         _results[k] = await send(List.of(hops));
         _errors.remove(k);
       } catch (e) {
+        debugPrint('ProbeBook.run error ($k): $e');
         _errors[k] = e.toString().replaceFirst('Exception: ', '');
       } finally {
         _pending.remove(k);
@@ -81,6 +117,90 @@ class ProbeBook extends ChangeNotifier {
     notifyListeners();
     return future;
   }
+}
+
+typedef PathBackups = Map<String, List<String>>;
+
+class SpeedBook extends ChangeNotifier {
+  SpeedBook(this.send);
+  final Future<Map<String, dynamic>> Function(List<String>, PathBackups) send;
+  final _results = <String, Map<String, dynamic>>{};
+  final _pending = <String>{};
+
+  String key(List<String> hops, PathBackups backups) => jsonEncode([
+        hops,
+        {
+          for (final hop in hops)
+            if (backups.containsKey(hop)) hop: backups[hop]
+        }
+      ]);
+
+  String? label(String path) {
+    if (_pending.contains(path)) return '测速中';
+    final row = _results[path];
+    if (row == null) return null;
+    if (row['error'] != null) return '未通过';
+    return '${(row['downMbps'] as num).toStringAsFixed(1)} Mbps';
+  }
+
+  String detail(String path) {
+    final row = _results[path];
+    if (row == null) return '通过此路径下载测速';
+    return row['error'] as String? ??
+        '${row["target"]} · ${row["downBytes"]} 字节 · ${row["downMs"]} ms';
+  }
+
+  Future<void> run(List<String> hops, PathBackups backups) async {
+    final path = key(hops, backups);
+    if (!_pending.add(path)) return;
+    notifyListeners();
+    try {
+      final row = await send(List.of(hops), {
+        for (final hop in hops)
+          if (backups.containsKey(hop)) hop: List.of(backups[hop]!)
+      });
+      if (row['error'] == null &&
+          !(row['downMbps'] is num &&
+              row['downBytes'] is int &&
+              row['downMs'] is int &&
+              row['target'] is String)) {
+        throw const FormatException('下行测速结果缺少测量数据');
+      }
+      _results[path] = row;
+    } catch (e) {
+      _results[path] = {'error': e.toString()};
+    } finally {
+      _pending.remove(path);
+      notifyListeners();
+    }
+  }
+}
+
+class PathSpeedButton extends StatelessWidget {
+  const PathSpeedButton(
+      {super.key,
+      required this.book,
+      required this.hops,
+      this.backups = const {}});
+  final SpeedBook book;
+  final List<String> hops;
+  final PathBackups backups;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: book,
+        builder: (_, __) {
+          final path = book.key(hops, backups);
+          return Tooltip(
+              message: book.detail(path),
+              child: TextButton(
+                onPressed: hops.isEmpty || book._pending.contains(path)
+                    ? null
+                    : () => book.run(hops, backups),
+                child: Text(book.label(path) ?? '测带宽'),
+              ));
+        },
+      );
 }
 
 class PathProbeButton extends StatelessWidget {

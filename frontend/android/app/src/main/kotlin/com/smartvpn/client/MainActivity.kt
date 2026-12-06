@@ -10,6 +10,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanOptions
 
 /**
  * The window's side of the host.
@@ -25,14 +27,35 @@ class MainActivity : FlutterActivity() {
 
     /** The window's request that is waiting for the system's consent. */
     private var pendingConnect: MethodChannel.Result? = null
+    private var pendingScan: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "scanLink" -> {
+                        if (pendingScan != null) {
+                            result.error("scan_busy", "扫码正在进行", null)
+                        } else {
+                            val options = ScanOptions()
+                                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                .setPrompt("将二维码对准扫描框")
+                                .setBeepEnabled(false)
+                                .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false)
+                            pendingScan = result
+                            startActivityForResult(options.createScanIntent(this), REQUEST_SCAN)
+                        }
+                    }
                     "service" -> result.success(startService())
                     "connect" -> connect(result)
+                    "systemOwnsVpn" -> result.success(CoreBridge.systemOwnsVpn())
+                    "openVpnSettings" -> try {
+                        startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
+                        result.success(null)
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        result.error("vpn_settings", "请在系统设置中打开 VPN 设置", null)
+                    }
                     "listGames" -> listGames(result)
                     "openGitHubRelease" -> {
                         val url = android.net.Uri.parse("https://github.com/FORSTNOVA/VPN/releases/latest")
@@ -41,6 +64,19 @@ class MainActivity : FlutterActivity() {
                             result.success(null)
                         } catch (_: android.content.ActivityNotFoundException) {
                             result.error("no_browser", "没有找到可以打开 GitHub 的应用", null)
+                        }
+                    }
+                    "openCfPanel" -> {
+                        val url = android.net.Uri.parse(call.arguments as String)
+                        if (url.scheme != "http" || url.host != "127.0.0.1" || url.port !in 1..65535 ||
+                            url.path != "/" || url.userInfo != null || url.query != null ||
+                            url.fragment?.matches(Regex("[A-Za-z0-9_-]{43}=")) != true) {
+                            result.error("invalid_url", "无效的本机面板地址", null)
+                        } else try {
+                            startActivity(Intent(Intent.ACTION_VIEW, url))
+                            result.success(null)
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            result.error("no_browser", "没有可用的浏览器", null)
                         }
                     }
                     "disconnect" -> {
@@ -59,7 +95,7 @@ class MainActivity : FlutterActivity() {
      * address rather than starting a second service.
      */
     private fun startService(): String =
-        CoreBridge.start(filesDir.absolutePath, CoreBridge.CLASS_NAME)
+        CoreBridge.startConfigured(applicationContext)
             ?: JSONObject().put("error", "本地服务没有启动").toString()
 
     private fun listGames(result: MethodChannel.Result) {
@@ -116,6 +152,19 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_SCAN) {
+            val result = pendingScan
+            pendingScan = null
+            val contents = data?.getStringExtra(Intents.Scan.RESULT)
+            when {
+                data?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true ->
+                    result?.error("camera_permission", "请在系统设置中允许 SmartVPN 使用相机", null)
+                resultCode == Activity.RESULT_CANCELED -> result?.success(null)
+                resultCode == Activity.RESULT_OK && !contents.isNullOrBlank() -> result?.success(contents)
+                else -> result?.error("invalid_scan", "未能读取二维码内容", null)
+            }
+            return
+        }
         if (requestCode == REQUEST_VPN) {
             if (resultCode == Activity.RESULT_OK) {
                 openTunnel()
@@ -151,5 +200,6 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "smartvpn/host"
         private const val REQUEST_VPN = 1001
         private const val REQUEST_NOTIFICATIONS = 1002
+        private const val REQUEST_SCAN = 1003
     }
 }

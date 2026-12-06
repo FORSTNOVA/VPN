@@ -1,0 +1,2120 @@
+#[path = "../../../../shared/cfnext_panel.rs"]
+mod cfnext_panel;
+mod checks;
+#[path = "../../../../shared/node_ip.rs"]
+mod node_ip;
+#[path = "../../../../shared/node_uri.rs"]
+mod node_uri;
+mod china;
+mod regions;
+mod traffic;
+pub mod nodes;
+#[path = "../../../../shared/game_migration.rs"]
+mod game_migration;
+#[path = "../../../../shared/site_routes.rs"]
+pub mod site_routes;
+pub mod state;
+pub mod subs;
+use self::subs as subscriptions;
+mod share {
+    use serde_yaml_ng as share_yaml;
+    include!("../../../../shared/node_share.rs");
+}
+pub mod tunnel;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::Incoming,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::TokioIo;
+use rand::RngCore;
+use serde_json::{json, Value};
+use state::{
+    sanitize_chain_references, validate_app_groups, AppGroup, HealthParams, ManualNode,
+    PathChecksConfig, PlatformBridge, ProxyChain, RuntimeState, SavedSubscription,
+};
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::Arc,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, Mutex},
+};
+
+static LAST_PANIC: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+fn original_node_share(state: &RuntimeState, name: &str) -> anyhow::Result<subs::OriginalNode> {
+    use anyhow::Context;
+
+    fn inline_original(uri: &str) -> anyhow::Result<subs::OriginalNode> {
+        let mut catalog = subs::parse(uri)?;
+        anyhow::ensure!(catalog.proxies.len() == 1, "原始配置必须只有一个节点");
+        let name = catalog.proxies[0]["name"].as_str().expect("parsed node has a name");
+        catalog.originals.remove(name).context("原始节点格式缺失")
+    }
+
+    let settings = &state.persisted;
+    if !settings.merged_proxies.iter().any(|node| node["name"] == name) {
+        let entry = settings.manual_nodes.iter().find(|entry| entry.name == name)
+            .context("手动节点不存在")?;
+        anyhow::ensure!(!entry.uri.is_empty(), "此节点在本机生成，请选择页面上的其它格式");
+        return inline_original(&entry.uri);
+    }
+    let source = if settings.subscription_url == "__merged__" {
+        subs::merged_subscription_nodes(&settings.subscriptions)
+            .find(|(key, _, _)| key == name)
+            .map(|(_, sub, proxy)| (sub, proxy))
+    } else {
+        settings.subscriptions.iter().find(|sub| sub.url == settings.subscription_url)
+            .and_then(|sub| sub.raw_proxies.iter().find(|proxy| proxy["name"] == name)
+                .map(|proxy| (sub, proxy)))
+    };
+    let (sub, proxy) = source.context("找不到此节点所属订阅")?;
+    let key = proxy["name"].as_str().expect("parsed node has a name");
+    if let Some(original) = sub.originals.get(key) {
+        return Ok(original.clone());
+    }
+    let web_source = sub.url.starts_with("https://") || sub.url.starts_with("http://");
+    anyhow::ensure!(!web_source, "此旧节点未记录原始格式，请刷新订阅或选择页面上的其它格式");
+    inline_original(&sub.url)
+}
+
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_owned()
+            };
+            let full = format!("{msg} at {loc}");
+            if let Ok(mut g) = LAST_PANIC.get_or_init(|| std::sync::Mutex::new(String::new())).lock() {
+                *g = full;
+            }
+            prev(info);
+        }));
+    });
+}
+
+pub struct ControlPlane {
+    pub port: u16,
+    pub token: String,
+    pub state: Arc<Mutex<RuntimeState>>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    merge_lock: Mutex<()>,
+}
+
+impl ControlPlane {
+    pub async fn start(home: PathBuf, bridge: Arc<dyn PlatformBridge>) -> Result<Arc<Self>, String> {
+        install_panic_hook();
+        smartvpn_engine::transport::tls::ensure_crypto_provider();
+        let mut token_bytes = [0u8; 24];
+        rand::rng().fill_bytes(&mut token_bytes);
+        let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+        let state = Arc::new(Mutex::new(RuntimeState::load(&home, bridge)?));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| format!("bind loopback failed: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?
+            .port();
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let cp = Arc::new(Self {
+            port,
+            token,
+            state,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            merge_lock: Mutex::new(()),
+        });
+
+        let state_ref = Arc::downgrade(&cp.state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Some(shared) = state_ref.upgrade() else {
+                    break;
+                };
+                let mut st = shared.lock().await;
+                if st.connected {
+                    if let Err(e) = traffic::refresh(&mut st) {
+                        st.traffic_snapshot = json!({"available":false,"reason":e});
+                    }
+                }
+            }
+        });
+        let weak = Arc::downgrade(&cp);
+        tokio::spawn(async move {
+            let mut last_check = std::time::Instant::now();
+            let mut last_merge_attempt = 0;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let Some(cp) = weak.upgrade() else { break };
+                let (merge, check) = {
+                    let st = cp.state.lock().await;
+                    let hours = st.persisted.auto_merge_hours;
+                    (
+                        st.persisted.subscription_url == "__merged__"
+                            && hours > 0
+                            && chrono::Utc::now()
+                                .timestamp()
+                                .saturating_sub(st.persisted.last_merge_at.max(last_merge_attempt))
+                                as i128
+                                >= i128::from(hours) * 3600,
+                        st.connected
+                            && st.persisted.path_checks.enabled
+                            && last_check.elapsed().as_secs()
+                                >= st.persisted.path_checks.interval_sec,
+                    )
+                };
+                if merge {
+                    last_merge_attempt = chrono::Utc::now().timestamp();
+                    let res = cp.handle_sub_merge(true).await;
+                    if !res.status().is_success() {
+                        cp.state.lock().await.push_event(
+                            "subscription",
+                            "定时合并失败",
+                            &res.status().to_string(),
+                            false,
+                        );
+                    }
+                }
+                if check {
+                    last_check = std::time::Instant::now();
+                    let _response = cp.handle_run_path_checks().await;
+                }
+            }
+        });
+        let cp_srv = Arc::clone(&cp);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let cp_conn = Arc::clone(&cp_srv);
+                        tokio::spawn(async move {
+                            let svc = hyper::service::service_fn(move |req| {
+                                let cp_req = Arc::clone(&cp_conn);
+                                async move {
+                                    let cp_err = Arc::clone(&cp_req);
+                                    let res = tokio::spawn(async move { cp_req.handle(req).await }).await;
+                                    match res {
+                                        Ok(resp) => Ok::<_, Infallible>(resp),
+                                        Err(join_err) => {
+                                            let detail = LAST_PANIC
+                                                .get()
+                                                .and_then(|m| m.lock().ok().map(|s| s.clone()))
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| join_err.to_string());
+                                            let msg = format!("control plane handler panic: {detail}");
+                                            eprintln!("{msg}");
+                                            let mut st = cp_err.state.lock().await;
+                                            st.push_event("error", "handler", &msg, false);
+                                            let _ = st.save();
+                                            Ok(json_resp(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                json!({"error": msg}),
+                                            ))
+                                        }
+                                    }
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(cp)
+    }
+
+    pub async fn shutdown(&self) {
+        {
+            let mut st = self.state.lock().await;
+            if let Err(e) = tunnel::stop_tun(&mut st) {
+                eprintln!("shutdown: {e}");
+            }
+            let _ = st.save();
+        }
+        if let Some(tx) = self.shutdown_tx.lock().await.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    pub async fn set_tunnel(
+        &self,
+        authorized: bool,
+        fd: i32,
+        info_json: &str,
+    ) -> Result<(), String> {
+        let mut st = self.state.lock().await;
+        tunnel::apply_tunnel_report(&mut st, authorized, fd, info_json)
+    }
+
+    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        let auth_ok = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .is_some_and(|t| t == self.token);
+        if !auth_ok {
+            return text_resp(StatusCode::UNAUTHORIZED, "unauthorized\n");
+        }
+
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().unwrap_or("").to_owned();
+        let body = match Limited::new(req.into_body(), 2 << 20).collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return text_resp(StatusCode::BAD_REQUEST, "body too large\n"),
+        };
+
+        match (method, path.as_str()) {
+            (Method::GET, "/api/state") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK, st.state_json())
+            }
+            (Method::PUT, "/api/settings") => self.handle_update_settings(&body).await,
+            (Method::POST, "/api/connect") => self.handle_connect().await,
+            (Method::POST, "/api/disconnect") => {
+                let mut st = self.state.lock().await;
+                if let Err(e) = tunnel::stop_tun(&mut st) {
+                    return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+                }
+                json_resp(StatusCode::OK, json!({"ok": true}))
+            }
+            (Method::POST, "/api/shutdown") => {
+                let mut st = self.state.lock().await;
+                if let Err(e) = tunnel::stop_tun(&mut st) {
+                    return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+                }
+                let _ = st.save();
+                json_resp(StatusCode::OK, json!({"ok": true}))
+            }
+            (Method::POST, "/api/direct/refresh") => {
+                china::start_refresh(self.state.clone()).await;
+                json_resp(StatusCode::OK,json!({"ok":true}))
+            }
+            (Method::POST, "/api/proxy/reapply") => {
+                json_resp(StatusCode::OK, json!({"ok": true}))
+            }
+            (Method::GET, "/api/tun") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK, tunnel::tun_status_json(&st))
+            }
+            (Method::POST, "/api/tun/check") => {
+                let st = self.state.lock().await;
+                let ok = st.connected && st.tun_handle.is_some();
+                json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "ok": ok,
+                        "rustEngine": true,
+                        "interface": st.tunnel_report.as_ref().map(|r| r.interface.as_str()).unwrap_or(""),
+                        "message": if ok { "纯 Rust TUN 路径正常" } else { "未连接" }
+                    }),
+                )
+            }
+            (Method::GET, "/api/nodes") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK, self.nodes_payload(&st))
+            }
+            (Method::POST, "/api/nodes/refresh") | (Method::POST, "/api/nodes/fetch") => {
+                self.handle_nodes_fetch().await
+            }
+            (Method::PUT, "/api/nodes/select") => self.handle_select_node(&body).await,
+            (Method::POST, "/api/nodes/share") => self.handle_share_node(&body).await,
+            (Method::GET, "/api/cfnext/panels") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK,json!({"panels":st.persisted.cfnext_panels}))
+            }
+            (Method::POST, "/api/cfnext/panels") => {
+                let edit: cfnext_panel::Edit = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+                };
+                let address = match edit.address() {Ok(v) => v,Err(e) => return text_resp(StatusCode::BAD_REQUEST,e)};
+                let mut st = self.state.lock().await;
+                let prior = st.persisted.cfnext_panels.clone();
+                match edit.action {
+                    cfnext_panel::Action::Add => {
+                        if !prior.contains(&address) { st.persisted.cfnext_panels.push(address); }
+                    }
+                    cfnext_panel::Action::Remove => st.persisted.cfnext_panels.retain(|p|p!=&address),
+                }
+                if let Err(e) = st.save() {
+                    st.persisted.cfnext_panels = prior;
+                    return text_resp(StatusCode::INTERNAL_SERVER_ERROR,&e);
+                }
+                json_resp(StatusCode::OK,json!({"panels":st.persisted.cfnext_panels}))
+            }
+            (Method::POST, "/api/nodes/warp") => self.handle_warp(&body).await,
+            (Method::POST, "/api/nodes/cdn") => {
+                let probe: smartvpn_engine::cdn::Probe = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let catalog = self.state.lock().await.all_proxy_values();
+                match probe.run(&catalog).await {
+                    Ok(v) => json_resp(StatusCode::OK,v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/cfnext/optimize") => {
+                use smartvpn_engine::cdn::PanelProbe;
+                let task: PanelProbe = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let node = match node_uri::parse(&task.uri, Some(PanelProbe::NAME)) {
+                    Ok(v) => v, Err(_) => return text_resp(StatusCode::BAD_REQUEST, "无法解析面板下发的节点"),
+                };
+                match task.probe().run(&[node]).await {
+                    Ok(v) => json_resp(StatusCode::OK, v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/cfnext/ingress") => {
+                let probe: smartvpn_engine::cdn::IngressProbe = match serde_json::from_slice(&body) {
+                    Ok(v) => v,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                match probe.run().await {
+                    Ok(value) => json_resp(StatusCode::OK, value),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/nodes/cdn/save") => {
+                let save: smartvpn_engine::cdn::Save = match serde_json::from_slice(&body) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let mut st = self.state.lock().await;
+                match save.node(&st.all_proxy_values()).and_then(|node| {
+                    Self::save_generated(&mut st,None,&node)?;
+                    Ok(json!({"name":node["name"]}))
+                }) {
+                    Ok(v) => json_resp(StatusCode::OK,v),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+                }
+            }
+            (Method::POST, "/api/nodes/manual") => self.handle_add_manual_node(&body).await,
+            (Method::DELETE, "/api/nodes/manual") => self.handle_delete_manual_node(&query).await,
+            (Method::PUT, "/api/nodes/chain") => self.handle_set_chain(&body).await,
+            (Method::PUT, "/api/nodes/chain/profile") => self.handle_save_chain_profile(&body).await,
+            (Method::DELETE, "/api/nodes/chain/profile") => {
+                self.handle_delete_chain_profile(&query, &body).await
+            }
+            (Method::POST, "/api/nodes/chain/probe") => self.handle_probe_chain(&body, false).await,
+            (Method::POST, "/api/nodes/capabilities") => self.handle_capabilities(&body).await,
+            (Method::POST, "/api/nodes/platforms") => self.handle_platforms(&body).await,
+            (Method::POST, "/api/nodes/ip") => self.handle_node_ip(&body).await,
+            (Method::POST, "/api/nodes/chain/stage") => {
+                let stage: smartvpn_engine::hop_trace::Stage = match serde_json::from_slice(&body) {
+                    Ok(stage) => stage,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let catalog = self.state.lock().await.all_proxy_values();
+                match stage.measure(&catalog).await {
+                    Ok(row) => json_resp(StatusCode::OK, row),
+                    Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                }
+            }
+            (Method::POST, "/api/nodes/chain/speed") => self.handle_probe_chain(&body, true).await,
+            (Method::GET, "/api/nodes/probes") => {
+                let st = self.state.lock().await;
+                let results: Vec<Value> = st.chain_probes.values().cloned().collect();
+                json_resp(StatusCode::OK, json!({"results": results}))
+            }
+            (Method::POST, "/api/speedtest") => self.handle_speedtest(&body).await,
+            (Method::POST, "/api/diagnose") => self.handle_diagnose().await,
+            (Method::GET, "/api/subscriptions") => {
+                let st = self.state.lock().await;
+                json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "subscriptions": st.persisted.subscriptions,
+                        "merged": true,
+                        "autoMergeHours": st.persisted.auto_merge_hours,
+                    }),
+                )
+            }
+            (Method::POST, "/api/subscriptions/add") => self.handle_sub_add(&body).await,
+            (Method::POST, "/api/subscriptions/update") => self.handle_sub_update(&body).await,
+            (Method::DELETE, "/api/subscriptions") => self.handle_sub_delete(&query).await,
+            (Method::POST, "/api/subscriptions/activate") => self.handle_sub_activate(&body).await,
+            (Method::POST, "/api/subscriptions/merge") => self.handle_sub_merge(false).await,
+            (Method::POST, "/api/subscriptions/auto-merge") => self.handle_sub_auto_merge(&body).await,
+            (Method::POST, "/api/subscriptions/refresh") => self.handle_sub_refresh(&body).await,
+            (Method::POST, "/api/subscriptions/quota") => self.handle_sub_quota(&body).await,
+            (Method::GET, "/api/diagnostics/subscription") => {
+                self.handle_sub_diagnostics().await
+            }
+            (Method::GET, "/api/subscription/policy") => {
+                let st = self.state.lock().await;
+                json_resp(
+                    StatusCode::OK,
+                    json!({"enabled":st.persisted.import_policy == "enabled","running":st.connected,
+                        "rules":subs::active_rules(&st.persisted).map(|r| json!({"source":r,"applied":subs::applied_rule(&st.persisted,r)})).collect::<Vec<_>>()}),
+                )
+            }
+            (Method::GET, "/api/regions") => {
+                let st = self.state.lock().await;
+                json_resp(StatusCode::OK, regions::report(&st))
+            }
+            (Method::POST, "/api/regions/verify") => self.handle_regions_verify(&body).await,
+            (Method::POST, "/api/region/lock") => self.handle_region_lock(&body).await,
+            (Method::POST, "/api/health/patrol") => {
+                let (proxies, timeout) = {
+                    let st = self.state.lock().await;
+                    (
+                        st.all_proxy_values(),
+                        st.persisted.health_params.connect_timeout_ms,
+                    )
+                };
+                let mut pending = proxies.into_iter();
+                let mut jobs = tokio::task::JoinSet::new();
+                loop {
+                    while jobs.len() < 4 {
+                        let Some(proxy) = pending.next() else { break };
+                        jobs.spawn(async move {
+                            let result = nodes::probe_proxy_latency(&proxy, timeout).await;
+                            (proxy, result)
+                        });
+                    }
+                    let Some(result) = jobs.join_next().await else {
+                        break;
+                    };
+                    let (proxy, sample) = match result {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+                        }
+                    };
+                    let row = match sample {
+                        Ok((_, ms)) => json!({"state":"HEALTHY","latencyMs":ms}),
+                        Err(e) => json!({"state":"UNHEALTHY","detail":e}),
+                    };
+                    let mut row = row;
+                    row["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                    self.state
+                        .lock()
+                        .await
+                        .health
+                        .insert(proxy["name"].as_str().unwrap().to_owned(), row);
+                }
+                json_resp(
+                    StatusCode::OK,
+                    json!({"health":self.state.lock().await.state_json()["health"]}),
+                )
+            }
+            (Method::PUT, "/api/health/params") => self.handle_health_params(&body).await,
+            (Method::GET, "/api/path-checks") => {
+                let st = self.state.lock().await;
+                json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "settings": st.persisted.path_checks,
+                        "status": st.path_status,
+                        "limits": {"minIntervalSec": 10}
+                    }),
+                )
+            }
+            (Method::PUT, "/api/path-checks") => self.handle_put_path_checks(&body).await,
+            (Method::POST, "/api/path-checks/run") => self.handle_run_path_checks().await,
+            (Method::POST, "/api/path-checks/recovery/cancel") => {
+                json_resp(StatusCode::OK, json!({"ok": true}))
+            }
+            (Method::GET, "/api/traffic") => json_resp(
+                StatusCode::OK,
+                self.state.lock().await.traffic_snapshot.clone(),
+            ),
+            (Method::GET, "/api/traffic/history") => {
+                match self.state.lock().await.traffic.history(&query) {
+                    Ok(report) => json_resp(StatusCode::OK, report),
+                    Err(error) => text_resp(StatusCode::BAD_REQUEST, &error),
+                }
+            }
+            (Method::GET, "/api/events") => {
+                let st = self.state.lock().await;
+                let events: Vec<Value> = st
+                    .persisted
+                    .events
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "id": e.id,
+                            "kind": e.kind,
+                            "time": e.time,
+                            "title": e.title,
+                            "detail": e.detail,
+                            "ok": e.ok,
+                            "trigger": e.kind,
+                            "from": "",
+                            "to": e.title,
+                            "evidence": e.detail,
+                            "at": e.time,
+                        })
+                    })
+                    .collect();
+                let service_logs: Vec<String> = st
+                    .persisted
+                    .events
+                    .iter()
+                    .map(|e| format!("[{}] [{}] {}: {}", e.time, e.kind, e.title, e.detail))
+                    .collect();
+                json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "events": events,
+                        "logs": events,
+                        "kernelLogs": [],
+                        "serviceLogs": service_logs,
+                    }),
+                )
+            }
+            _ => text_resp(StatusCode::NOT_FOUND, "not found\n"),
+        }
+    }
+
+    async fn handle_update_settings(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(patch) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let Some(obj) = patch.as_object() else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let mut st = self.state.lock().await;
+        let site_routes = if let Some(value) = obj.get("siteRoutes") {
+            if st.connected {
+                return text_resp(StatusCode::CONFLICT, "请断开连接后修改网址规则");
+            }
+            match serde_json::from_value(value.clone()).map_err(|e| e.to_string()).and_then(site_routes::normalize) {
+                Ok(rules) => Some(rules),
+                Err(error) => return text_resp(StatusCode::BAD_REQUEST, &error),
+            }
+        } else { None };
+        if let Some(groups_val) = obj.get("appGroups") {
+            let Ok(groups) = serde_json::from_value::<Vec<AppGroup>>(groups_val.clone()) else {
+                return text_resp(StatusCode::BAD_REQUEST, "invalid appGroups\n");
+            };
+            match validate_app_groups(groups, &st.persisted.chains) {
+                Ok(valid) => {
+                    if st.connected {
+                        return text_resp(StatusCode::CONFLICT, "disconnect before updating appGroups\n");
+                    }
+                    st.persisted.app_groups = valid;
+                }
+                Err(msg) => return text_resp(StatusCode::BAD_REQUEST, &format!("{msg}\n")),
+            }
+        }
+        if let Some(rules) = site_routes { st.persisted.site_routes = rules; }
+        if let Some(v) = obj.get("subscriptionUrl").and_then(|v| v.as_str()) {
+            st.persisted.subscription_url = v.trim().to_owned();
+        }
+        if let Some(v) = obj.get("importPolicy") {
+            let Some(enabled) = v.as_bool() else {
+                return text_resp(StatusCode::BAD_REQUEST, "importPolicy must be boolean");
+            };
+            if st.connected {
+                return text_resp(
+                    StatusCode::CONFLICT,
+                    "disconnect before changing subscription policy",
+                );
+            }
+            st.persisted.import_policy = if enabled { "enabled" } else { "default" }.to_owned();
+        }
+        if let Some(v) = obj.get("connectionMode").and_then(|v| v.as_str()) {
+            st.persisted.connection_mode = v.to_owned();
+        }
+        if let Some(v) = obj.get("domesticWeb").and_then(|v| v.as_bool()) {
+            st.persisted.domestic_web = v;
+        }
+        if let Some(v) = obj.get("webRTCProtection").and_then(|v| v.as_bool()) {
+            st.persisted.webrtc_protection = v;
+        }
+        if let Some(v) = obj.get("dnsProtection").and_then(|v| v.as_bool()) {
+            st.persisted.dns_protection = v;
+        }
+        if let Some(v) = obj.get("strictPrivacy").and_then(|v| v.as_bool()) {
+            st.persisted.strict_privacy = v;
+        }
+        if let Some(v) = obj.get("socksPort").and_then(|v| v.as_u64()) {
+            st.persisted.socks_port = v as u16;
+        }
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}\n"));
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_connect(&self) -> Response<Full<Bytes>> {
+        let mut st = self.state.lock().await;
+        if let Err(e) = tunnel::start_tun(&mut st) {
+            return text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n"));
+        }
+        json_resp(StatusCode::OK, json!({"ok": true, "connected": true}))
+    }
+
+    fn nodes_payload(&self, st: &RuntimeState) -> Value {
+        let mut source_by_name: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for sub in &st.persisted.subscriptions {
+            if !sub.enabled && !sub.active {
+                continue;
+            }
+            let label = if sub.label.trim().is_empty() {
+                sub.id.as_str()
+            } else {
+                sub.label.as_str()
+            };
+            for rp in &sub.raw_proxies {
+                if let Some(n) = rp.get("name").and_then(|v| v.as_str()) {
+                    source_by_name.entry(n).or_insert(label);
+                }
+            }
+        }
+        let proxies = st.all_proxy_values();
+        let list: Vec<Value> = proxies
+            .iter()
+            .filter_map(|p| {
+                let name = p.get("name")?.as_str()?;
+                let kind = p.get("type").and_then(|t| t.as_str()).unwrap_or("proxy");
+                let network = p.get("network").and_then(|v| v.as_str()).unwrap_or("");
+                let tls = p.get("tls").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || p.get("reality-opts").is_some();
+                let source_label = source_by_name.get(name).copied().unwrap_or("");
+                let delay = st.node_delays.get(name).copied().unwrap_or(0);
+                let first_delay = st.node_first_delays.get(name).copied().unwrap_or(delay);
+                let exit_country = st
+                    .persisted
+                    .regions
+                    .get(name)
+                    .filter(|r| regions::fresh(r, p))
+                    .and_then(|r| r["country"].as_str());
+                let region = exit_country.unwrap_or_else(|| nodes::infer_region_from_name(name));
+                Some(json!({
+                    "name": name,
+                    "type": kind,
+                    "network": network,
+                    "tls": tls,
+                    "delay": delay,
+                    "firstDelay": first_delay,
+                    "warpRankings": p["warp-rankings"],
+                    "region": region,
+                    "exitCountry": exit_country,
+                    "manual": st.persisted.manual_nodes.iter().any(|m| m.name == name),
+                    "sourceLabel": source_label,
+                    "source": if source_label.is_empty() { "merged" } else { source_label }
+                }))
+            })
+            .collect();
+        let chains_map: BTreeMap<&str, &Vec<String>> = st
+            .persisted
+            .chains
+            .iter()
+            .map(|c| (c.name.as_str(), &c.hops))
+            .collect();
+        let active_chain = st.active_chain();
+        json!({
+            "nodes": list,
+            "selectedNode": st.persisted.selected_node,
+            "chain": {
+                "enabled": active_chain.is_some_and(|c| !c.hops.is_empty()),
+                "name": active_chain.map(|c| c.name.as_str()).unwrap_or(""),
+                "hops": active_chain.map(|c| c.hops.clone()).unwrap_or_default(),
+            },
+            "chains": chains_map,
+        })
+    }
+
+    async fn handle_nodes_fetch(&self) -> Response<Full<Bytes>> {
+        let (url, tunnel) = {
+            let st = self.state.lock().await;
+            (st.persisted.subscription_url.clone(), st.tun_handle)
+        };
+        if url.trim().is_empty() || url == "__merged__" {
+            return self.handle_sub_merge(false).await;
+        }
+        match subs::fetch_subscription_text(&url, tunnel).await {
+            Ok((text, _)) => match subs::parse_catalog(&text) {
+                Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
+                    let mut st = self.state.lock().await;
+                    if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.url == url)
+                    {
+                        sub.raw_proxies = proxies.clone();
+                        sub.rules = rules;
+                        sub.rule_providers = rule_providers;
+                        sub.originals = originals;
+                        sub.node_count = proxies.len();
+                    }
+                    st.persisted.merged_proxies = proxies;
+                    if st.persisted.selected_node.is_empty() {
+                        if let Some(first) = st
+                            .persisted
+                            .merged_proxies
+                            .first()
+                            .and_then(|p| p.get("name").and_then(|n| n.as_str()))
+                        {
+                            st.persisted.selected_node = first.to_owned();
+                        }
+                    }
+                    let _ = st.save();
+                    json_resp(StatusCode::OK, self.nodes_payload(&st))
+                }
+                Err(e) => text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n")),
+            },
+            Err(e) => text_resp(StatusCode::BAD_GATEWAY, &format!("{e}\n")),
+        }
+    }
+
+    async fn handle_select_node(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let Some(name) = val.get("name").and_then(|n| n.as_str()) else {
+            return text_resp(StatusCode::BAD_REQUEST, "missing name\n");
+        };
+        let mut st = self.state.lock().await;
+        st.persisted.selected_node = name.to_owned();
+        st.persisted.active_chain_id.clear();
+        st.push_event("switch", "切换节点", name, true);
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_warp(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let request: smartvpn_engine::warp::Request = match serde_json::from_slice(body) {
+            Ok(v) => v, Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+        };
+        let (prior, underlay) = {
+            let st = self.state.lock().await;
+            let nodes = st.all_proxy_values();
+            let prior = match request.existing(&nodes) {
+                Ok(Some(_)) if st.connected && !request.via_current() => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
+                Ok(v) => v.cloned(), Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+            };
+            let underlay = if request.via_current() {
+                let Some(handle) = st.tun_handle else { return text_resp(StatusCode::CONFLICT, "请先连接代理节点"); };
+                let router = match smartvpn_engine::ffi::tun_router(handle) {
+                    Ok(v) => v, Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
+                };
+                match router.warp_underlay("SmartVPN", prior.as_ref()) {
+                    Ok(out) => Some(out), Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
+                }
+            } else { None };
+            (prior, underlay)
+        };
+        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move {
+            let mut st = self.state.lock().await;
+            Self::save_generated(&mut st, old.as_ref(), &node)
+        }).await {
+            Ok(summary) => json_resp(StatusCode::OK,summary),
+            Err(e) => text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
+        }
+    }
+
+    fn save_generated(st: &mut state::RuntimeState, prior: Option<&Value>, node:&Value) -> std::io::Result<()> {
+        let name = node["name"].as_str().unwrap().to_owned();
+        if let Some((old, source)) = prior.and_then(|old| st.persisted.merged_proxies.iter()
+            .find(|p| p["name"] == name).map(|source| (old, source))) {
+            let mut current = source.clone();
+            if let Some(selection) = st.persisted.warp_selections.get(&name) {
+                selection.apply(&mut current);
+            }
+            if current != *old { return Err(std::io::Error::other("测速期间订阅节点已变化，请重新优选")); }
+            let selection = smartvpn_engine::warp::SubscriptionSelection::new(source, node)?;
+            let previous = st.persisted.warp_selections.clone();
+            st.persisted.warp_selections.insert(name, selection);
+            if let Err(e) = st.save() {
+                st.persisted.warp_selections = previous;
+                return Err(std::io::Error::other(e));
+            }
+            return Ok(());
+        }
+        let previous = st.persisted.manual_nodes.clone();
+        if let Some(old) = prior {
+            let entry = st.persisted.manual_nodes.iter_mut().find(|m| &m.proxy == old)
+                .ok_or_else(|| std::io::Error::other("WARP 节点已修改或删除"))?;
+            entry.proxy = node.clone();
+        } else {
+            if st.all_proxy_values().iter().any(|p| p["name"] == name) {
+                return Err(std::io::Error::other("已存在同名节点"));
+            }
+            st.persisted.manual_nodes.push(ManualNode { name, uri: String::new(), proxy: node.clone() });
+        }
+        if let Err(e) = st.save() {
+            st.persisted.manual_nodes = previous;
+            return Err(std::io::Error::other(e));
+        }
+        Ok(())
+    }
+
+    async fn handle_add_manual_node(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            uri: String,
+            name: Option<String>,
+            #[serde(default)]
+            preview: bool,
+        }
+        let input = match serde_json::from_slice::<Input>(body) {
+            Ok(input) => input,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &format!("invalid node request: {e}")),
+        };
+        let uri = input.uri.trim();
+        let label = input.name.as_deref().map(str::trim);
+        let mut catalog = match subs::parse_catalog(uri) {
+            Ok(catalog) if catalog.proxies.len() == 1 && catalog.skipped == 0 => catalog,
+            Ok(_) => return text_resp(StatusCode::BAD_REQUEST, "请只添加一个节点"),
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
+        };
+        let mut proxy = catalog.proxies.remove(0);
+        if let Some(label) = label.filter(|label| !label.is_empty()) {
+            proxy["name"] = json!(label);
+        }
+        let final_name = proxy["name"].as_str().expect("parsed node has a name").to_owned();
+        let summary = json!({"name":final_name,"type":proxy["type"],"server":proxy["server"],"port":proxy["port"]});
+        if input.preview {
+            return json_resp(StatusCode::OK, json!({"node":summary}));
+        }
+        let mut st = self.state.lock().await;
+        let previous = st.persisted.manual_nodes.clone();
+        st.persisted.manual_nodes.retain(|m| m.name != final_name);
+        st.persisted.manual_nodes.push(ManualNode {
+            name: final_name,
+            uri: uri.to_owned(),
+            proxy,
+        });
+        if let Err(e) = st.save() {
+            st.persisted.manual_nodes = previous;
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        let mut response = self.nodes_payload(&st);
+        response["node"] = summary;
+        json_resp(StatusCode::OK, response)
+    }
+
+    async fn handle_share_node(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct ShareRequest { name: String, format: String }
+        let input: ShareRequest = match serde_json::from_slice(body) {
+            Ok(input) => input,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let state = self.state.lock().await;
+        let Some(mut proxy) = state.all_proxy_values().into_iter().find(|node| node["name"] == input.name) else {
+            return text_resp(StatusCode::NOT_FOUND, "节点不存在");
+        };
+        let country = state.persisted.regions.get(&input.name)
+            .filter(|row| regions::fresh(row, &proxy))
+            .and_then(|row| row["country"].as_str());
+        let fields = proxy.as_object_mut().expect("node is an object");
+        fields.remove("smartvpn-source");
+        fields.remove("warp-rankings");
+        if let Some(country) = country {
+            let prefix = format!("【{country}】");
+            if !input.name.starts_with(&prefix) {
+                fields.insert("name".into(), json!(format!("{prefix}{}", input.name)));
+            }
+        }
+        let result = if input.format == "original" {
+            original_node_share(&state, &input.name)
+                .and_then(|original| share::render_original(&proxy, &original))
+        } else {
+            share::render(&proxy, &input.format)
+        };
+        match result {
+            Ok(text) => json_resp(StatusCode::OK, json!({"text": text})),
+            Err(e) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        }
+    }
+
+    async fn handle_delete_manual_node(&self, query: &str) -> Response<Full<Bytes>> {
+        let name = query_param(query, "name").unwrap_or_default();
+        let mut st = self.state.lock().await;
+        st.persisted.manual_nodes.retain(|m| m.name != name);
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_set_chain(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let mut st = self.state.lock().await;
+        let previous_id = st.persisted.active_chain_id.clone();
+        let previous_chains = st.persisted.chains.clone();
+        if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() && !st.persisted.chains.iter().any(|c| c.id == id) {
+                return text_resp(StatusCode::BAD_REQUEST, "找不到已保存的代理链");
+            }
+            st.persisted.active_chain_id = id.to_owned();
+        } else if let Some(name) = val["name"].as_str().filter(|s| !s.is_empty() && val["enabled"] == true) {
+            let Some(chain) = st.persisted.chains.iter().find(|c| c.name == name) else {
+                return text_resp(StatusCode::BAD_REQUEST, "找不到已保存的代理链");
+            };
+            st.persisted.active_chain_id = chain.id.clone();
+        } else if let Some(hops) = val.get("hops").and_then(|v| v.as_array()) {
+            let clean: Vec<String> = hops
+                .iter()
+                .filter_map(|h| h.as_str().map(str::to_owned))
+                .collect();
+            if clean.is_empty() {
+                st.persisted.active_chain_id.clear();
+            } else {
+                let id = "default-chain".to_owned();
+                st.persisted.chains.retain(|c| c.id != id);
+                st.persisted.chains.push(ProxyChain {
+                    sessions: Default::default(),
+                    backups: Default::default(),
+                    id: id.clone(),
+                    name: clean.join(" → "),
+                    hops: clean,
+                });
+                st.persisted.active_chain_id = id;
+            }
+        }
+        if let Err(e) = st.save() {
+            st.persisted.active_chain_id = previous_id;
+            st.persisted.chains = previous_chains;
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存代理链失败：{e}"));
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_save_chain_profile(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("Chain").trim().to_owned();
+        let original = val.get("original").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
+        #[derive(serde::Deserialize)]
+        struct Members {
+            #[serde(default)]
+            sessions: std::collections::BTreeMap<String, String>,
+            hops: Vec<String>,
+            #[serde(default)]
+            backups: std::collections::BTreeMap<String, Vec<String>>,
+        }
+        let Ok(Members { hops, backups, sessions }) = serde_json::from_value(val.clone()) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid chain members");
+        };
+        let mut used = std::collections::HashSet::new();
+        if !(2..=8).contains(&hops.len())
+            || backups.keys().any(|key| !hops.contains(key))
+            || hops.iter().chain(backups.values().flatten()).any(|n| n.trim().is_empty() || !used.insert(n))
+        {
+            return text_resp(StatusCode::BAD_REQUEST, "代理链需要 2 至 8 跳，首选和备用节点不可重复");
+        }
+        let mut st = self.state.lock().await;
+        let nodes = st.all_proxy_values();
+        for (node, mode) in &sessions {
+            let proxy = nodes.iter().find(|p| p["name"] == node.as_str());
+            let kind = proxy.and_then(|p| p["type"].as_str());
+            let early_data = mode == "ws-early-data" && proxy.is_some_and(|p|
+                p["type"] == "vless" && p["network"] == "ws" && p["tls"] == true && p["reality-opts"].is_null());
+            if !used.contains(node) || !(early_data || matches!((kind, mode.as_str()),
+                (Some("vmess" | "vless" | "ss" | "trojan"), "mux") |
+                (Some("hysteria2" | "hy2" | "tuic"), "keepalive"))) {
+                return text_resp(StatusCode::BAD_REQUEST, &format!("节点 {node} 不支持连接选项 {mode}"));
+            }
+        }
+        let previous_id = st.persisted.active_chain_id.clone();
+        let previous_chains = st.persisted.chains.clone();
+        let existing_id = if !original.is_empty() {
+            st.persisted
+                .chains
+                .iter()
+                .find(|c| c.name == original)
+                .map(|c| c.id.clone())
+        } else {
+            st.persisted
+                .chains
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.id.clone())
+        };
+        let id = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(existing_id)
+            .unwrap_or_else(|| format!("chain-{}", chrono::Utc::now().timestamp_millis()));
+        st.persisted
+            .chains
+            .retain(|c| c.id != id && (original.is_empty() || c.name != original) && c.name != name);
+        st.persisted.chains.push(ProxyChain {
+            id: id.clone(),
+            name,
+            hops,
+            backups,
+            sessions,
+        });
+        st.persisted.active_chain_id = id;
+        if let Err(e) = st.save() {
+            st.persisted.active_chain_id = previous_id;
+            st.persisted.chains = previous_chains;
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存代理链失败：{e}"));
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_delete_chain_profile(&self, query: &str, body: &[u8]) -> Response<Full<Bytes>> {
+        let mut target_name = query_param(query, "name").unwrap_or_default();
+        if target_name.is_empty() {
+            if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
+                    target_name = n.trim().to_owned();
+                }
+            }
+        }
+        if target_name.is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "chain name required\n");
+        }
+        let mut st = self.state.lock().await;
+        st.persisted
+            .chains
+            .retain(|c| c.name != target_name && c.id != target_name);
+        sanitize_chain_references(&mut st.persisted);
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_platforms(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let path = match serde_json::from_slice(body) {
+            Ok(path) => path,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        let catalog = self.state.lock().await.all_proxy_values();
+        let node = match tunnel::platform_probe_outbound(path, catalog) {
+            Ok(node) => node,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+        };
+        json_resp(StatusCode::OK, smartvpn_engine::protocol::platforms::measure(node.as_ref()).await)
+    }
+
+    async fn handle_capabilities(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct Query { hops: [String; 1] }
+        let Ok(Query { hops }) = serde_json::from_slice(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "请选择一个节点");
+        };
+        let router = {
+            let state = self.state.lock().await;
+            match nodes::path_router(&state, &hops, &Default::default()) {
+                Ok(router) => router,
+                Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        };
+        let Some(node) = router.outbounds.get("SmartVPN") else {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR,"缺少节点检测出站");
+        };
+        json_resp(StatusCode::OK, smartvpn_engine::protocol::capabilities::measure(node.as_ref()).await)
+    }
+
+    async fn handle_node_ip(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        #[derive(serde::Deserialize)]
+        struct Query { hops: [String; 1] }
+        let Ok(Query { hops }) = serde_json::from_slice(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "请选择一个节点");
+        };
+        let (router, entry) = {
+            let state = self.state.lock().await;
+            let Some(proxy) = state.all_proxy_values().into_iter().find(|p| p["name"] == hops[0]) else {
+                return text_resp(StatusCode::NOT_FOUND, "节点不存在");
+            };
+            let Some(entry) = proxy["server"].as_str() else {
+                return text_resp(StatusCode::BAD_REQUEST, "节点缺少服务器地址");
+            };
+            match nodes::path_router(&state, &hops, &Default::default()) {
+                Ok(router) => (router, entry.to_owned()),
+                Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e),
+            }
+        };
+        let fetch = |url| {
+            let router = &router;
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(15), checks::request(router,url,None,16384,true))
+                    .await.map_err(|e| e.to_string())?.map(|(_,body)|body).map_err(|e|e.to_string())
+            }
+        };
+        let (pure, trace) = tokio::join!(fetch(node_ip::IPPURE), fetch(node_ip::TRACE));
+        json_resp(StatusCode::OK, node_ip::report(&entry, pure, trace))
+    }
+
+    async fn handle_probe_chain(&self, body: &[u8], bandwidth: bool) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let hops: Vec<String> = match serde_json::from_value(val["hops"].clone()) {
+            Ok(hops) => hops,
+            Err(_) => return text_resp(StatusCode::BAD_REQUEST, "expected node names in hops"),
+        };
+        let backups: std::collections::BTreeMap<String, Vec<String>> = match val.get("backups") {
+            None => Default::default(),
+            Some(raw) => match serde_json::from_value(raw.clone()) {
+                Ok(map) => map,
+                Err(_) => return text_resp(StatusCode::BAD_REQUEST, "invalid hop backups"),
+            }
+        };
+        let (router, target) = {
+            let state = self.state.lock().await;
+            let target = hops.last().and_then(|exit| state.all_proxy_values().into_iter()
+                .find(|node| node["name"].as_str() == Some(exit)))
+                .as_ref().map_or(smartvpn_engine::DEFAULT_LATENCY_URL, smartvpn_engine::default_latency_target);
+            (nodes::path_router(&state, &hops, &backups), target)
+        };
+        if bandwidth {
+            let Some(mb @ (10 | 30 | 100)) = val["megaBytes"].as_u64() else {
+                return text_resp(StatusCode::BAD_REQUEST, "expected megaBytes of 10, 30 or 100");
+            };
+            let router = match router { Ok(router) => router, Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e) };
+            let mut sample = match checks::download(&router, mb as usize).await {
+                Ok(sample) => sample,
+                Err(e) => return text_resp(StatusCode::BAD_GATEWAY, &e.to_string()),
+            };
+            sample["hops"] = json!(hops);
+            sample["backups"] = json!(backups);
+            sample["measured"] = json!(chrono::Utc::now().timestamp_millis());
+            return json_resp(StatusCode::OK, sample);
+        }
+        let key = if backups.is_empty() { hops.join(" → ") } else { json!([hops,backups]).to_string() };
+        let measured = chrono::Utc::now().timestamp_millis();
+        let timeout_ms = if hops.len() > 1 { 12000 } else { 6000 };
+        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms, target).await, Err(error) => Err(smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other(error))) };
+        match sample {
+            Ok((first_ms, steady_ms)) => {
+                let mut st = self.state.lock().await;
+                if hops.len() == 1 {
+                    st.node_first_delays.insert(hops[0].clone(), first_ms);
+                    st.node_delays.insert(hops[0].clone(), steady_ms);
+                }
+                let probe_val = json!({
+                    "hops": hops,
+                    "backups": backups,
+                    "delay": first_ms,
+                    "warmDelay": steady_ms,
+                    "target": target,
+                    "measured": measured,
+                    "entryIP": "",
+                    "entryFamily": ""
+                });
+                st.chain_probes.insert(key.clone(), probe_val.clone());
+                st.push_event(
+                    "probe",
+                    if hops.len() == 1 { "单节点" } else { "代理链" },
+                    &format!("{key} · 首次 {first_ms} ms · 连接后 {steady_ms} ms"),
+                    true,
+                );
+                let _ = st.save();
+                json_resp(StatusCode::OK, probe_val)
+            }
+            Err(e) => {
+                let probe_val = json!({
+                    "hops": hops,
+                    "backups": backups,
+                    "error": e.to_string(),
+                    "failureStage": e.stage,
+                    "target": target,
+                    "measured": measured
+                });
+                let mut st = self.state.lock().await;
+                st.chain_probes.insert(key.clone(), probe_val.clone());
+                st.push_event("probe", "测速失败", &format!("{key}: {e}"), false);
+                let _ = st.save();
+                json_resp(StatusCode::OK, probe_val)
+            }
+        }
+    }
+
+    async fn handle_speedtest(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let mb = match serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v["megaBytes"].as_u64())
+        {
+            Some(mb @ (10 | 30 | 100)) => mb as usize,
+            _ => {
+                return text_resp(
+                    StatusCode::BAD_REQUEST,
+                    "expected megaBytes of 10, 30 or 100",
+                )
+            }
+        };
+        let router = match self.active_router().await {
+            Ok(router) => router,
+            Err(error) => return text_resp(StatusCode::CONFLICT, &error),
+        };
+        match checks::speed(&router, mb).await {
+            Ok(speed) => json_resp(StatusCode::OK, speed),
+            Err(error) => text_resp(StatusCode::BAD_GATEWAY, &error.to_string()),
+        }
+    }
+
+    async fn active_router(&self) -> Result<Arc<smartvpn_engine::router::Router>, String> {
+        let handle = self.state.lock().await.tun_handle.ok_or("请先连接 VPN")?;
+        smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())
+    }
+
+    async fn handle_diagnose(&self) -> Response<Full<Bytes>> {
+        let router = match self.active_router().await {
+            Ok(router) => router,
+            Err(e) => return text_resp(StatusCode::CONFLICT, &e),
+        };
+        let node = self.state.lock().await.state_json()["activeNode"].clone();
+        let egress = match checks::egress(&router).await {
+            Ok(std::net::IpAddr::V4(addr)) => json!({"ipv4":addr}),
+            Ok(std::net::IpAddr::V6(addr)) => json!({"ipv6":addr}),
+            Err(e) => json!({"error":e.to_string()}),
+        };
+        let site = checks::site(&router, "YouTube", "https://www.youtube.com/generate_204").await;
+        json_resp(
+            StatusCode::OK,
+            json!({"node":node,"temporary":false,"egress":egress,"sites":[site]}),
+        )
+    }
+
+    async fn handle_sub_add(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let url = val.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_owned();
+        if url.is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "subscription url required\n");
+        }
+        let label = val
+            .get("label")
+            .or_else(|| val.get("name"))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::trim);
+        let tunnel = self.state.lock().await.tun_handle;
+        let (subs::Catalog { proxies, rules, rule_providers, originals, .. }, user_info) = match subs::fetch_subscription_text(&url, tunnel).await
+        {
+            Ok((text, uinfo)) => {
+                let proxies = subs::parse_catalog(&text)
+                    .map_err(|e| text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n")));
+                match proxies {
+                    Ok(p) => (p, uinfo),
+                    Err(resp) => return resp,
+                }
+            }
+            Err(e) => return text_resp(StatusCode::BAD_GATEWAY, &format!("{e}\n")),
+        };
+        let label = match label {
+            Some(name) => name.to_owned(),
+            None => match url::Url::parse(&url) {
+                Ok(link) if matches!(link.scheme(), "http" | "https") => link.host_str().unwrap().to_owned(),
+                _ => proxies[0]["name"].as_str().unwrap().to_owned(),
+            },
+        };
+        let now = chrono::Utc::now().timestamp();
+        let id = format!("sub-{}", chrono::Utc::now().timestamp_millis());
+        let mut st = self.state.lock().await;
+        st.persisted.subscriptions.push(SavedSubscription {
+            id,
+            label,
+            prefix: String::new(),
+            url,
+            sealed_url: String::new(),
+            enabled: val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            active: false,
+            node_count: proxies.len(),
+            updated_at: now,
+            last_error: String::new(),
+            quota_updated_at: now,
+            quota_error: String::new(),
+            user_info,
+            raw_proxies: proxies,
+            originals,
+            rule_providers,
+            rules,
+        });
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_sub_update(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let mut st = self.state.lock().await;
+        let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) else {
+            return text_resp(StatusCode::NOT_FOUND, "subscription not found\n");
+        };
+        if let Some(label) = val.get("label").or_else(|| val.get("name")).and_then(|v| v.as_str()) {
+            sub.label = label.trim().to_owned();
+        }
+        if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
+            sub.url = url.trim().to_owned();
+        }
+        if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
+            sub.enabled = enabled;
+        }
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_sub_delete(&self, query: &str) -> Response<Full<Bytes>> {
+        let id = query_param(query, "id").unwrap_or_default();
+        let mut st = self.state.lock().await;
+        st.persisted.subscriptions.retain(|s| s.id != id);
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_sub_activate(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let mut st = self.state.lock().await;
+        if url == "__merged__" || id == "__merged__" || (id.is_empty() && url.is_empty()) {
+            for sub in &mut st.persisted.subscriptions {
+                sub.active = false;
+            }
+            st.persisted.subscription_url = "__merged__".to_owned();
+            st.persisted.merged_proxies =
+                subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
+            let _ = st.save();
+            return json_resp(StatusCode::OK, json!({"ok": true}));
+        }
+        let mut found_proxies = None;
+        let mut found_url = None;
+        for sub in &mut st.persisted.subscriptions {
+            sub.active = sub.id == id;
+            if sub.active {
+                found_proxies = Some(sub.raw_proxies.clone());
+                found_url = Some(sub.url.clone());
+            }
+        }
+        let Some(proxies) = found_proxies else {
+            return text_resp(StatusCode::NOT_FOUND, "subscription not found\n");
+        };
+        st.persisted.merged_proxies = proxies;
+        if let Some(u) = found_url {
+            st.persisted.subscription_url = u;
+        }
+        let _ = st.save();
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_sub_merge(&self, scheduled: bool) -> Response<Full<Bytes>> {
+        let _merge = self.merge_lock.lock().await;
+        let (targets, tunnel) = {
+            let st = self.state.lock().await;
+            let targets: Vec<(String, String)> = st
+                .persisted
+                .subscriptions
+                .iter()
+                .filter(|s| s.enabled && !s.url.trim().is_empty())
+                .map(|s| (s.id.clone(), s.url.clone()))
+                .collect();
+            (targets, st.tun_handle)
+        };
+
+        if targets.is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "没有启用的订阅");
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for (id, url) in targets.iter().cloned() {
+            tasks.spawn(async move {
+                let res = match tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    subs::fetch_subscription_text(&url, tunnel),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err("subscription fetch timeout".to_owned()),
+                };
+                (id, res)
+            });
+        }
+
+        let mut fetched = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(item) => fetched.push(item),
+                Err(e) => {
+                    return text_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("订阅下载任务失败: {e}"),
+                    )
+                }
+            }
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let mut st = self.state.lock().await;
+        let active: Vec<_> = st
+            .persisted
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && !s.url.trim().is_empty())
+            .map(|s| (s.id.clone(), s.url.clone()))
+            .collect();
+        if targets != active
+            || (scheduled
+                && (st.persisted.subscription_url != "__merged__"
+                    || st.persisted.auto_merge_hours == 0))
+        {
+            return text_resp(StatusCode::CONFLICT, "下载期间订阅配置已更改");
+        }
+        let mut warnings = Vec::new();
+        for (id, res) in fetched {
+            if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
+                match res {
+                    Ok((text, uinfo)) => match subs::parse_catalog(&text) {
+                        Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
+                            sub.rules = rules;
+                            sub.rule_providers = rule_providers;
+                            sub.originals = originals;
+                            sub.node_count = proxies.len();
+                            sub.raw_proxies = proxies;
+                            sub.updated_at = now;
+                            sub.last_error.clear();
+                            if uinfo.is_some() {
+                                sub.user_info = uinfo;
+                                sub.quota_updated_at = now;
+                                sub.quota_error.clear();
+                            }
+                        }
+                        Err(e) => {
+                            warnings.push(json!({"id":id,"error":e}));
+                            sub.last_error = e;
+                        }
+                    },
+                    Err(e) => {
+                        warnings.push(json!({"id":id,"error":e}));
+                        sub.last_error = e;
+                    }
+                }
+            }
+        }
+        if !warnings.is_empty() {
+            st.push_event(
+                "subscription",
+                "订阅合并遇到下载或解析错误",
+                &Value::Array(warnings.clone()).to_string(),
+                false,
+            );
+            if let Err(e) = st.save() {
+                return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
+            return json_resp(StatusCode::BAD_GATEWAY,
+                json!({"error":"订阅合并失败，当前节点列表未更新","warnings":warnings}));
+        }
+
+        let merged = subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
+        st.persisted.merged_proxies = merged;
+        for sub in &mut st.persisted.subscriptions {
+            sub.active = false;
+        }
+        st.persisted.last_merge_at = now;
+        st.persisted.subscription_url = "__merged__".to_owned();
+        if st.persisted.selected_node.is_empty() {
+            if let Some(first) = st
+                .persisted
+                .merged_proxies
+                .first()
+                .and_then(|p| p.get("name").and_then(|n| n.as_str()))
+            {
+                st.persisted.selected_node = first.to_owned();
+            }
+        }
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        json_resp(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "warnings":warnings,
+                "nodes": st.persisted.merged_proxies.len(),
+                "nodeCount": st.persisted.merged_proxies.len()
+            }),
+        )
+    }
+
+    async fn handle_sub_auto_merge(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let Some(hours) = val["hours"].as_u64() else {
+            return text_resp(
+                StatusCode::BAD_REQUEST,
+                "hours must be a non-negative integer",
+            );
+        };
+        let mut st = self.state.lock().await;
+        st.persisted.auto_merge_hours = hours;
+        st.persisted.last_merge_at = chrono::Utc::now().timestamp();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_sub_refresh(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let (url, tunnel) = {
+            let st = self.state.lock().await;
+            let Some(sub) = st.persisted.subscriptions.iter().find(|s| s.id == id) else {
+                return text_resp(StatusCode::NOT_FOUND, "subscription not found\n");
+            };
+            (sub.url.clone(), st.tun_handle)
+        };
+        match subs::fetch_subscription_text(&url, tunnel).await {
+            Ok((text, uinfo)) => match subs::parse_catalog(&text) {
+                Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
+                    let now = chrono::Utc::now().timestamp();
+                    let mut st = self.state.lock().await;
+                    let mut updated_sub = None;
+                    if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
+                        sub.node_count = proxies.len();
+                        sub.raw_proxies = proxies;
+                        sub.rules = rules;
+                        sub.rule_providers = rule_providers;
+                        sub.originals = originals;
+                        sub.updated_at = now;
+                        sub.last_error.clear();
+                        if uinfo.is_some() {
+                            sub.user_info = uinfo;
+                            sub.quota_updated_at = now;
+                            sub.quota_error.clear();
+                        }
+                        updated_sub = Some(sub.clone());
+                    }
+                    let merged = subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
+                    if !merged.is_empty() {
+                        st.persisted.merged_proxies = merged;
+                    }
+                    let _ = st.save();
+                    json_resp(StatusCode::OK, json!({"ok": true, "subscription": updated_sub}))
+                }
+                Err(e) => text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n")),
+            },
+            Err(e) => text_resp(StatusCode::BAD_GATEWAY, &format!("{e}\n")),
+        }
+    }
+
+    async fn handle_sub_quota(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        self.handle_sub_refresh(body).await
+    }
+
+    async fn handle_sub_diagnostics(&self) -> Response<Full<Bytes>> {
+        let (url, tunnel) = {
+            let st = self.state.lock().await;
+            (st.persisted.subscription_url.clone(), st.tun_handle)
+        };
+        if url.trim().is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid subscription URL\n");
+        }
+        match subs::fetch_subscription_text(&url, tunnel).await {
+            Ok((text, uinfo)) => {
+                let count = subs::parse_proxies_from_payload(&text)
+                    .map(|p| p.len())
+                    .unwrap_or(0);
+                json_resp(
+                    StatusCode::OK,
+                    json!({"ok": true, "nodeCount": count, "userInfo": uinfo}),
+                )
+            }
+            Err(e) => text_resp(StatusCode::BAD_GATEWAY, &format!("{e}\n")),
+        }
+    }
+
+    async fn handle_regions_verify(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Some(refresh) = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| v["refresh"].as_bool())
+        else {
+            return text_resp(StatusCode::BAD_REQUEST, "missing refresh flag");
+        };
+        let mut st = self.state.lock().await;
+        if st.verifying {
+            return json_resp(StatusCode::OK, regions::report(&st));
+        }
+        let nodes: Vec<_> = st
+            .all_proxy_values()
+            .into_iter()
+            .filter(|n| {
+                refresh
+                    || !st
+                        .persisted
+                        .regions
+                        .get(n["name"].as_str().unwrap())
+                        .is_some_and(|r| regions::fresh(r, n))
+            })
+            .collect();
+        st.verifying = true;
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let mut pending = nodes.into_iter();
+            let mut jobs = tokio::task::JoinSet::new();
+            loop {
+                while jobs.len() < 4 {
+                    let Some(node) = pending.next() else { break };
+                    jobs.spawn(async move {
+                        let row = regions::verify(&node).await;
+                        (node, row)
+                    });
+                }
+                let Some(result) = jobs.join_next().await else {
+                    break;
+                };
+                let mut st = state.lock().await;
+                match result {
+                    Ok((node, row)) => {
+                        st.persisted
+                            .regions
+                            .insert(node["name"].as_str().unwrap().to_owned(), row);
+                    }
+                    Err(e) => st.push_event("region", "地区验证中断", &e.to_string(), false),
+                }
+            }
+            let mut st = state.lock().await;
+            st.verifying = false;
+            if let Err(e) = st.save() {
+                st.push_event("region", "无法保存地区验证结果", &e, false);
+            }
+        });
+        json_resp(StatusCode::OK, regions::report(&st))
+    }
+
+    async fn handle_region_lock(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let country = val.get("country").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let mut st = self.state.lock().await;
+        if st.connected {
+            return text_resp(StatusCode::CONFLICT, "修改地区锁前请断开连接");
+        }
+        if !country.is_empty() && regions::pool(&st, &country).is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "没有该地区的已验证节点");
+        }
+        st.persisted.locked_region = country;
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_health_params(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(params) = serde_json::from_slice::<HealthParams>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let mut st = self.state.lock().await;
+        st.persisted.health_params = params.clone();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        json_resp(StatusCode::OK, json!({"ok": true, "params": params}))
+    }
+
+    async fn handle_put_path_checks(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let Ok(cfg) = serde_json::from_slice::<PathChecksConfig>(body) else {
+            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
+        };
+        let mut st = self.state.lock().await;
+        st.persisted.path_checks = cfg;
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        json_resp(StatusCode::OK, json!({"ok": true}))
+    }
+
+    async fn handle_run_path_checks(&self) -> Response<Full<Bytes>> {
+        let router = match self.active_router().await {
+            Ok(router) => router,
+            Err(e) => return text_resp(StatusCode::CONFLICT, &e),
+        };
+        let (targets, node) = {
+            let mut st = self.state.lock().await;
+            if st.path_status["running"] == true {
+                return text_resp(StatusCode::CONFLICT, "path check already running");
+            }
+            st.path_status["running"] = json!(true);
+            (
+                st.persisted.path_checks.targets.clone(),
+                st.state_json()["activeNode"].clone(),
+            )
+        };
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        for target in targets.into_iter().filter(|t| t.enabled) {
+            let site = checks::site(&router, &target.label, &target.url).await;
+            if site["state"] == "error" {
+                failures.push(target.label);
+            }
+            results.push(site);
+        }
+        let mut st = self.state.lock().await;
+        st.path_status = json!({"at": chrono::Utc::now().to_rfc3339(), "activeNode":node, "running":false,"results":results,"failures":failures});
+        json_resp(
+            StatusCode::OK,
+            json!({"settings":st.persisted.path_checks,"status":st.path_status}),
+        )
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if url_decode(k) == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn text_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from(msg.as_bytes().to_vec())))
+        .unwrap()
+}
+
+fn json_resp(status: StatusCode, val: Value) -> Response<Full<Bytes>> {
+    let bytes = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state::NoopBridge;
+
+    #[test]
+    fn legacy_games_migrate_once_from_both_files() {
+        let dir = std::env::temp_dir().join(format!("smartvpn_game_migration_{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let group = json!({"id":"legacy-games-direct","name":"manual","apps":["app.b"],"targetType":"reject","enabled":true});
+        let old = json!({"gameBypass":["app.a","app.b"],"appGroups":[group.clone()]});
+        std::fs::write(dir.join("settings.json"), old.to_string()).unwrap();
+        let mut current = serde_json::to_value(state::PersistedState::default()).unwrap();
+        current["gameBypass"] = json!(["app.b","app.c"]);
+        current["appGroups"] = json!([group.clone()]);
+        std::fs::write(dir.join("rust_host_state.json"), current.to_string()).unwrap();
+        let mut first = state::RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        let groups = &first.persisted.app_groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].target_type, "reject");
+        assert_ne!(groups[0].id, groups[1].id);
+        assert_eq!(groups[1].apps, ["app.c","app.a"]);
+        assert_eq!(groups[1].target_type, "direct");
+        first.persisted.app_groups.clear();
+        first.save().unwrap();
+        drop(first);
+        let next = state::RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(next.persisted.app_groups.is_empty());
+        drop(next);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SMARTVPN_TEST_NODE_JSON and live provider connectivity"]
+    async fn node_ip_live() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-ip-test-{}",rand::random::<u64>()));
+        let cp = ControlPlane::start(dir.clone(),Arc::new(NoopBridge)).await.unwrap();
+        let mut proxy: Value = serde_json::from_str(&std::env::var("SMARTVPN_TEST_NODE_JSON").unwrap()).unwrap();
+        proxy["name"] = json!("test-node");
+        cp.state.lock().await.persisted.merged_proxies.push(proxy);
+        let response = cp.handle_node_ip(br#"{"hops":["test-node"]}"#).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let row: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        cp.state.lock().await.persisted.merged_proxies.clear();
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(row["profile"]["ip"].is_string(), "IPPure: {}",row["profileError"]);
+        assert!(row["traceIp"].is_string(),"Cloudflare: {}",row["traceError"]);
+        println!("IPPure IP: {}, Cloudflare IP: {}, ASN: {}, risk score: {}", row["profile"]["ip"], row["traceIp"], row["profile"]["asn"], row["profile"]["fraudScore"]);
+    }
+
+    #[tokio::test]
+    async fn control_plane_state_and_app_groups_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartvpn_cp_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+
+        let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cp.port))
+            .await
+            .unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::get("/api/state")
+            .header(AUTHORIZATION, format!("Bearer {}", cp.token))
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let res = tx.send_request(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["rustCore"], true);
+        assert_eq!(json["tunAvailable"], true);
+
+        // Reject empty apps in appGroups with explicit validation message
+        let bad_patch = json!({
+            "appGroups": [{
+                "id": "g1",
+                "name": "Bad",
+                "apps": [],
+                "targetType": "direct",
+                "enabled": true
+            }]
+        });
+        let req2 = Request::put("/api/settings")
+            .header(AUTHORIZATION, format!("Bearer {}", cp.token))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&bad_patch).unwrap())))
+            .unwrap();
+        let stream2 = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cp.port))
+            .await
+            .unwrap();
+        let (mut tx2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(stream2))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn2.await;
+        });
+        let res2 = tx2.send_request(req2).await.unwrap();
+        assert_eq!(res2.status(), 400);
+
+        // Probe unknown node returns 200 with error + failureStage (never panics or 502)
+        let probe_req = Request::post("/api/nodes/chain/probe")
+            .header(AUTHORIZATION, format!("Bearer {}", cp.token))
+            .body(Full::new(Bytes::from_static(br#"{"hops":["missing-node"]}"#)))
+            .unwrap();
+        let stream3 = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cp.port))
+            .await
+            .unwrap();
+        let (mut tx3, conn3) = hyper::client::conn::http1::handshake(TokioIo::new(stream3))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn3.await;
+        });
+        let res3 = tx3.send_request(probe_req).await.unwrap();
+        assert_eq!(res3.status(), 200);
+        let body3 = res3.into_body().collect().await.unwrap().to_bytes();
+        let json3: Value = serde_json::from_slice(&body3).unwrap();
+        assert_eq!(json3["failureStage"], "准备代理路径");
+
+        cp.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chain_profile_save_rename_and_percent_encoded_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartvpn-chain-del-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+
+        let save_req = Request::put("/api/nodes/chain/profile")
+            .header(AUTHORIZATION, format!("Bearer {}", cp.token))
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&json!({
+                    "original": "",
+                    "name": "11%",
+                    "hops": ["nodeA", "nodeB"], "backups": {"nodeA":["nodeC"]}
+                }))
+                .unwrap(),
+            )))
+            .unwrap();
+        let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cp.port))
+            .await
+            .unwrap();
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        assert_eq!(tx.send_request(save_req).await.unwrap().status(), 200);
+
+        let disabled = cp.handle_set_chain(br#"{"enabled":false,"hops":[]}"#).await;
+        assert_eq!(disabled.status(), 200);
+        let selected = cp.handle_set_chain(br#"{"name":"11%","enabled":true,"hops":["nodeA","nodeB"]}"#).await;
+        assert_eq!(selected.status(), 200);
+        {
+            let st = cp.state.lock().await;
+            let chain = st.persisted.chains.iter().find(|c| c.id == st.persisted.active_chain_id).unwrap();
+            assert_eq!(chain.backups["nodeA"], ["nodeC"]);
+            assert_eq!(st.state_json()["chainBackups"]["11%"]["nodeA"], json!(["nodeC"]));
+        }
+
+        let del_req = Request::delete("/api/nodes/chain/profile?name=11%25")
+            .header(AUTHORIZATION, format!("Bearer {}", cp.token))
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let stream2 = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, cp.port))
+            .await
+            .unwrap();
+        let (mut tx2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(stream2))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn2.await;
+        });
+        assert_eq!(tx2.send_request(del_req).await.unwrap().status(), 200);
+
+        let st = cp.state.lock().await;
+        assert!(st.persisted.chains.is_empty(), "chain should be deleted");
+        drop(st);
+
+        cp.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_chain_disables_referencing_app_groups_and_load_sanitizes_stale_refs() {
+        let dir = std::env::temp_dir().join(format!("smartvpn_chain_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+
+        let save = cp
+            .handle_save_chain_profile(
+                br#"{"name":"my-chain","hops":["nodeA","nodeB"]}"#,
+            )
+            .await;
+        assert_eq!(save.status(), 200);
+        let chain_id = {
+            let st = cp.state.lock().await;
+            st.persisted.chains[0].id.clone()
+        };
+
+        // Unknown chain id must be rejected.
+        let bad = cp.handle_set_chain(br#"{"id":"nonexistent-chain"}"#).await;
+        assert_eq!(bad.status(), 400);
+
+        // Attach an enabled app group to the chain.
+        {
+            let mut st = cp.state.lock().await;
+            st.persisted.selected_node = "nodeA".into();
+            st.persisted.app_groups = vec![serde_json::from_value(json!({
+                "id": "g1",
+                "name": "Browser",
+                "enabled": true,
+                "apps": ["chrome.exe"],
+                "targetType": "chain",
+                "targetChainId": chain_id
+            }))
+            .unwrap()];
+            st.save().unwrap();
+        }
+
+        // Delete the chain; app group should be disabled (membership preserved) and active_chain_id cleared.
+        let del = cp.handle_delete_chain_profile("name=my-chain", &[]).await;
+        assert_eq!(del.status(), 200);
+        {
+            let st = cp.state.lock().await;
+            assert!(st.persisted.chains.is_empty());
+            assert!(st.persisted.active_chain_id.is_empty());
+            assert_eq!(st.persisted.app_groups.len(), 1);
+            assert!(!st.persisted.app_groups[0].enabled);
+            assert_eq!(st.persisted.app_groups[0].apps, ["chrome.exe"]);
+            let proxies = vec![json!({
+                "name": "nodeA", "type": "trojan", "server": "localhost", "port": 443, "password": "pw"
+            })];
+            assert!(tunnel::build_engine_yaml(&st.persisted, &proxies).is_ok());
+        }
+
+        // Simulate pre-existing corrupted state on disk with stale active_chain_id and enabled app group.
+        {
+            let mut st = cp.state.lock().await;
+            st.persisted.active_chain_id = "stale-chain".into();
+            st.persisted.app_groups[0].enabled = true;
+            st.save().unwrap();
+        }
+        cp.shutdown().await;
+
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(reloaded.persisted.active_chain_id.is_empty());
+        assert!(!reloaded.persisted.app_groups[0].enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

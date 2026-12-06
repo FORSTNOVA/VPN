@@ -1,0 +1,495 @@
+//! Validated CIDR prefixes and a sorted, disjoint interval index.
+use crate::{
+    dialer::{DirectDialer, OutboundDialer, TargetAddr},
+    transport::tls::{connect_tls, TlsConfig},
+};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
+use std::{io, net::IpAddr};
+use tokio::sync::Mutex;
+
+pub fn prefix(line: &str) -> io::Result<(IpAddr, u8)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid domestic CIDR: {line}"),
+        )
+    };
+    let (ip, bits) = line.split_once('/').ok_or_else(invalid)?;
+    let ip: IpAddr = ip.parse().map_err(|_| invalid())?;
+    let bits: u8 = bits.parse().map_err(|_| invalid())?;
+    let (value, width) = number(ip);
+    if bits == 0 || bits > width || value.trailing_zeros() < u32::from(width - bits) {
+        return Err(invalid());
+    }
+    Ok((ip, bits))
+}
+
+fn number(ip: IpAddr) -> (u128, u8) {
+    match ip {
+        IpAddr::V4(v) => (u32::from(v) as u128, 32),
+        IpAddr::V6(v) => (u128::from(v), 128),
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Ranges {
+    v4: Vec<(u128, u128)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl Ranges {
+    pub fn new(lines: &[String]) -> io::Result<Self> {
+        let mut result = Self::default();
+        for line in lines {
+            let (ip, bits) = prefix(line)?;
+            let (start, width) = number(ip);
+            let rows = if ip.is_ipv4() {
+                &mut result.v4
+            } else {
+                &mut result.v6
+            };
+            rows.push((start, start | ((1u128 << (width - bits)) - 1)));
+        }
+        for rows in [&mut result.v4, &mut result.v6] {
+            rows.sort_unstable();
+            let mut compact: Vec<(u128, u128)> = Vec::new();
+            for (start, end) in rows.drain(..) {
+                if let Some(last) = compact
+                    .last_mut()
+                    .filter(|r| start <= r.1.saturating_add(1))
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    compact.push((start, end));
+                }
+            }
+            *rows = compact;
+        }
+        Ok(result)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let rows = if ip.is_ipv4() { &self.v4 } else { &self.v6 };
+        let (n, _) = number(ip);
+        let i = rows.partition_point(|r| r.0 <= n);
+        i > 0 && n <= rows[i - 1].1
+    }
+}
+
+fn domestic_dns(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    include_str!("../../../backend/domestic_dns_suffixes.txt")
+        .split_whitespace()
+        .any(|suffix| {
+            name.strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        })
+}
+
+type Sender = SendRequest<Empty<Bytes>>;
+
+struct DohEndpoint<'a> {
+    address: &'a str,
+    server_name: &'a str,
+    path: &'a str,
+    sender: Mutex<Option<Sender>>,
+}
+
+pub(crate) struct DohClient {
+    domestic: DohEndpoint<'static>,
+    overseas: DohEndpoint<'static>,
+    tls: TlsConfig,
+}
+
+fn alidns() -> DohEndpoint<'static> {
+    DohEndpoint::new("223.5.5.5:443", "dns.alidns.com", "/resolve")
+}
+
+impl Default for DohClient {
+    fn default() -> Self {
+        Self {
+            domestic: alidns(),
+            overseas: DohEndpoint::new("1.1.1.1:443", "cloudflare-dns.com", "/dns-query"),
+            tls: TlsConfig::default(),
+        }
+    }
+}
+
+impl DohClient {
+    pub(crate) async fn encrypted_address(
+        &self,
+        dialer: &dyn OutboundDialer,
+        name: &str,
+    ) -> io::Result<(IpAddr, u32)> {
+        if domestic_dns(name) {
+            self.domestic.lookup(&DirectDialer, name, &self.tls).await
+        } else {
+            self.overseas.lookup(dialer, name, &self.tls).await
+        }
+    }
+}
+
+pub(crate) async fn bootstrap_address(name: &str) -> io::Result<(IpAddr, u32)> {
+    alidns()
+        .lookup(&DirectDialer, name, &TlsConfig::default())
+        .await
+}
+
+pub(crate) async fn doh_address(
+    resolver: &dyn OutboundDialer,
+    name: &str,
+    address: &str,
+    server_name: &str,
+    path: &str,
+) -> io::Result<(IpAddr, u32)> {
+    DohEndpoint::new(address, server_name, path)
+        .lookup(resolver, name, &TlsConfig::default())
+        .await
+}
+
+async fn exchange(tx: &mut Sender, req: http::Request<Empty<Bytes>>) -> io::Result<Bytes> {
+    let response = tx
+        .send_request(req)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "domestic classification DoH HTTP {}",
+            response.status()
+        )));
+    }
+    Limited::new(response.into_body(), 65536)
+        .collect()
+        .await
+        .map(|body| body.to_bytes())
+        .map_err(|e| {
+            let kind = if e.is::<http_body_util::LengthLimitError>() {
+                io::ErrorKind::InvalidData
+            } else {
+                io::ErrorKind::ConnectionAborted
+            };
+            io::Error::new(kind, e)
+        })
+}
+
+impl<'a> DohEndpoint<'a> {
+    fn new(address: &'a str, server_name: &'a str, path: &'a str) -> Self {
+        Self {
+            address,
+            server_name,
+            path,
+            sender: Mutex::new(None),
+        }
+    }
+
+    async fn request(
+        &self,
+        resolver: &dyn OutboundDialer,
+        tls: &TlsConfig,
+        req: http::Request<Empty<Bytes>>,
+    ) -> io::Result<Bytes> {
+        let mut slot = self.sender.lock().await;
+        // Taking the sender also discards a half-read exchange if the caller is cancelled.
+        if let Some(mut tx) = slot.take() {
+            if tx.ready().await.is_ok() {
+                match exchange(&mut tx, req.clone()).await {
+                    Ok(bytes) => {
+                        *slot = Some(tx);
+                        return Ok(bytes);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        // An idle connection may have closed. Only the reused connection is retried.
+        let target = TargetAddr::Ip(self.address.parse().map_err(io::Error::other)?);
+        let raw = resolver.dial_tcp(&target).await?;
+        let stream = connect_tls(raw, self.server_name, tls).await?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
+        tokio::spawn(conn);
+        let bytes = exchange(&mut tx, req).await?;
+        *slot = Some(tx);
+        Ok(bytes)
+    }
+
+    async fn lookup(
+        &self,
+        resolver: &dyn OutboundDialer,
+        name: &str,
+        tls: &TlsConfig,
+    ) -> io::Result<(IpAddr, u32)> {
+        let query: String = name
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        for kind in [1, 28] {
+            let req = http::Request::get(format!("{}?name={query}&type={kind}", self.path))
+                .header("Host", self.server_name)
+                .header("Accept", "application/dns-json")
+                .body(Empty::new())
+                .map_err(io::Error::other)?;
+            let bytes = self.request(resolver, tls, req).await?;
+            #[derive(serde::Deserialize)]
+            struct Answer {
+                name: String,
+                #[serde(rename = "type")]
+                kind: u16,
+                #[serde(rename = "TTL")]
+                ttl: u32,
+                data: String,
+            }
+            #[derive(serde::Deserialize)]
+            struct Reply {
+                #[serde(rename = "Status")]
+                status: u16,
+                #[serde(default, rename = "Answer")]
+                answers: Vec<Answer>,
+            }
+            let reply: Reply = serde_json::from_slice(&bytes)?;
+            if reply.status != 0 {
+                return Err(io::Error::other(format!(
+                    "domestic classification DNS status {}",
+                    reply.status
+                )));
+            }
+            let mut owner = name.trim_end_matches('.');
+            let mut ttl = 300;
+            for _ in 0..=reply.answers.len() {
+                let matches =
+                    |r: &&Answer| r.name.trim_end_matches('.').eq_ignore_ascii_case(owner);
+                if let Some(rr) = reply
+                    .answers
+                    .iter()
+                    .filter(matches)
+                    .find(|r| r.kind == kind)
+                {
+                    let ip: IpAddr = rr.data.parse().map_err(io::Error::other)?;
+                    if ip.is_ipv4() != (kind == 1) {
+                        return Err(io::Error::other("unexpected DNS address family"));
+                    }
+                    return Ok((ip, ttl.min(rr.ttl)));
+                }
+                let Some(alias) = reply.answers.iter().filter(matches).find(|r| r.kind == 5) else {
+                    break;
+                };
+                owner = alias.data.trim_end_matches('.');
+                ttl = ttl.min(alias.ttl);
+            }
+        }
+        Err(io::Error::other("no address for domestic classification"))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::dialer::{BoxFuture, BoxedStream};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+    pub(crate) struct MockDoh {
+        listener: TcpListener,
+        tls: TlsAcceptor,
+        dials: AtomicUsize,
+        accepts: AtomicUsize,
+    }
+
+    impl OutboundDialer for MockDoh {
+        fn dial_tcp<'a>(
+            &'a self,
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+            Box::pin(async move {
+                assert_eq!(*target, TargetAddr::Ip("1.1.1.1:443".parse().unwrap()));
+                self.dials.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(TcpStream::connect(self.listener.local_addr()?).await?) as BoxedStream)
+            })
+        }
+    }
+
+    impl MockDoh {
+        pub(crate) async fn new() -> (Arc<Self>, DohClient) {
+            crate::transport::tls::ensure_crypto_provider();
+            let cert =
+                rcgen::generate_simple_self_signed(vec!["cloudflare-dns.com".into()]).unwrap();
+            let config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())
+                        .into(),
+                )
+                .unwrap();
+            let server = Self {
+                listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                tls: TlsAcceptor::from(Arc::new(config)),
+                dials: AtomicUsize::new(0),
+                accepts: AtomicUsize::new(0),
+            };
+            let mut client = DohClient::default();
+            client.tls.insecure = true;
+            (Arc::new(server), client)
+        }
+
+        async fn accept(&self) -> BufReader<TlsStream<TcpStream>> {
+            let (tcp, _) = self.listener.accept().await.unwrap();
+            self.accepts.fetch_add(1, Ordering::Relaxed);
+            BufReader::new(self.tls.accept(tcp).await.unwrap())
+        }
+
+        pub(crate) async fn serve(&self, queries: &[(&str, u16, Option<&str>)]) {
+            let mut stream = self.accept().await;
+            for &(name, kind, answer) in queries {
+                answer_query(&mut stream, name, kind, answer).await;
+            }
+        }
+
+        pub(crate) fn assert_connections(&self, count: usize) {
+            assert_eq!(self.dials.load(Ordering::Relaxed), count);
+            assert_eq!(self.accepts.load(Ordering::Relaxed), count);
+        }
+    }
+
+    async fn answer_query(
+        stream: &mut BufReader<TlsStream<TcpStream>>,
+        name: &str,
+        kind: u16,
+        answer: Option<&str>,
+    ) {
+        expect_query(stream, name, kind).await;
+        let body = match answer {
+            Some(ip) => serde_json::json!({"Status":0, "Answer":[{"name":name, "type":kind, "TTL":90, "data":ip}]}),
+            None => serde_json::json!({"Status":0}),
+        }.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn expect_query(stream: &mut BufReader<TlsStream<TcpStream>>, name: &str, kind: u16) {
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line,
+            format!("GET /dns-query?name={name}&type={kind} HTTP/1.1\r\n")
+        );
+        loop {
+            line.clear();
+            assert_ne!(
+                stream.read_line(&mut line).await.unwrap(),
+                0,
+                "incomplete HTTP headers"
+            );
+            if line == "\r\n" {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn doh_reuses_one_tls_connection_across_domains_and_record_types() {
+        let (server, client) = MockDoh::new().await;
+        let queries = [
+            ("one.test", 1, Some("192.0.2.1")),
+            ("two.test", 1, None),
+            ("two.test", 28, Some("2001:db8::2")),
+        ];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let lookup = async {
+                for (name, ip) in [("one.test", "192.0.2.1"), ("two.test", "2001:db8::2")] {
+                    assert_eq!(
+                        client
+                            .encrypted_address(server.as_ref(), name)
+                            .await
+                            .unwrap(),
+                        (ip.parse().unwrap(), 90)
+                    );
+                }
+            };
+            tokio::join!(server.serve(&queries), lookup);
+        })
+        .await
+        .unwrap();
+        server.assert_connections(1);
+    }
+
+    #[tokio::test]
+    async fn doh_retries_a_truncated_reused_response_only_once() {
+        async fn truncate(mut stream: BufReader<TlsStream<TcpStream>>, name: &str) {
+            expect_query(&mut stream, name, 1).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        let (server, client) = MockDoh::new().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let upstream = async {
+                let mut first = server.accept().await;
+                answer_query(&mut first, "one.test", 1, Some("192.0.2.1")).await;
+                truncate(first, "retry.test").await;
+                let mut second = server.accept().await;
+                answer_query(&mut second, "retry.test", 1, Some("192.0.2.2")).await;
+                truncate(second, "broken.test").await;
+                truncate(server.accept().await, "broken.test").await;
+            };
+            let lookup = async {
+                for (name, ip) in [("one.test", "192.0.2.1"), ("retry.test", "192.0.2.2")] {
+                    assert_eq!(
+                        client
+                            .encrypted_address(server.as_ref(), name)
+                            .await
+                            .unwrap()
+                            .0,
+                        ip.parse::<IpAddr>().unwrap()
+                    );
+                }
+                let error = client
+                    .encrypted_address(server.as_ref(), "broken.test")
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            };
+            tokio::join!(upstream, lookup);
+        })
+        .await
+        .unwrap();
+        server.assert_connections(3);
+    }
+
+    #[test]
+    fn domestic_resolver_uses_whole_labels() {
+        for name in ["WWW.BAIDU.COM.", "example.cn", "baidu.com"] {
+            assert!(super::domestic_dns(name));
+        }
+        for name in ["notbaidu.com", "baidu.com.example.org"] {
+            assert!(!super::domestic_dns(name));
+        }
+    }
+}

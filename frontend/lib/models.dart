@@ -10,6 +10,14 @@ const fallbackGroup = 'SmartVPNFallback';
 // Payload models. Field names mirror the JSON keys the local service sends.
 // ---------------------------------------------------------------------------
 
+String warpCountryLabel(String code) {
+  const names = {'CN': '中国大陆', 'HK': '香港', 'MO': '澳门', 'TW': '台湾',
+    'JP': '日本', 'US': '美国', 'SG': '新加坡', 'KR': '韩国', 'GB': '英国',
+    'DE': '德国', 'FR': '法国', 'CA': '加拿大', 'AU': '澳大利亚', 'NL': '荷兰'};
+  final name = names[code];
+  return name == null ? code : '$name $code';
+}
+
 class ProxyNode {
   const ProxyNode({
     required this.name,
@@ -21,7 +29,9 @@ class ProxyNode {
     required this.wsHostConfigured,
     required this.wsPathConfigured,
     this.manual = false,
+    this.warpRankings = const {},
     this.sourceLabel = "",
+    this.exitCountry = '',
   });
 
   final String name;
@@ -33,7 +43,26 @@ class ProxyNode {
   final bool wsHostConfigured;
   final bool wsPathConfigured;
   final bool manual;
+  final Map<String, dynamic> warpRankings;
   final String sourceLabel;
+  final String exitCountry;
+
+  String get displayName {
+    if (exitCountry.isNotEmpty) {
+      final prefix = '【$exitCountry】';
+      return name.startsWith(prefix) ? name : '$prefix$name';
+    }
+    if (type.toLowerCase() != 'warp') return name;
+    final regions = <String>{};
+    for (final ranking in warpRankings.values) {
+      final entries = ranking['entries'] as List;
+      if (entries.isNotEmpty && entries.first['exitCountry'] is String) {
+        regions.add(warpCountryLabel(entries.first['exitCountry'] as String));
+      }
+    }
+    final label = regions.isEmpty ? '地区待测' : (regions.toList()..sort()).join(' / ');
+    return '【$label】$name';
+  }
 
   factory ProxyNode.fromJson(Map<String, dynamic> json) => ProxyNode(
         name: json['name'] as String? ?? '',
@@ -46,7 +75,9 @@ class ProxyNode {
         wsPathConfigured: json['wsPathConfigured'] as bool? ?? false,
         // True for a node the user pasted rather than one the subscription lists.
         sourceLabel: json['sourceLabel'] as String? ?? '',
+        exitCountry: json['exitCountry'] as String? ?? '',
         manual: json['manual'] as bool? ?? false,
+        warpRankings: json['warpRankings'] as Map<String, dynamic>? ?? const {},
       );
 }
 
@@ -1147,13 +1178,13 @@ String chinaDirectLabel(ChinaDirect china) {
   if (china.refreshing) return '正在获取国内地址列表…';
   if (!china.available) {
     return china.error.isEmpty
-        ? '国内地址列表还没有获取：没被订阅规则点名的国内网站会被送到节点上'
+        ? '国内地址列表还没有获取，当前无法按国内 IP 地址段分流'
         : '国内直连未生效：${china.error}';
   }
   if (!china.active) {
     return '国内直连已就绪（${china.entries} 条地址段），重新连接后生效';
   }
-  return '国内直连已启用：${china.entries} 条地址段，未被订阅规则点名的国内网站直连';
+  return '国内直连已启用：${china.entries} 条地址段，命中地址段的 TCP 连接按规则优先级直连';
 }
 
 class WintunStatus {
@@ -1467,7 +1498,7 @@ List<NodeGroup> groupNodes({
 bool nodeMatchesQuery(ProxyNode node, String query) {
   final needle = query.trim().toLowerCase();
   if (needle.isEmpty) return true;
-  return node.name.toLowerCase().contains(needle);
+  return node.displayName.toLowerCase().contains(needle);
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,6 +1548,19 @@ String protectionStateDetail({
   return proxyEnabled
       ? 'Windows 系统代理已指向本机内核，遵循系统代理的程序正在使用所选节点。'
       : 'Windows 系统代理已关闭或被其他程序修改，浏览器可能没有经过 SmartVPN。';
+}
+
+/// Returns the underlying transport family label (`QUIC/UDP`, `UDP`, or `TCP`)
+/// for a proxy node so users can tell which hops can be chained as TCP tunnels.
+String nodeTransportProtocol(ProxyNode node) {
+  final kind = node.type.trim().toLowerCase();
+  if (kind == 'hysteria2' || kind == 'hysteria' || kind == 'tuic') {
+    return 'QUIC/UDP';
+  }
+  if (kind == 'warp' || kind == 'wireguard' || node.network.trim().toLowerCase() == 'udp') {
+    return 'UDP';
+  }
+  return 'TCP';
 }
 
 /// The exit address readout on the connection page.

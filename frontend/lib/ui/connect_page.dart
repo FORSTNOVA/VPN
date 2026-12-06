@@ -52,10 +52,14 @@ extension _ConnectPage on _HomePageState {
     }
   }
 
-  Widget _connectPage() => ListenableBuilder(listenable: _probes, builder: (_, __) => _overview());
+  PathBackups get _homeSpeedBackups =>
+      _chainEnabled ? (_chainBackups?[_chainName] ?? {}) : {};
+
+  Widget _connectPage() => ListenableBuilder(listenable: Listenable.merge([_probes, _speeds]), builder: (_, __) => _overview());
 
   Widget _overview() {
     final hops = _homeProbeHops;
+    final speedPath = _speeds.key(hops, _homeSpeedBackups);
     final tunMode = _connectionMode == 'tun';
     final hasNoNodes = _nodes.isEmpty && _savedSubscriptions.isEmpty;
 
@@ -68,15 +72,16 @@ extension _ConnectPage on _HomePageState {
         proxyEnabled: _proxyEnabled,
       ),
       nodeLabel: _connected
-          ? (_activeNode.isEmpty ? '正在选择节点…' : _activeNode)
+          ? (_activeNode.isEmpty ? '正在选择节点…' : _displayPath(_activeNode))
           : (_chainEnabled
-              ? _chainHops.join(' → ')
-              : (_selectedNode ?? '自动选择')),
+              ? _displayPath(_chainHops.join(' → '))
+              : _displayPath(_selectedNode ?? '自动选择')),
       regionLabel: _activeRegion.isNotEmpty
           ? _activeRegion
           : (_lockedRegion.isNotEmpty ? '锁定 $_lockedRegion' : '未锁定'),
       connected: _protectedNow,
       onTapNode: () => _goTo(_AppPage.nodes),
+      onTapRegion: () => _goTo(_AppPage.region),
       stats: [
         (
           '出口',
@@ -85,6 +90,9 @@ extension _ConnectPage on _HomePageState {
               ipv4Error: _diagnose?.egress.error ?? '')
         ),
         ('真连接延迟', _probes.label(hops) ?? '未测'),
+        ('下行带宽', _speeds.label(speedPath) ??
+            (_connectedSpeedPath == speedPath && _speed != null
+                ? speedLabel(_speed!.downMbps) : '未测')),
         ('锁定地区', _lockedRegion.isEmpty ? '未锁定' : _lockedRegion),
         ('候选节点', '$_poolSize'),
       ],
@@ -93,7 +101,16 @@ extension _ConnectPage on _HomePageState {
       connected: _connected,
       busy: _busy,
       port: _port,
-      probe: hops.isEmpty ? const Tooltip(message: '选择具体节点或连接后可测当前路径', child: TextButton(onPressed: null, child: Text('测试真连接延迟'))) : PathProbeButton(book: _probes, hops: hops, title: '测试真连接延迟'),
+      probe: Wrap(children: [
+        hops.isEmpty ? const Tooltip(message: '选择具体节点或连接后可测当前路径', child: TextButton(onPressed: null, child: Text('测试真连接延迟'))) : PathProbeButton(book: _probes.forBackups(_homeSpeedBackups), hops: hops, title: '测试真连接延迟'),
+        PathSpeedButton(book: _speeds, hops: hops, backups: _homeSpeedBackups),
+        _chainShortcut(),
+        TextButton.icon(
+          onPressed: () => _goTo(_AppPage.checks),
+          icon: const Icon(Icons.build_circle_outlined, size: 16),
+          label: const Text('诊断与工具'),
+        ),
+      ]),
       onToggle: _toggleConnection,
       statusDetail: protectionStateDetail(
         connected: _connected,
@@ -210,17 +227,22 @@ extension _ConnectPage on _HomePageState {
 
       const SizedBox(height: 22),
 
-      // 6. Purposeful Core Configuration Sections
+      _quickControls(tunMode),
+      const SizedBox(height: 14),
       _Panel(
         padding: EdgeInsets.zero,
         child: ExpansionTile(
-            title: const Text('代理模式与分流'),
-            subtitle: Text(Platform.isAndroid
-                ? 'VPN 全设备'
-                : (tunMode ? 'TUN 全设备' : '系统代理')),
+            title: const Text('高级与系统设置'),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             expandedCrossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (Platform.isWindows || Platform.isAndroid)
+                StartupTile(
+                  android: Platform.isAndroid,
+                  enabled: _startupEnabled,
+                  onChanged: (enabled) => unawaited(_startupSetting(enabled)),
+                  openVpnSettings: () => unawaited(_startupSetting()),
+                ),
               if (Platform.isAndroid)
                 const Text(
                   '连接由系统的 VPN 服务承载：授权之后，全部应用的流量都会经过 SmartVPN。',
@@ -239,29 +261,6 @@ extension _ConnectPage on _HomePageState {
                     trailing: const Icon(Icons.edit_outlined),
                     onTap: _busy || _connected ? null : _editSocksPort,
                   ),
-                SizedBox(
-                  width: 320,
-                  child: SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(
-                        value: 'system-proxy',
-                        label: Text('系统代理'),
-                        icon: Icon(Icons.language_rounded, size: 16),
-                      ),
-                      ButtonSegment(
-                        value: 'tun',
-                        label: Text('TUN 全设备'),
-                        icon: Icon(Icons.vpn_lock_rounded, size: 16),
-                      ),
-                    ],
-                    selected: {_connectionMode},
-                    onSelectionChanged: _busy || _connected
-                        ? null
-                        : (selection) =>
-                            unawaited(_setConnectionMode(selection.first)),
-                  ),
-                ),
-                const SizedBox(height: 12),
                 Text(
                   tunMode
                       ? 'TUN 由内核创建虚拟网卡接管系统默认路由，不遵循系统代理的命令行及后台程序也会进入隧道。'
@@ -269,62 +268,7 @@ extension _ConnectPage on _HomePageState {
                   style: Tokens.small,
                 ),
               ],
-              const SizedBox(height: 14),
-              const Divider(),
               const SizedBox(height: 12),
-              if (tunMode || Platform.isAndroid) ...[
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('国内加速'),
-                  subtitle: const Text(
-                      '国内服务的 TCP 连接直连，包括网页和游戏端口。开启时同时启用两项保护，可分别调整。',
-                      style: Tokens.small),
-                  value: _domesticWeb,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          domesticWeb: value)),
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('WebRTC 防泄露'),
-                  subtitle: const Text('公网 UDP 经节点中继；节点不支持时阻断，通话可能受影响。',
-                      style: Tokens.small),
-                  value: _webRTCProtection,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          webRTCProtection: value)),
-                ),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('DNS 防泄露'),
-                  subtitle: const Text('国内名单走国内加密 DNS；国外及未识别域名经节点加密解析。',
-                      style: Tokens.small),
-                  value: _dnsProtection,
-                  onChanged: _busy || _connected
-                      ? null
-                      : (value) => unawaited(_setConnectionMode(_connectionMode,
-                          dnsProtection: value)),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('游戏直连名单'),
-                  subtitle: Text(_gameBypass.isEmpty
-                      ? '未添加游戏'
-                      : '已添加 ${_gameBypass.length} 项'),
-                  trailing: const Icon(Icons.edit_outlined),
-                  enabled: !_busy && !_connected,
-                  onTap: () async {
-                    final names = await editGameBypass(
-                        context, _gameBypass, Platform.isAndroid);
-                    if (names != null && mounted) {
-                      await _setConnectionMode(_connectionMode,
-                          gameBypass: names);
-                    }
-                  },
-                ),
-              ],
               if (_domesticWeb ||
                   !(_webRTCProtection || _dnsProtection) ||
                   !(tunMode || Platform.isAndroid))
@@ -350,6 +294,103 @@ extension _ConnectPage on _HomePageState {
           ),
         ),
     ]);
+  }
+
+  Widget _quickControls(bool tunMode) {
+    final editable = !_busy && !_connected;
+    final routes = _siteRoutes;
+    final groups = _appGroups;
+    return _Panel(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('快捷控制与分流', style: Tokens.section),
+        if (_connected) const Text('断开连接后可切换模式或修改分流。', style: Tokens.hint),
+        const SizedBox(height: 10),
+        if (Platform.isWindows) ...[
+          SizedBox(
+            width: 320,
+            child: SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'system-proxy',
+                  label: Text('系统代理'),
+                  icon: Icon(Icons.language_rounded, size: 16),
+                ),
+                ButtonSegment(
+                  value: 'tun',
+                  label: Text('TUN 全设备'),
+                  icon: Icon(Icons.vpn_lock_rounded, size: 16),
+                ),
+              ],
+              selected: {_connectionMode},
+              onSelectionChanged: !editable
+                  ? null
+                  : (selection) =>
+                      unawaited(_setConnectionMode(selection.first)),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        Wrap(spacing: 8, runSpacing: 4, children: [
+          if (tunMode || Platform.isAndroid) ...[
+            FilterChip(
+              label: const Text('国内加速'),
+              tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',
+              selected: _domesticWeb,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, domesticWeb: v)
+                  : null,
+            ),
+            FilterChip(
+              label: const Text('WebRTC 防泄露'),
+              tooltip: '公网 UDP 经节点中继，节点不支持时阻断。',
+              selected: _webRTCProtection,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, webRTCProtection: v)
+                  : null,
+            ),
+            FilterChip(
+              label: const Text('DNS 防泄露'),
+              tooltip: '国内名单走国内加密 DNS，其他域名经节点加密解析。',
+              selected: _dnsProtection,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, dnsProtection: v)
+                  : null,
+            ),
+          ],
+          OutlinedButton.icon(
+            icon: const Icon(Icons.language_rounded, size: 16),
+            label: Text(routes == null ? '网址分流' : '网址分流 (${routes.length})'),
+            onPressed: editable && routes != null
+                ? () async {
+                    final result = await editSiteRoutes(context, routes,
+                        _nodes.map((n) => n.name).toList(), _probes, _speeds,
+                        nodeLabels: _displayLabels);
+                    if (mounted && result != null) {
+                      await _updateTunnelSettings({'siteRoutes': result});
+                    }
+                  }
+                : null,
+          ),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.apps_rounded, size: 16),
+            label: Text(groups == null
+                ? '软件分组'
+                : '软件分组 (${groups.where((g) => g['enabled'] == true).length}/${groups.length})'),
+            onPressed: editable && groups != null
+                ? () async {
+                    final result = await editAppGroups(context, groups,
+                        _nodes.map((n) => n.name).toList(), Platform.isAndroid,
+                        probes: _probes, speeds: _speeds,
+                        nodeLabels: _displayLabels, chains: _appGroupChains);
+                    if (mounted && result != null) {
+                      await _updateTunnelSettings({'appGroups': result});
+                    }
+                  }
+                : null,
+          ),
+        ]),
+      ]),
+    );
   }
 
   Future<void> _openGitHubRelease() async {
@@ -381,6 +422,8 @@ extension _ConnectPage on _HomePageState {
       Expanded(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(chinaDirectLabel(china), style: Tokens.small),
+          if (china.available && china.error.isNotEmpty)
+            Text('更新失败：${china.error}', style: Tokens.hint),
           if (china.available && china.updatedAt.isNotEmpty)
             Text(
               '更新于 ${dayLabel(china.updatedAt)}'
@@ -395,7 +438,7 @@ extension _ConnectPage on _HomePageState {
             : () => unawaited(_refreshChinaDirect()),
         child: Text(china.refreshing
             ? '获取中…'
-            : (china.available ? '更新直连列表' : '获取直连列表')),
+            : (china.available ? '更新国内 IP 网段' : '获取国内 IP 网段')),
       ),
     ]);
   }

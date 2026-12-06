@@ -66,13 +66,14 @@ public class SmartVpnService extends VpnService {
     }
 
     private static Listener pending;
+    volatile boolean systemStarted;
 
     static void setListener(Listener listener) {
         pending = listener;
     }
 
     private ParcelFileDescriptor tunnel;
-    /** The tunnel's descriptor, which the kernel owns from the moment it exists. */
+    /** Descriptor reported to the native backend for this VPN session. */
     private int tunnelFd;
     private ConnectivityManager.NetworkCallback vpnCallback;
 
@@ -85,23 +86,68 @@ public class SmartVpnService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? ACTION_START : intent.getAction();
+        String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
+            closeTunnel();
             answer(false, "已断开");
             stopSelf();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION_ID, notification("正在建立隧道"));
+        if (!ACTION_START.equals(action)) systemStarted = true;
         if (tunnel != null) {
             answer(true, "");
             return START_NOT_STICKY;
+        }
+        startForeground(NOTIFICATION_ID, notification("正在建立隧道"));
+        boolean systemStart = !ACTION_START.equals(action);
+        String bootstrap = null;
+        if (systemStart) {
+            try {
+                bootstrap = CoreBridge.startConfigured(getApplicationContext());
+                if (bootstrap == null || new JSONObject(bootstrap).optInt("port") <= 0) {
+                    throw new IllegalStateException("local service unavailable");
+                }
+            } catch (Exception error) {
+                android.util.Log.w("SmartVPN", "always-on bootstrap failed");
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         }
         String failure = establish();
         answer(failure == null, failure == null ? "" : failure);
         if (failure != null) {
             stopSelf();
+        } else if (systemStart) {
+            resumeLastConnection(bootstrap, startId);
         }
         return START_NOT_STICKY;
+    }
+
+    private void resumeLastConnection(String bootstrap, int startId) {
+        updateNotification("正在恢复上次连接");
+        new Thread(() -> {
+            java.net.HttpURLConnection http = null;
+            try {
+                JSONObject record = new JSONObject(bootstrap);
+                java.net.URL url = new java.net.URL("http", "127.0.0.1", record.getInt("port"),
+                        "/api/connect?resume=last");
+                http = (java.net.HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+                http.setInstanceFollowRedirects(false);
+                http.setConnectTimeout(5000);
+                http.setReadTimeout(90000);
+                http.setRequestMethod("POST");
+                http.setRequestProperty("Authorization", "Bearer " + record.getString("token"));
+                if (http.getResponseCode() != 200) throw new java.io.IOException("connect failed");
+                new android.os.Handler(getMainLooper()).post(() -> {
+                    if (tunnel != null) updateNotification("已连接");
+                });
+            } catch (Exception error) {
+                android.util.Log.w("SmartVPN", "always-on connection failed");
+                new android.os.Handler(getMainLooper()).post(() -> stopSelfResult(startId));
+            } finally {
+                if (http != null) http.disconnect();
+            }
+        }, "smartvpn-resume").start();
     }
 
     /**
@@ -143,37 +189,13 @@ public class SmartVpnService extends VpnService {
             // subscription while connected.
             android.util.Log.w("SmartVPN", "could not exclude this app from its own tunnel: " + error);
         }
-        // Apply the saved package list on every tunnel establishment, including
-        // reconnects. Android routes excluded apps and their DNS outside the VPN.
-        java.io.File settings = new java.io.File(getFilesDir(), "SmartVPN/settings.json");
-        if (settings.isFile()) {
-            try {
-                String raw = new String(java.nio.file.Files.readAllBytes(settings.toPath()),
-                        java.nio.charset.StandardCharsets.UTF_8);
-                JSONArray games = new JSONObject(raw).optJSONArray("gameBypass");
-                for (int i = 0; games != null && i < games.length(); i++) {
-                    String game = games.getString(i);
-                    if (getPackageName().equals(game)) continue;
-                    try {
-                        builder.addDisallowedApplication(game);
-                    } catch (android.content.pm.PackageManager.NameNotFoundException absent) {
-                        // An uninstalled game has no traffic to exclude.
-                    }
-                }
-            } catch (Exception error) {
-                return "无法应用游戏直连名单：" + error.getMessage();
-            }
-        }
         ParcelFileDescriptor established = builder.establish();
         if (established == null) {
             return "系统拒绝建立隧道：可能是另一个 VPN 正在运行，或授权已被撤销";
         }
-        // The descriptor is handed over rather than shared. From here the kernel
-        // owns it and closes it when it stops, and only a detached descriptor
-        // may be closed that way: Android's file-descriptor checker aborts the
-        // whole process when native code closes one that a ParcelFileDescriptor
-        // still claims, which is precisely what the kernel does.
-        tunnelFd = established.detachFd();
+        // Rust duplicates a borrowed descriptor for packet I/O. Go takes ownership.
+        tunnelFd = BuildConfig.SMARTVPN_RUST_CORE_ENABLED
+                ? established.getFd() : established.detachFd();
         tunnel = established;
         android.util.Log.i("SmartVPN", "tunnel established, descriptor " + tunnelFd);
         watchNetworks();
@@ -292,16 +314,17 @@ public class SmartVpnService extends VpnService {
         vpnCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                reportTunnel();
+                if (vpnCallback == this) reportTunnel();
             }
 
             @Override
             public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
-                reportTunnel();
+                if (vpnCallback == this) reportTunnel();
             }
         };
         try {
-            manager.registerNetworkCallback(tunnelRequest, vpnCallback);
+            manager.registerNetworkCallback(tunnelRequest, vpnCallback,
+                    new android.os.Handler(getMainLooper()));
         } catch (Exception error) {
             android.util.Log.w("SmartVPN", "could not watch the tunnel's network: " + error);
         }
@@ -327,14 +350,11 @@ public class SmartVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        // The system takes the tunnel back when another VPN is started or the
-        // user withdraws the authorisation. The Go side is told before the
-        // descriptor goes: a kernel left running against a closed tunnel would
-        // report a connection that carries nothing.
-        super.onRevoke();
+        // Android may invoke this on a Binder thread. The framework's default
+        // implementation stops the revoked service. onDestroy releases its
+        // descriptors on the main thread.
         android.util.Log.i("SmartVPN", "the system revoked the tunnel");
-        closeTunnel();
-        stopSelf();
+        super.onRevoke();
     }
 
     @Override
@@ -348,13 +368,9 @@ public class SmartVpnService extends VpnService {
     private void closeTunnel() {
         unwatchNetworks();
         if (tunnel != null) {
-            // The Go side is told first: it decides whether the descriptor still
-            // needs closing, which is the case when no kernel ever took it.
             android.util.Log.i("SmartVPN", "closing tunnel, descriptor " + tunnelFd);
             CoreBridge.setTunnel(false, 0, "{}");
             try {
-                // The descriptor was detached, so this closes the object and not
-                // the tunnel; the interface itself goes when the service does.
                 tunnel.close();
             } catch (Exception error) {
                 android.util.Log.w("SmartVPN", "could not close the tunnel: " + error);
@@ -437,6 +453,6 @@ public class SmartVpnService extends VpnService {
     }
 
     static void stop(Context context) {
-        context.stopService(new Intent(context, SmartVpnService.class));
+        context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
     }
 }

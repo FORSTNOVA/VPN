@@ -20,7 +20,9 @@ extension _NodesPage on _HomePageState {
       if (_nodeGrouping == NodeGrouping.source &&
           groups.length > 1 &&
           _nodeQuery.trim().isEmpty &&
-          !_expandedSources.contains(group.label)) continue;
+          !_expandedSources.contains(group.label)) {
+        continue;
+      }
       for (final node in group.nodes) {
         items.add(_NodeListItem.entry(node));
       }
@@ -30,7 +32,7 @@ extension _NodesPage on _HomePageState {
         (Platform.isAndroid &&
             MediaQuery.sizeOf(context).shortestSide < Tokens.mobileBreakpoint);
     return Column(children: [
-      if (mobile)
+      if (mobile) ...[
         Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Row(children: [
@@ -39,8 +41,40 @@ extension _NodesPage on _HomePageState {
                   tooltip: "线路工具",
                   icon: const Icon(Icons.tune),
                   onPressed: _mobileRouteTools)
-            ]))
-      else
+            ])),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: OutlinedButtonTheme(
+            data: OutlinedButtonThemeData(
+              style: OutlinedButtonTheme.of(context).style!.copyWith(
+                padding: const WidgetStatePropertyAll(
+                    EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+                minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
+              ),
+            ),
+            child: Row(spacing: 6, children: [
+              _measureAllNodesButton(label: '测全部延迟'),
+              _chainShortcut(),
+              OutlinedButton.icon(
+                onPressed: _openPolicy,
+                icon: const Icon(Icons.rule_folder_outlined, size: 16),
+                label: const Text('订阅分流'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _openCfPanels,
+                icon: const Icon(Icons.cloud_sync_outlined, size: 16),
+                label: const Text('CFNext 面板'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : () => _showWarp(),
+                icon: const Icon(Icons.cloud_outlined, size: 16),
+                label: const Text('生成 WARP'),
+              ),
+            ]),
+          ),
+        ),
+      ] else
         Padding(
           padding: EdgeInsets.fromLTRB(
             narrow ? 14 : 28,
@@ -92,6 +126,13 @@ extension _NodesPage on _HomePageState {
                     runSpacing: 8,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
+                      if (!mobile)
+                        OutlinedButton.icon(
+                          onPressed: _busy ? null : () => _showWarp(),
+                          icon: const Icon(Icons.cloud_outlined, size: 16),
+                          label: const Text('生成 WARP 节点'),
+                        ),
+                      OutlinedButton(onPressed: _openCfPanels, child: const Text('CFNext 面板')),
                       const Text('选择模式', style: Tokens.hint),
                       if (!_chainEnabled) ...[
                         _ModeChip(
@@ -115,7 +156,7 @@ extension _NodesPage on _HomePageState {
                       ),
                       if (_chainEnabled)
                         Text(_chainName.isEmpty
-                            ? _chainHops.join(' → ')
+                            ? _displayPath(_chainHops.join(' → '))
                             : _chainName),
                       TextButton(
                           onPressed: _openPolicy, child: const Text('订阅分组与分流')),
@@ -169,8 +210,9 @@ extension _NodesPage on _HomePageState {
                                   _nodeQuery.trim().isEmpty
                               ? InkWell(
                                   onTap: () => _refresh(() {
-                                        if (!_expandedSources.remove(label))
+                                        if (!_expandedSources.remove(label)) {
                                           _expandedSources.add(label);
+                                        }
                                       }),
                                   child: Row(children: [
                                     Icon(_expandedSources.contains(label)
@@ -204,6 +246,8 @@ extension _NodesPage on _HomePageState {
                 ('测全部节点', !_measuringNodes && _nodes.isNotEmpty),
                 (_connected ? '刷新' : '获取节点', !_busy),
                 ('添加节点', !_busy),
+                ('生成 WARP 节点', !_busy),
+                ('CFNext 面板', true),
                 if (!_chainEnabled) ...[('自动选择', !_busy), ('故障转移', !_busy)]
               ])
                 ListTile(
@@ -214,6 +258,9 @@ extension _NodesPage on _HomePageState {
             ])));
     if (!mounted || action == null) return;
     switch (action) {
+      case 'CFNext 面板':
+        await _openCfPanels();
+        break;
       case '订阅分组与分流':
         await _openPolicy();
         break;
@@ -228,6 +275,9 @@ extension _NodesPage on _HomePageState {
         break;
       case '获取节点':
         await _fetchNodes();
+        break;
+      case '生成 WARP 节点':
+        await _showWarp();
         break;
       case '添加节点':
         await _showAddNodeDialog();
@@ -271,9 +321,10 @@ extension _NodesPage on _HomePageState {
                     body: {'importPolicy': enabled});
               })));
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text(e.toString())));
+      }
     }
   }
 
@@ -319,6 +370,219 @@ extension _NodesPage on _HomePageState {
         ]),
       );
 
+  Future<Map<String, dynamic>> _checkPlatforms(Map<String, dynamic> body) =>
+      _request('POST', '/api/nodes/platforms', body: body);
+
+  Future<void> _showCapabilities(String name) async {
+    final query = _request('POST', '/api/nodes/capabilities', body: {'hops': [name]});
+    await showDialog<void>(context: context, builder: (context) => AlertDialog(
+      title: Text('节点能力 · $name'),
+      content: SingleChildScrollView(child: FutureBuilder<Map<String, dynamic>>(
+        future: query,
+        builder: (context, result) {
+          if (result.hasError) return SelectableText('检测失败：${result.error}');
+          if (!result.hasData) return const Text('正在通过所选节点检测…');
+          final lines = <String>[];
+          for (final (key, label) in const [
+            ('udp', 'UDP · 公网 NTP 回包'),
+            ('quic', 'QUIC · UDP 443 握手（h3）'),
+            ('ipv6', 'IPv6 出站 · IPv6 地址 TLS 握手'),
+          ]) {
+            final row = result.data![key] as Map<String, dynamic>;
+            final detail = switch (row['status']) {
+              'passed' => '通过 · ${row["ms"]} ms',
+              'unsupported' => '不支持 · ${row["error"]}',
+              'failed' => '本次未测通 · ${row["error"]}',
+              _ => throw FormatException('未知检测状态：${row["status"]}'),
+            };
+            lines.add('$label\n$detail');
+          }
+          return SelectableText(lines.join('\n\n'));
+        },
+      )),
+      actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+    ));
+  }
+
+  Future<void> _showNodeIp(String name) async {
+    final query = _request('POST', '/api/nodes/ip', body: {
+      'hops': [name]
+    }).then((row) async {
+      if (mounted && row['exitCountry'] is String) await _loadNodes();
+      return row;
+    });
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('IP 检测 · $name'),
+        content: SingleChildScrollView(
+          child: FutureBuilder<Map<String, dynamic>>(
+            future: query,
+            builder: (context, result) {
+              if (result.hasError) return SelectableText('查询失败：${result.error}');
+              if (!result.hasData) return const Text('正在通过该节点查询出口…');
+              final row = result.data!;
+              final profile = row['profile'] as Map<String, dynamic>?;
+              final traceIp = row['traceIp'] as String?;
+              final lines = [
+                '配置入口　${row["entry"]}',
+                if (row['exitCountry'] case final String code)
+                  '出口国家　${warpCountryLabel(code)}',
+                if (row['exitCountryError'] case final String error)
+                  '出口国家检测失败　$error',
+                '',
+                'IPPure',
+                if (profile == null) '查询失败：${row["profileError"]}',
+                if (profile != null) ...[
+                  '出口 IP　${profile["ip"]}',
+                  '位置　${[profile["country"], profile["region"], profile["city"]].whereType<String>().join(" · ")}',
+                  'ASN　${profile["asn"] ?? "未提供"}',
+                  '运营商　${profile["asOrganization"] ?? "未提供"}',
+                  '住宅 IP　${switch (profile["isResidential"]) {true => "是", false => "否", _ => "未提供"}}',
+                  '欺诈风险分　${profile["fraudScore"] ?? "未提供"}',
+                ],
+                '',
+                'Cloudflare',
+                if (traceIp != null) '出口 IP　$traceIp' else '查询失败：${row["traceError"]}',
+                if (profile != null && traceIp != null)
+                  profile['ip'] == traceIp ? '两个来源观测到相同出口' : '两个来源观测到不同出口',
+              ];
+              return SelectableText(lines.join('\n'));
+            },
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('关闭'))],
+      ),
+    );
+  }
+
+  Future<void> _shareNode(ProxyNode node) {
+    Future<String> share(String format) async {
+      final result = await _request('POST', '/api/nodes/share',
+          body: {'name': node.name, 'format': format});
+      return result['text'] as String;
+    }
+    Future<String>? link;
+    Future<String> scanLink() => link ??= share('link');
+    return showDialog<void>(
+        context: context,
+        builder: (_) => ShareDialog(
+          title: '分享节点 · ${node.displayName}',
+          formats: const {
+            'original': '原始格式',
+            'link': '协议分享链接',
+            'base64': 'Base64 节点订阅',
+            'clash': 'Clash YAML',
+            'clash-json': 'Clash JSON',
+            'sing-box': 'sing-box JSON',
+          },
+          initialFormat: 'original',
+          payload: (format) => format == 'link' ? scanLink() : share(format),
+          scanLink: scanLink,
+        ),
+      );
+  }
+
+  String _warpRankingText(Map<String, dynamic> ranking) {
+    final rows = <String>[ranking['label'] as String];
+    final entries = ranking['entries'] as List;
+    for (var i = 0; i < entries.length; i++) {
+      final e = entries[i];
+      final country = e['exitCountry'] as String?;
+      final region = country == null ? '地区待测' : warpCountryLabel(country);
+      final speed = e['downloadMbps'] as num?;
+      final download = speed == null ? '下载未测' : '下载 ${speed.toStringAsFixed(2)} Mbps';
+      rows.add('${i + 1}. 【$region】${e['endpoint']}  ·  TCP + UDP ${e['successes']}/2\n'
+          '冷 ${e['coldMs']} ms  ·  热 ${e['warmMs']} ms  ·  UDP ${e['udpMs']} ms\n$download');
+    }
+    return rows.join('\n');
+  }
+
+  Future<void> _showWarp([ProxyNode? node]) async {
+    final name = node?.name;
+    final generating = name == null;
+    var viaCurrent = !generating && _connected;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => StatefulBuilder(builder: (_, setDialogState) => AlertDialog(
+        title: Text(generating ? '生成 Cloudflare WARP 节点' : 'WARP IP 优选 · ${node!.name}'),
+        content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          SelectableText(generating
+            ? 'SmartVPN 会向 Cloudflare 注册设备公钥，并通过实际隧道测试入口。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'
+            : '使用「${node!.displayName}」已有的密钥测试入口，按前置路径保存最多三个 TCP 和 UDP 双验证通过的入口，连接时使用对应路径的第一名。'),
+          const Text('测试节点已有入口，并从 WARP 的两个 IPv4 网段各抽取 2 个新 IP。按成功次数和延迟选出最多 4 个入口，再通过各自的 WARP 隧道下载 2 MiB 排名。'),
+          if (node != null && node.warpRankings.isNotEmpty)
+            ExpansionTile(title: const Text('已保存的入口排名'), children: [
+              for (final ranking in node.warpRankings.values)
+                ListTile(title: SelectableText(_warpRankingText(ranking as Map<String, dynamic>))),
+            ]),
+          CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('通过当前节点优选 WARP 入口'),
+            subtitle: Text(_connected ? '使用当前节点或代理链转发 UDP 探测' : '连接代理节点后可用'),
+            value: viaCurrent,
+            onChanged: _connected ? (value) => setDialogState(() => viaCurrent = value!) : null,
+          ),
+        ])),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+          FilledButton(onPressed: !generating && _connected && !viaCurrent ? null : () => Navigator.pop(dialog, true),
+              child: Text(generating ? '同意并生成' : '开始优选')),
+        ],
+      )),
+    );
+    if (accepted != true || !mounted) return;
+    late final operation = _request('POST', '/api/nodes/warp', body: generating
+        ? {'action': 'generate', 'acceptTerms': true, 'viaCurrent': viaCurrent}
+        : {'action': 'optimize', 'name': name, 'viaCurrent': viaCurrent});
+    await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialog) => FutureBuilder<Map<String, dynamic>>(
+        future: operation,
+        builder: (_, snapshot) {
+          final done = snapshot.connectionState == ConnectionState.done;
+          final result = snapshot.data;
+          return PopScope(
+            canPop: done,
+            child: AlertDialog(
+              title: Text(done ? (snapshot.hasError ? 'WARP 操作失败' : '已保存 WARP 入口')
+                  : (generating ? '正在注册并优选入口' : '正在优选入口')),
+              content: SingleChildScrollView(child: !done
+                  ? const LinearProgressIndicator()
+                  : snapshot.hasError
+                      ? SelectableText(snapshot.error.toString())
+                      : SelectableText([
+                          _warpRankingText(result!['ranking'] as Map<String, dynamic>),
+                          for (final error in result['downloadErrors'] as List)
+                            '下载测速失败　$error',
+                        ].join('\n'))),
+              actions: [if (done) TextButton(
+                onPressed: () => Navigator.pop(dialog, !snapshot.hasError), child: const Text('关闭'))],
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted) return;
+    try {
+      await _loadNodes();
+    } catch (e) {
+      if (mounted) _refresh(() => _error = '读取最新节点列表失败：$e');
+    }
+  }
+
+  Future<void> _openCfPanels() => showDialog<void>(
+    context: context, barrierDismissible: false, builder: (_) => CfNextDialog(workspace: _cfPanels));
+
+  Future<void> _openCdn(ProxyNode node) {
+    final index = _chainEnabled ? _chainHops.indexOf(node.name) : -1;
+    return showDialog<void>(context: context, barrierDismissible: false, builder: (_) => CdnDialog(
+      name: node.name, prefix: index > 0 ? _chainHops.take(index).toList() : const [],
+      sessions: _chainSessions?[_chainName] ?? const {}, panels: _cfPanels,
+      post: (route, body) => _request('POST', route, body: body), onSaved: _loadNodes));
+  }
+
   Widget _nodeRow(ProxyNode node) {
     final health = _nodeHealth[node.name];
     final region = _regionByName[node.name];
@@ -328,8 +592,22 @@ extension _NodesPage on _HomePageState {
         (region != null && region.country.isNotEmpty) ? region.country : '—';
     final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
 
-    final latencyLabel =
-        PathProbeButton(book: _probes, hops: [node.name], title: '测单节点');
+    final measurements = Wrap(children: [
+      PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
+      PathSpeedButton(book: _speeds, hops: [node.name]),
+      if (node.network == 'ws' && (node.tls || node.type == 'trojan') &&
+          const {'vless', 'vmess', 'trojan'}.contains(node.type))
+        TextButton(onPressed: _busy ? null : () => _openCdn(node), child: const Text('CDN 入口优选')),
+      if (node.type.toLowerCase() == 'warp')
+        TextButton(
+          onPressed: _busy ? null : () => _showWarp(node),
+          child: const Text('WARP IP 优选'),
+        ),
+      PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
+      TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
+      TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
+      TextButton(onPressed: () => _shareNode(node), child: const Text('分享节点')),
+    ]);
 
     final updated = health?.updatedAt;
     final hasPatrol = updated != null && updated.year > 1;
@@ -372,6 +650,13 @@ extension _NodesPage on _HomePageState {
         if (country != '—')
           Text(country, style: Tokens.hint.copyWith(color: Tokens.inkMuted)),
         Text(node.type, style: Tokens.hint),
+        _Badge(
+          label: nodeTransportProtocol(node),
+          color: nodeTransportProtocol(node) == 'TCP' ? Tokens.cyan : Tokens.yellow,
+          tint: nodeTransportProtocol(node) == 'TCP'
+              ? Tokens.cyanTint
+              : Tokens.yellowTint,
+        ),
         if (node.network.isNotEmpty && node.network != '—')
           Text(node.network, style: Tokens.hint),
         if (node.tls)
@@ -399,7 +684,7 @@ extension _NodesPage on _HomePageState {
         : null;
 
     return _AkHoverRow(
-      onTap: _busy || _chainEnabled
+      onTap: _busy || (_chainEnabled && _kernelRunning)
           ? null
           : () => unawaited(_selectNode(node.name)),
       selected: selected || active,
@@ -417,7 +702,7 @@ extension _NodesPage on _HomePageState {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  node.name,
+                  node.displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -429,26 +714,12 @@ extension _NodesPage on _HomePageState {
                 ),
                 const SizedBox(height: 3),
                 meta,
-                ListenableBuilder(
-                    listenable: _probes,
-                    builder: (context, _) {
-                      final paths = _probes.pathsTo(node.name);
-                      if (paths.isEmpty) return const SizedBox.shrink();
-                      return Wrap(children: [
-                        for (final path in paths)
-                          Tooltip(
-                              message: _probes.detail(path),
-                              child: Text(
-                                  '${path.join(" → ")} · ${_probes.label(path)}  ',
-                                  style: Tokens.hint))
-                      ]);
-                    }),
                 if (narrow) ...[
                   const SizedBox(height: 6),
                   Wrap(
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        latencyLabel,
+                        measurements,
                         const SizedBox(width: 8),
                         healthBadge,
                         if (active || selected) ...[
@@ -464,7 +735,7 @@ extension _NodesPage on _HomePageState {
           if (!narrow) ...[
             const SizedBox(width: 12),
             if (deleteButton != null) deleteButton,
-            latencyLabel,
+            Flexible(child: measurements),
             const SizedBox(width: 10),
             SizedBox(
               width: 120,
@@ -500,10 +771,22 @@ extension _NodesPage on _HomePageState {
         ),
       );
 
-  Widget _measureAllNodesButton() => OutlinedButton.icon(
+  Widget _chainShortcut() => OutlinedButton.icon(
+        onPressed: _busy ? null : _editChain,
+        style: _chainEnabled
+            ? OutlinedButton.styleFrom(
+                foregroundColor: Tokens.yellow,
+                side: const BorderSide(color: Tokens.yellow),
+              )
+            : null,
+        icon: const Icon(Icons.account_tree_outlined, size: 16),
+        label: Text(_chainEnabled ? '代理链 (${_chainHops.length}跳)' : '代理链'),
+      );
+
+  Widget _measureAllNodesButton({String label = '测全部节点'}) => OutlinedButton.icon(
         onPressed: _measuringNodes || _nodes.isEmpty ? null : _measureAllNodes,
         icon: const Icon(Icons.speed_rounded, size: 16),
-        label: Text(_measuringNodes ? '已测 $_probeDone/$_probeTotal' : '测全部节点'),
+        label: Text(_measuringNodes ? '已测 $_probeDone/$_probeTotal' : label),
       );
 
   Widget _reloadNodesButton() => OutlinedButton.icon(

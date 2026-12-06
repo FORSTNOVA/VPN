@@ -1,7 +1,16 @@
-import 'ui/game_bypass_dialog.dart';
+import 'dart:developer' as developer;
+import 'ui/app_groups_dialog.dart';
+import 'ui/site_routes_dialog.dart';
+import 'ui/startup_tile.dart';
 import 'ui/chain_editor.dart';
+import 'ui/cdn_dialog.dart';
+import 'ui/cfnext_dialog.dart';
+import 'ui/share_dialog.dart';
+import 'ui/socks_import_dialog.dart';
 import 'ui/subscription_policy_page.dart';
 import 'ui/probe_book.dart';
+import 'ui/platform_check.dart';
+import 'ui/logs_page.dart';
 import 'ui/desktop_pet_settings_dialog.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -24,11 +33,12 @@ part 'ui/subscription_page.dart';
 part 'ui/traffic_page.dart';
 part 'ui/widgets.dart';
 
-void main() => runApp(const SmartVpnApp());
+void main(List<String> args) => runApp(SmartVpnApp(
+    startupConnect: Platform.isWindows && args.contains('--startup-connect')));
 
 /// The sub-pages of the rail, in the order they are offered:
 /// 总览, 线路, 订阅, 流量, 保护策略, 工具.
-enum _AppPage { connect, nodes, subscription, traffic, region, checks }
+enum _AppPage { connect, nodes, subscription, traffic, region, checks, logs }
 
 extension on _AppPage {
   String get label => switch (this) {
@@ -38,6 +48,7 @@ extension on _AppPage {
         _AppPage.traffic => '流量',
         _AppPage.region => '保护策略',
         _AppPage.checks => '工具',
+        _AppPage.logs => '日志',
       };
 
   String get englishCode => switch (this) {
@@ -47,6 +58,7 @@ extension on _AppPage {
         _AppPage.traffic => 'TELEMETRY',
         _AppPage.region => 'PROTECTION',
         _AppPage.checks => 'DIAGNOSTICS',
+        _AppPage.logs => 'LOGS',
       };
 
   IconData get icon => switch (this) {
@@ -56,11 +68,13 @@ extension on _AppPage {
         _AppPage.traffic => Icons.monitor_heart_outlined,
         _AppPage.region => Icons.security_rounded,
         _AppPage.checks => Icons.construction_rounded,
+        _AppPage.logs => Icons.receipt_long_rounded,
       };
 }
 
 class SmartVpnApp extends StatelessWidget {
-  const SmartVpnApp({super.key});
+  const SmartVpnApp({super.key, this.startupConnect = false});
+  final bool startupConnect;
 
   @override
   Widget build(BuildContext context) {
@@ -68,13 +82,16 @@ class SmartVpnApp extends StatelessWidget {
       title: 'SmartVPN',
       debugShowCheckedModeBanner: false,
       theme: Tokens.theme(),
-      home: const HomePage(),
+      home: HomePage(startupConnect: startupConnect),
     );
   }
 }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.startupConnect = false, this.serviceRequest});
+  final Future<Map<String, dynamic>> Function(String method, String route,
+      {Map<String, dynamic>? body})? serviceRequest;
+  final bool startupConnect;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -91,9 +108,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _mihomo = TextEditingController();
   final _wintun = TextEditingController();
   final _nodeSearch = TextEditingController();
+  late final _cfPanels = PanelWorkspace(
+      (change) => _request(change == null ? 'GET' : 'POST', '/api/cfnext/panels', body: change),
+      (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}),
+      ingressProbe: (ip, port) => _request('POST', '/api/cfnext/ingress', body: {'ip': ip, 'port': port}));
   int? _port;
   String? _token;
   bool _connected = false;
+  bool? _startupEnabled;
   bool _proxyEnabled = false;
   Timer? _stateTimer;
   int _mixedPort = 0;
@@ -106,9 +128,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _selectedNode;
   String _activeNode = '';
   bool _chainEnabled = false;
+  Map<String, Map<String,String>>? _chainSessions;
+  bool _wsEarlyDataSupported = false;
+  Map<String, Map<String,List<String>>>? _chainBackups;
   Map<String, List<String>> _chains = {};
   String _chainName = '';
   List<String> _chainHops = const [];
+
+  Map<String, String> get _displayLabels => {
+    for (final node in _nodes)
+      if (node.displayName != node.name) node.name: node.displayName,
+  };
+  String _displayPath(String path) {
+    final labels = _displayLabels;
+    return path.split(' → ').map((hop) => labels[hop] ?? hop).join(' → ');
+  }
 
   String _nodeLabel(String name) =>
       name == 'SmartVPNChain' && _chainEnabled ? _chainHops.join(' → ') : name;
@@ -124,7 +158,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       failed: 0,
       lastError: '');
   HealthSummary? _health;
-  String _lockedRegion = '';
+  final _regionLock = ValueNotifier<String>('');
+  String get _lockedRegion => _regionLock.value;
   String _activeRegion = '';
   bool _blocked = false;
   String _blockReason = '';
@@ -132,7 +167,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Map<String, NodeHealth> _nodeHealth = const {};
   Map<String, RegionInfo> _regionByName = const {};
   String _connectionMode = 'system-proxy';
-  List<String> _gameBypass = [];
+  List<Map<String, dynamic>>? _appGroups;
+  Map<String, String>? _appGroupChains;
+  List<Map<String, dynamic>>? _siteRoutes;
   bool _domesticWeb = false, _webRTCProtection = false, _dnsProtection = false;
   bool _elevated = false;
   bool _tunAvailable = false;
@@ -148,11 +185,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _desktopPetHeight = 82;
 
   _AppPage _page = _AppPage.connect;
+  int _logsRefreshTick = 0;
   NodeGrouping _nodeGrouping = NodeGrouping.source;
  final _expandedSources=<String>{};
   String _nodeQuery = '';
+  late final _speeds = SpeedBook((hops, backups) => _request('POST',
+      '/api/nodes/chain/speed', body: {'hops': hops, 'megaBytes': 10, 'backups': backups}));
+  String? _connectedSpeedPath;
   late final _probes = ProbeBook((hops) =>
-      _request('POST', '/api/nodes/chain/probe', body: {'hops': hops}));
+      _request('POST', '/api/nodes/chain/probe', body: {'hops': hops}), sendPolicy: (hops, backups) => _request('POST', '/api/nodes/chain/probe', body: {'hops':hops,'backups':backups}));
   int _probeDone = 0, _probeTotal = 0;
   Future<void> _loadProbes() async {
     final revision = _probes.revision;
@@ -210,6 +251,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _homePath = '';
   bool _portable = false;
   String _mihomoResolved = '';
+  String? _rustKernel;
 
   int get _poolSize => _health?.poolSize ?? 0;
   HealthParams get _healthParams =>
@@ -231,14 +273,41 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _lifecycle.setMethodCallHandler(_handleLifecycleCall);
     unawaited(_loadDesktopPetSettings());
-    unawaited(_startService());
+    unawaited(widget.serviceRequest == null ? _startService() : _loadState());
+    if (Platform.isWindows) unawaited(_startupSetting());
+  }
+
+  Future<void> _startupSetting([bool? enabled]) async {
+    try {
+      if (Platform.isAndroid) {
+        await _host.invokeMethod<void>('openVpnSettings');
+        return;
+      }
+      final result = await _lifecycle.invokeMethod<bool>('startupConnect', enabled);
+      if (mounted) setState(() => _startupEnabled = result);
+    } on MissingPluginException {
+      // Widget tests do not have a Windows runner.
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.detached && _port != null) {
-      unawaited(_request('POST', '/api/shutdown')
-          .catchError((_) => <String, dynamic>{}));
+      unawaited(_shutdownDetachedService());
+    }
+  }
+
+  Future<void> _shutdownDetachedService() async {
+    try {
+      if (Platform.isAndroid &&
+          await _host.invokeMethod<bool>('systemOwnsVpn') == true) {
+        return;
+      }
+      await _request('POST', '/api/shutdown');
+    } catch (_) {
+      // The platform channel or the service may already have detached.
     }
   }
 
@@ -348,7 +417,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _pushTrayStatus() async {
     await _invokeLifecycle('setStatus', {
-      'tooltip': trayTooltip(connected: _connected, node: _activeNode),
+      'tooltip': trayTooltip(connected: _connected, node: _displayPath(_activeNode)),
       'connected': _connected,
     });
     await _pushDesktopPetStatus();
@@ -488,6 +557,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    unawaited(_cfPanels.closeWeb());
     _stateTimer?.cancel();
     _trafficTimer?.cancel();
     _pathTimer?.cancel();
@@ -498,6 +568,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _mihomo.dispose();
     _wintun.dispose();
     _nodeSearch.dispose();
+    _regionLock.dispose();
     super.dispose();
   }
 
@@ -530,6 +601,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // so this handle is only used to read the bootstrap line.
       final process =
           await Process.start(serviceExe.path, const [], runInShell: false);
+      process.stderr.transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter()).listen((line) => developer.log(line, name: 'SmartVPN.service'));
       // A service that has nothing to do fails on the spot and closes the pipe,
       // which the stream reports at once. The timeout only covers a launch that
       // is waiting: for another launch to finish starting, or for the service it
@@ -541,6 +614,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           .first
           .timeout(const Duration(seconds: 30));
       await _adoptBootstrap(line);
+      if (widget.startupConnect && !_connected && mounted) {
+        setState(() => _busy = true);
+        try {
+          await _request('POST', '/api/connect?resume=last');
+          await _loadState();
+        } finally {
+          if (mounted) setState(() => _busy = false);
+        }
+      }
     } catch (e) {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
@@ -605,7 +687,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await _host.invokeMethod<void>('disconnect');
   }
 
-  Future<Map<String, dynamic>> _request(
+  late final _request = widget.serviceRequest ?? _requestLocalService;
+
+  Future<Map<String, dynamic>> _requestLocalService(
     String method,
     String route, {
     Map<String, dynamic>? body,
@@ -657,6 +741,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _chainName = chain['name'] as String? ?? '';
       _chains = (value['chains'] as Map<String, dynamic>? ?? {})
           .map((k, v) => MapEntry(k, (v as List).cast<String>()));
+      _chainSessions = (value['chainSessions'] as Map<String,dynamic>?)?.map((k,v) => MapEntry(k, Map<String,String>.from(v as Map)));
+      _wsEarlyDataSupported = value['wsEarlyDataSupported'] == true;
+      _chainBackups = (value['chainBackups'] as Map<String,dynamic>?)?.map((k, v) => MapEntry(k, (v as Map<String,dynamic>).map((primary, backups) => MapEntry(primary, (backups as List).cast<String>()))));
       _chainHops =
           (chain['hops'] as List? ?? const []).whereType<String>().toList();
       _activeNode = _nodeLabel(value['activeNode'] as String? ?? '');
@@ -670,6 +757,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _homePath = value['home'] as String? ?? '';
       _portable = value['portable'] as bool? ?? false;
       _mihomoResolved = value['mihomoResolved'] as String? ?? '';
+      _rustKernel = _rustKernelName(value);
     });
     await _loadNodes();
     await _loadRegions();
@@ -682,7 +770,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _applyRegionState(Map<String, dynamic> value) {
-    _lockedRegion = value['lockedRegion'] as String? ?? '';
+    _regionLock.value = value['lockedRegion'] as String? ?? '';
     _activeRegion = value['activeRegion'] as String? ?? '';
     _blocked = value['blocked'] as bool? ?? false;
     _blockReason = value['blockReason'] as String? ?? '';
@@ -694,8 +782,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _applyTunState(Map<String, dynamic> value) {
     _connectionMode = value['connectionMode'] as String? ?? 'system-proxy';
-    _gameBypass =
-        (value['gameBypass'] as List?)?.whereType<String>().toList() ?? [];
+    _appGroupChains = (value['appGroupChains'] as Map?)?.cast<String, String>();
+    if (value.containsKey('appGroups')) {
+      _appGroups = (value['appGroups'] as List?)
+              ?.whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList() ??
+          [];
+    }
+    _siteRoutes = (value['siteRoutes'] as List?)?.map((e) => Map<String, dynamic>.from(e as Map)).toList();
     _domesticWeb = value['domesticWeb'] as bool? ?? false;
     _webRTCProtection = value['webRTCProtection'] as bool? ?? false;
     _dnsProtection = value['dnsProtection'] as bool? ?? false;
@@ -725,7 +820,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     if (!mounted) return;
     setState(() => _chinaDirect = _chinaDirect.asRefreshing());
-    for (var attempt = 0; attempt < 20; attempt++) {
+    for (var attempt = 0; attempt < 45; attempt++) {
       await Future<void>.delayed(const Duration(seconds: 1));
       if (!mounted) return;
       try {
@@ -733,8 +828,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (!mounted) return;
         setState(() => _applyChinaState(value));
         if (!_chinaDirect.refreshing) return;
-      } catch (_) {
-        // The service is gone or busy; the state poll will settle it.
+      } catch (e) {
+        if (mounted) setState(() => _error = '读取国内 IP 网段状态失败：$e');
         return;
       }
     }
@@ -779,6 +874,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     if (page == _AppPage.checks) {
       unawaited(_loadPathChecks());
+    }
+    if (page == _AppPage.logs) {
+      _logsRefreshTick++;
     }
     // The path status is only interesting while its page is open, and the monitor
     // may have been switched on from there.
@@ -907,7 +1005,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (mounted && result['autoSwitched'] == true) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-                content: Text('原节点不可达，已自动切换到可访问 YouTube 和 ChatGPT 的节点')),
+                content: Text('原节点未通过启动连通检测，已切换到通过检测的节点')),
           );
         }
       }
@@ -985,9 +1083,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         final appliedFormat = value['appliedFormat'] as String? ?? '';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-              content: Text(appliedFormat == 'cla=1'
-                  ? '已按 Clash 格式获取节点；Windows 系统代理保持关闭'
-                  : '节点已获取；Windows 系统代理保持关闭')),
+              content: Text(appliedFormat == 'cla=1' ? '已按 Clash 格式获取节点' : '节点已获取')),
         );
       }
     } catch (e) {
@@ -1076,18 +1172,40 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 final saved =
                     await Navigator.of(context).push<bool>(MaterialPageRoute(
                         builder: (_) => ChainEditor(
+                              checkPlatforms: _checkPlatforms,
+                              nodeLabels: _displayLabels,
+                              traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
                               available:
                                   _nodes.map((n) => n.name).toSet().toList(),
+                              nodeGroups: {
+                                for (final n in _nodes) n.name: nodeSourceKind(n),
+                              },
+                              nodeTransports: {
+                                for (final n in _nodes)
+                                  n.name: nodeTransportProtocol(n),
+                              },
                               initialHops: _chains[original] ?? [],
                               tunnelActive: Platform.isWindows && _kernelRunning &&
                                   _connectionMode != 'system-proxy',
+                              sessionTypes: _chainSessions != null ? {for (final n in _nodes) n.name: n.type.toLowerCase()} : const {},
+                              wsEarlyDataNodes: {
+                                if (_wsEarlyDataSupported)
+                                  for (final n in _nodes)
+                                    if (n.type.toLowerCase() == 'vless' && n.network.toLowerCase() == 'ws' && n.tls)
+                                      n.name,
+                              },
+                              initialSessions: _chainSessions?[original] ?? const {},
+                              initialBackups: _chainBackups == null ? null : _chainBackups![original] ?? {},
                               initialName: original ?? '',
                               book: _probes,
-                              save: (name, hops) async {
+                              speeds: _speeds,
+                              save: (name, hops, backups, sessions) async {
                                 await _request(
                                     'PUT', '/api/nodes/chain/profile', body: {
                                   'original': original ?? '',
                                   'name': name,
+                                  if (_chainBackups != null) 'backups': backups,
+                                  if (_chainSessions != null) 'sessions': sessions,
                                   'hops': hops
                                 });
                               },
@@ -1108,9 +1226,40 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   await _loadState();
                   if (context.mounted) refresh(() {});
                 } catch (e) {
-                  if (context.mounted)
+                  if (context.mounted) {
                     ScaffoldMessenger.of(context)
                         .showSnackBar(SnackBar(content: Text(e.toString())));
+                  }
+                }
+              }
+
+              Future<void> deleteProfile(String name) async {
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: Text('删除代理链「$name」？'),
+                    content: const Text('删除后将从本地配置移除。'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.of(ctx).pop(false),
+                          child: const Text('取消')),
+                      TextButton(
+                          onPressed: () => Navigator.of(ctx).pop(true),
+                          child: const Text('删除')),
+                    ],
+                  ),
+                );
+                if (confirmed != true) return;
+                try {
+                  await _request('DELETE',
+                      '/api/nodes/chain/profile?name=${Uri.encodeQueryComponent(name)}');
+                  await _loadState();
+                  if (context.mounted) refresh(() {});
+                } catch (e) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(SnackBar(content: Text(e.toString())));
+                  }
                 }
               }
 
@@ -1125,13 +1274,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       if (_chainEnabled)
                         TextButton(
                             onPressed:
-                                _kernelRunning ? null : () => select(null),
+                                _kernelRunning && !Platform.isWindows ? null : () => select(null),
                             child: const Text('停用代理链')),
                     ]),
                     if (_kernelRunning)
-                      const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 8),
-                          child: Text('断开连接后可切换代理链')),
+                      Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          child: Text(Platform.isWindows ? '修改正在使用的链路会自动重新连接，已有连接可能短暂中断。' : '断开连接后可切换代理链')),
                     for (final entry in _chains.entries)
                       Card(
                           child: Padding(
@@ -1143,17 +1292,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                         style: Theme.of(context)
                                             .textTheme
                                             .titleMedium),
-                                    Text(entry.value.join(' → ')),
-                                    PathProbeButton(
-                                        book: _probes,
+                                    Text(entry.value.map((primary) {
+                                      final backups = _chainBackups?[entry.key]?[primary];
+                                      return backups == null || backups.isEmpty
+                                          ? primary
+                                          : '自动选优（${[primary, ...backups].join('、')}）';
+                                    }).join(' → ')),
+                                    Wrap(children: [
+                                      PathProbeButton(
+                                        book: _probes.forBackups(_chainBackups?[entry.key] ?? {}),
                                         hops: entry.value,
                                         title: '测整链'),
+                                      PathSpeedButton(
+                                        book: _speeds,
+                                        hops: entry.value,
+                                        backups: _chainBackups?[entry.key] ?? {},
+                                      ),
+                                    ]),
                                     Wrap(children: [
                                       TextButton(
                                           onPressed: () => edit(entry.key),
                                           child: const Text('查看 / 编辑')),
                                       TextButton(
-                                          onPressed: _kernelRunning ||
+                                          onPressed: (_kernelRunning && !Platform.isWindows) ||
                                                   (_chainEnabled &&
                                                       _chainName == entry.key)
                                               ? null
@@ -1162,6 +1323,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                   _chainName == entry.key
                                               ? '已选用'
                                               : '选用')),
+                                      TextButton(
+                                          onPressed: (_kernelRunning &&
+                                                  _chainEnabled &&
+                                                  _chainName == entry.key)
+                                              ? null
+                                              : () => deleteProfile(entry.key),
+                                          child: const Text('删除')),
                                     ]),
                                   ]))),
                   ]));
@@ -1205,28 +1373,47 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _measureLatency() async {
     final hops = _homeProbeHops;
-    if (hops.isNotEmpty) await _probes.run(hops);
+    if (hops.isNotEmpty) await _probes.forBackups(_chainBackups?[_chainName] ?? {}).run(hops);
   }
 
   Future<void> _measureAllNodes() async {
     if (_measuringNodes) return;
-    final names = _nodes.map((n) => n.name).toSet().toList();
+    final seen = <String>{};
+    final concurrentNames = <String>[];
+    final serialUdpNames = <String>[];
+    for (final node in _nodes) {
+      if (!seen.add(node.name)) continue;
+      if (isUdpSerializedNode(node)) {
+        serialUdpNames.add(node.name);
+      } else {
+        concurrentNames.add(node.name);
+      }
+    }
     int next = 0;
     setState(() {
       _measuringNodes = true;
       _probeDone = 0;
-      _probeTotal = names.length;
+      _probeTotal = concurrentNames.length + serialUdpNames.length;
     });
     Future<void> worker() async {
-      while (mounted && next < names.length) {
-        final name = names[next++];
+      while (mounted && next < concurrentNames.length) {
+        final name = concurrentNames[next++];
         await _probes.run([name]);
         if (mounted) setState(() => _probeDone++);
       }
     }
 
     try {
-      await Future.wait(List.generate(4, (_) => worker()));
+      if (concurrentNames.isNotEmpty) {
+        await Future.wait(List.generate(4, (_) => worker()));
+      }
+      // Run UDP/QUIC nodes (hysteria2/tuic/wireguard) one at a time after the
+      // concurrent pool so NAT/slirp UDP contention does not cause false fails.
+      for (final name in serialUdpNames) {
+        if (!mounted) break;
+        await _probes.run([name]);
+        if (mounted) setState(() => _probeDone++);
+      }
     } finally {
       if (mounted) setState(() => _measuringNodes = false);
     }
@@ -1256,6 +1443,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// Measures throughput through the node in use. The size the user picked is the
   /// download allowance; the upload is a third of it.
   Future<void> _runSpeedTest() async {
+    final path = _speeds.key(_homeProbeHops, _homeSpeedBackups);
     setState(() {
       _speedRunning = true;
       _error = null;
@@ -1266,7 +1454,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           body: {'megaBytes': _speedMegaBytes});
       if (!mounted) return;
       final speed = value['speed'] as Map<String, dynamic>? ?? const {};
-      setState(() => _speed = SpeedTestResult.fromJson(speed));
+      setState(() {
+        _speed = SpeedTestResult.fromJson(speed);
+        _connectedSpeedPath = path;
+      });
     } catch (e) {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
@@ -1490,21 +1681,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _loadSubscriptions() async {
     if (_port == null) return;
     try {
-      final value = await _request('GET', '/api/subscriptions');
-      if (!mounted) return;
-      setState(() {
-        _savedSubscriptions =
-            (value['subscriptions'] as List<dynamic>? ?? const [])
-                .whereType<Map<String, dynamic>>()
-                .map(SavedSubscription.fromJson)
-                .toList(growable: false);
-        _subscriptionsFromCache = value['fromCache'] as bool? ?? false;
-        _kernelRunning = value['running'] as bool? ?? false;
-        _autoMergeHours = (value['autoMergeHours'] as num?)?.toInt() ?? 0;
-      });
+      await _refreshSubscriptionList();
     } catch (_) {
       // The connection page already reports a service that has gone away.
     }
+  }
+
+  Future<void> _refreshSubscriptionList() async {
+    final value = await _request('GET', '/api/subscriptions');
+    if (!mounted) return;
+    setState(() {
+      _savedSubscriptions =
+          (value['subscriptions'] as List<dynamic>)
+              .cast<Map<String, dynamic>>()
+              .map(SavedSubscription.fromJson)
+              .toList(growable: false);
+      _subscriptionsFromCache = value['fromCache'] as bool? ?? false;
+      _kernelRunning = value['running'] as bool? ?? false;
+      _autoMergeHours = (value['autoMergeHours'] as num?)?.toInt() ?? 0;
+    });
   }
 
   Future<void> _setAutoMergeHours(int hours) async {
@@ -1592,13 +1787,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     try {
       final value = await _request('POST', '/api/subscriptions/merge');
       final nodes = (value['nodes'] as num?)?.toInt() ?? 0;
+      final warnings = value['warnings'] as List? ?? const [];
       _savedSubscriptionUrl = '__merged__';
       _subscription.clear();
       await _loadState();
       await _loadSubscriptions();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('已合并更新所有启用订阅并激活为主源，共获取 $nodes 个可用节点'),
+        content: Text(warnings.isNotEmpty
+            ? '已合并 $nodes 个节点，有 ${warnings.length} 个订阅未取得最新数据'
+            : '已合并更新启用订阅，共 $nodes 个可用节点'),
       ));
     } catch (e) {
       if (mounted) {
@@ -1668,7 +1866,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           : null;
       final count = sub?.nodeCount ?? 0;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('「${entry.label}」刷新完成，可用节点：$count'),
+        content: Text(res['fromCache'] == true
+            ? '「${entry.label}」刷新失败，使用缓存：${res["warning"]}'
+            : '「${entry.label}」刷新完成，可用节点：$count'),
       ));
     } catch (e) {
       if (mounted) {
@@ -1720,10 +1920,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               TextField(
                 controller: urlController,
                 autofocus: true,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '订阅链接或节点链接 (必填)',
-                  hintText: 'https://... 或 vmess://, vless://, hysteria2://...',
-                  prefixIcon: Icon(Icons.link_rounded, size: 18),
+                  hintText: '订阅地址或节点链接，如 wg://（Throne WARP）、vless://',
+                  prefixIcon: const Icon(Icons.link_rounded, size: 18),
+                  suffixIcon: Platform.isAndroid
+                      ? _ScanLinkButton(onScanned: (link) => urlController.text = link)
+                      : null,
                 ),
                 maxLines: 2,
               ),
@@ -1769,11 +1972,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     prefixController.dispose();
 
     if (confirmed != true || rawURL.isEmpty) return;
+    await _addSubscription(rawURL, label, prefix, '已保存订阅。勾选后可手动合并。');
+  }
+
+  Future<void> _showSocksImportDialog() async {
+    final request = await showDialog<SocksImportRequest>(
+      context: context,
+      builder: (_) => const SocksImportDialog(),
+    );
+    if (request == null || !mounted) return;
+    await _addSubscription(request.source, request.label, '',
+        '已导入 ${request.count} 个出口节点。勾选订阅后可合并。');
+  }
+
+  Future<void> _addSubscription(
+      String rawURL, String label, String prefix, String message) async {
 
     setState(() {
       _busy = true;
       _error = null;
     });
+    var saved = false;
     try {
       await _request('POST', '/api/subscriptions/add', body: {
         'url': rawURL,
@@ -1781,14 +2000,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         'prefix': prefix,
         'enabled': false,
       });
-      await _loadSubscriptions();
+      saved = true;
+      await _refreshSubscriptionList();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('已保存订阅。勾选后可手动合并。'),
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(message),
       ));
     } catch (e) {
       if (mounted) {
-        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+        final detail = e.toString().replaceFirst('Exception: ', '');
+        setState(() => _error = saved ? '订阅已保存，刷新列表失败：$detail' : detail);
       }
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -1884,7 +2105,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _regionPool = (value['pool'] as List<dynamic>? ?? const [])
           .whereType<String>()
           .toList(growable: false);
-      _lockedRegion = value['lockedRegion'] as String? ?? _lockedRegion;
+      _regionLock.value = value['lockedRegion'] as String? ?? _lockedRegion;
       _regionJob =
           RegionJob.fromJson(value['job'] as Map<String, dynamic>? ?? const {});
     });
@@ -1991,29 +2212,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       {bool? domesticWeb,
       bool? webRTCProtection,
       bool? dnsProtection,
-      List<String>? gameBypass,
       int? socksPort}) async {
     if (mode == _connectionMode &&
         domesticWeb == null &&
         webRTCProtection == null &&
         dnsProtection == null &&
-        gameBypass == null &&
         socksPort == null) {
       return;
     }
+    await _updateTunnelSettings({
+      'connectionMode': mode,
+      if (domesticWeb != null) 'domesticWeb': domesticWeb,
+      if (webRTCProtection != null) 'webRTCProtection': webRTCProtection,
+      if (dnsProtection != null) 'dnsProtection': dnsProtection,
+      if (socksPort != null) 'socksPort': socksPort,
+    });
+  }
+
+  Future<void> _updateTunnelSettings(Map<String, dynamic> patch) async {
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await _request('PUT', '/api/settings', body: {
-        'connectionMode': mode,
-        if (domesticWeb != null) 'domesticWeb': domesticWeb,
-        if (webRTCProtection != null) 'webRTCProtection': webRTCProtection,
-        if (dnsProtection != null) 'dnsProtection': dnsProtection,
-        if (gameBypass != null) 'gameBypass': gameBypass,
-        if (socksPort != null) 'socksPort': socksPort,
-      });
+      await _request('PUT', '/api/settings', body: patch);
       await _loadState();
     } catch (e) {
       if (mounted) {
@@ -2326,7 +2548,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                               crossAxisAlignment:
                                                   CrossAxisAlignment.start,
                                               children: [
-                                                Text(node.name,
+                                                Text(_displayPath(node.name),
                                                     overflow:
                                                         TextOverflow.ellipsis,
                                                     style: const TextStyle(
@@ -2360,7 +2582,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                                   : Tokens.warn)),
                                     ),
                                     Expanded(
-                                        child: Text(node.name,
+                                        child: Text(_displayPath(node.name),
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
                                                 fontSize: 12.5))),
@@ -2541,7 +2763,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _AppPage.nodes => 1,
       _AppPage.subscription => 2,
       _AppPage.traffic => 3,
-      _AppPage.region || _AppPage.checks => 4,
+      _AppPage.region || _AppPage.checks || _AppPage.logs => 4,
     };
 
     return Container(
@@ -2612,12 +2834,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void _showMobileMoreSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       backgroundColor: Tokens.surfaceElevated,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (context) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -2646,55 +2870,47 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ],
               ),
               const SizedBox(height: 14),
-              ListTile(
-                dense: true,
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Tokens.surface,
-                    borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                    border: Border.all(color: Tokens.hairline),
-                  ),
-                  child: const Icon(Icons.security_rounded,
-                      size: 18, color: Tokens.yellow),
-                ),
-                title: const Text('保护策略',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                subtitle: Text(
-                  _lockedRegion.isEmpty
-                      ? '地区锁定与健康池管理'
-                      : '已锁定 $_lockedRegion (候选池: $_poolSize)',
-                  style: Tokens.hint,
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-                onTap: () {
-                  Navigator.pop(context);
-                  _goTo(_AppPage.region);
-                },
-              ),
-              ListTile(
-                dense: true,
-                leading: Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: Tokens.surface,
-                    borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                    border: Border.all(color: Tokens.hairline),
-                  ),
-                  child: const Icon(Icons.build_circle_outlined,
-                      size: 18, color: Tokens.cyan),
-                ),
-                title: const Text('工具',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                subtitle: const Text('网络诊断、定向巡检与测速', style: Tokens.hint),
-                trailing: const Icon(Icons.chevron_right_rounded, size: 18),
-                onTap: () {
-                  Navigator.pop(context);
-                  _goTo(_AppPage.checks);
-                },
-              ),
+              LayoutBuilder(builder: (context, constraints) {
+                const gap = 8.0;
+                final width = (constraints.maxWidth - gap) / 2;
+                return Wrap(spacing: gap, runSpacing: gap, children: [
+                  for (final (page, title, subtitle) in [
+                    (_AppPage.region, '保护策略', ValueListenableBuilder<String>(
+                      valueListenable: _regionLock,
+                      builder: (context, region, child) => Text(
+                        region.isEmpty ? '未锁定' : '已锁定 $region', style: Tokens.hint),
+                    )),
+                    (_AppPage.checks, '工具', const Text('诊断 · 定时通路检测', style: Tokens.hint)),
+                    (_AppPage.logs, '日志中心', const Text('连接与内核日志', style: Tokens.hint)),
+                  ])
+                    SizedBox(
+                      width: width,
+                      child: OutlinedButton(
+                        style: OutlinedButton.styleFrom(
+                          alignment: Alignment.centerLeft,
+                          padding: const EdgeInsets.all(12),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(context);
+                          _goTo(page);
+                        },
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              Icon(page.icon, size: 18,
+                                  color: page == _AppPage.checks ? Tokens.cyan : Tokens.yellow),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(title)),
+                            ]),
+                            const SizedBox(height: 4),
+                            subtitle,
+                          ],
+                        ),
+                      ),
+                    ),
+                ]);
+              }),
               if (Platform.isWindows) ...[
                 const Divider(height: 18),
                 SwitchListTile(
@@ -2987,6 +3203,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _AppPage.nodes => _nodesPage(),
           _AppPage.region => _regionPage(),
           _AppPage.checks => _checksPage(),
+          _AppPage.logs => LogsPage(
+              probes: _probes,
+              refreshTick: _logsRefreshTick,
+              fetchLogs: () => _request('GET', '/api/events?include=logs'),
+            ),
           _AppPage.subscription => _subscriptionPage(),
         },
       ),
@@ -3033,10 +3254,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 }
 
-/// Pastes one node link and adds it. The local service owns the parsing — it is
-/// the side that knows what the kernel accepts — so this dialog only carries the
-/// text and shows what came back: the node it turned into, or the reason it was
-/// refused.
+class _ScanLinkButton extends StatelessWidget {
+  const _ScanLinkButton({required this.onScanned});
+
+  final ValueChanged<String> onScanned;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: '扫描二维码',
+        icon: const Icon(Icons.qr_code_scanner),
+        onPressed: () async {
+          FocusScope.of(context).unfocus();
+          try {
+            final link = await const MethodChannel('smartvpn/host')
+                .invokeMethod<String>('scanLink');
+            if (context.mounted && link != null) onScanned(link.trim());
+          } on PlatformException catch (e) {
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(e.message ?? e.code)),
+              );
+            }
+          }
+        },
+      );
+}
+
+/// Previews and saves a node link using the local service's parser.
 class _AddNodeDialog extends StatefulWidget {
   const _AddNodeDialog({required this.request});
 
@@ -3096,11 +3340,16 @@ class _AddNodeDialogState extends State<_AddNodeDialog> {
                   maxLines: 3,
                   minLines: 1,
                   enabled: !_busy,
-                  decoration: const InputDecoration(
-                    labelText: '节点链接',
-                    hintText:
-                        'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic://',
-                    prefixIcon: Icon(Icons.link_rounded, size: 18),
+                  decoration: InputDecoration(
+                    labelText: '节点链接或单节点配置',
+                    hintText: 'vmess:// / vless:// / trojan:// / ss:// / ssr:// / hysteria2:// / tuic:// / wg://',
+                    prefixIcon: const Icon(Icons.link_rounded, size: 18),
+                    suffixIcon: Platform.isAndroid
+                        ? _ScanLinkButton(onScanned: (link) {
+                            _uri.text = link;
+                            unawaited(_run(commit: false));
+                          })
+                        : null,
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -3268,4 +3517,17 @@ class _AkHoverNavItemState extends State<_AkHoverNavItem> {
       ),
     );
   }
+}
+
+/// Returns true for UDP/QUIC-based proxy protocols whose handshakes contend
+/// when probed concurrently on mobile/NAT environments.
+bool isUdpSerializedNode(ProxyNode node) {
+  final kind = node.type.trim().toLowerCase();
+  if (kind == 'hysteria2' ||
+      kind == 'hysteria' ||
+      kind == 'tuic' ||
+      kind == 'wireguard') {
+    return true;
+  }
+  return node.network.trim().toLowerCase() == 'udp';
 }

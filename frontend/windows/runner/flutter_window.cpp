@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <regex>
 #include <string>
 #include <vector>
 #include <windowsx.h>
@@ -950,6 +951,60 @@ void FlutterWindow::HandleLifecycleCall(
     const flutter::MethodCall<flutter::EncodableValue>& call,
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const std::string& method = call.method_name();
+  if (method == "openCfPanel") {
+    const auto* url = std::get_if<std::string>(call.arguments());
+    static const std::regex local_panel(R"(^http://127\.0\.0\.1:[0-9]{1,5}/#[a-zA-Z0-9_-]{43}=$)");
+    if (!url || !std::regex_match(*url, local_panel)) {
+      result->Error("invalid_url", "Expected a local panel session");
+      return;
+    }
+    const auto code = reinterpret_cast<INT_PTR>(ShellExecuteW(
+        GetHandle(), L"open", Utf8ToWide(*url).c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (code <= 32) {
+      result->Error("open_failed", "Could not open panel in the default browser");
+      return;
+    }
+    result->Success();
+    return;
+  }
+  if (method == "startupConnect") {
+    constexpr wchar_t key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t name[] = L"SmartVPN";
+    wchar_t executable[32768]{};
+    DWORD length = GetModuleFileNameW(nullptr, executable, 32768);
+    if (!length || length >= 32768) {
+      result->Error("startup", "无法确定程序路径");
+      return;
+    }
+    const std::wstring command = L"\"" + std::wstring(executable) + L"\" --startup-connect";
+    wchar_t current[32768]{};
+    DWORD size = sizeof(current);
+    LONG status = RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ,
+                               nullptr, current, &size);
+    if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) {
+      result->Error("startup", "无法读取当前用户的启动项");
+      return;
+    }
+    bool enabled = status == ERROR_SUCCESS && command == current;
+    const bool* change = call.arguments() ? std::get_if<bool>(call.arguments()) : nullptr;
+    if (change && *change != enabled) {
+      if (*change && command.size() >= 260) {
+        result->Error("startup", "便携目录路径过长，请移至较短路径后重试");
+        return;
+      }
+      status = *change
+          ? RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, command.c_str(),
+                            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
+          : RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+      if (status != ERROR_SUCCESS) {
+        result->Error("startup", "无法更新当前用户的启动项");
+        return;
+      }
+      enabled = *change;
+    }
+    result->Success(flutter::EncodableValue(enabled));
+    return;
+  }
 
   if (method == "pickGame") {
     std::vector<wchar_t> path(32768);

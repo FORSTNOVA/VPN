@@ -1,9 +1,15 @@
 package com.smartvpn.client;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.os.Build;
+import android.os.Process;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import java.net.InetSocketAddress;
+import java.util.concurrent.ConcurrentHashMap;
 import java.security.KeyStore;
 import java.util.Arrays;
 
@@ -44,13 +50,35 @@ public final class CoreBridge {
     private static final int GCM_IV_BYTES = 12;
 
     /** The service whose tunnel is up, and which can protect a socket for it. */
-    private static SmartVpnService service;
+    private static volatile SmartVpnService service;
 
     static {
-        System.loadLibrary("smartvpn");
+        System.loadLibrary(BuildConfig.SMARTVPN_RUST_CORE_ENABLED ? "smartvpn_host" : "smartvpn");
     }
 
     private CoreBridge() {}
+
+    private static final RustCoreStartup STARTUP = new RustCoreStartup();
+    private static final RustCoreStartup.NativeCalls NATIVE_CALLS = new RustCoreStartup.NativeCalls() {
+        @Override public int configure(byte[] path, boolean enabled) {
+            return configureRustCore(path, enabled);
+        }
+        @Override public String start(String dataDir, String bridgeClass) {
+            return CoreBridge.start(dataDir, bridgeClass);
+        }
+    };
+
+    /** Only the installed application's bundled library directory is accepted. */
+    public static String startConfigured(Context context) {
+        return STARTUP.start(BuildConfig.SMARTVPN_RUST_CORE_ENABLED,
+                context.getApplicationInfo().nativeLibraryDir,
+                context.getFilesDir().getAbsolutePath(), CLASS_NAME, NATIVE_CALLS);
+    }
+
+    /** Request state only: rust_requested does not assert successful native loading. */
+    public static String rustCoreStartupStatus() { return STARTUP.status(); }
+
+    private static native int configureRustCore(byte[] path, boolean enabled);
 
     // ---------------------------------------------------------------- native
 
@@ -82,6 +110,35 @@ public final class CoreBridge {
     public static boolean protect(int fd) {
         SmartVpnService current = service;
         return current != null && current.protectSocket(fd);
+    }
+
+    private static final ConcurrentHashMap<Integer, String> ownerPackages = new ConcurrentHashMap<>();
+
+    public static String resolveOwnerPackage(int protocol, String srcIp, int srcPort,
+                                             String dstIp, int dstPort) {
+        SmartVpnService current = service;
+        if (current == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return "";
+        try {
+            ConnectivityManager cm = current.getSystemService(ConnectivityManager.class);
+            int uid = cm.getConnectionOwnerUid(protocol, new InetSocketAddress(srcIp, srcPort),
+                    new InetSocketAddress(dstIp, dstPort));
+            if (uid == Process.INVALID_UID || uid <= 0) return "";
+            String cached = ownerPackages.get(uid);
+            if (cached != null) return cached;
+            String[] packages = current.getPackageManager().getPackagesForUid(uid);
+            if (packages == null || packages.length == 0) return "";
+            ownerPackages.put(uid, packages[0]);
+            return packages[0];
+        } catch (RuntimeException e) {
+            android.util.Log.w("CoreBridge", "Connection owner lookup failed", e);
+            return "";
+        }
+    }
+
+    public static boolean systemOwnsVpn() {
+        SmartVpnService current = service;
+        return current != null && (current.systemStarted ||
+                (android.os.Build.VERSION.SDK_INT >= 29 && current.isAlwaysOn()));
     }
 
     /**
@@ -166,6 +223,7 @@ public final class CoreBridge {
     // ------------------------------------------------------- service plumbing
 
     static void attachService(SmartVpnService running) {
+        ownerPackages.clear();
         service = running;
     }
 

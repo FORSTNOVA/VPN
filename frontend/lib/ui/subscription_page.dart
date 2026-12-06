@@ -1,5 +1,15 @@
 part of '../main.dart';
 
+/// Engine identity reported by GET /api/state across the two Rust hosts.
+String? _rustKernelName(Map<String, dynamic> state) {
+  if (state['edition'] == 'rust-pure') return state['kernel'] as String;
+  if (state['mihomoPath'] == 'pure-rust-engine' ||
+      state['mihomoResolved'] == 'libsmartvpn_engine.so') {
+    return 'smartvpn-engine';
+  }
+  return null;
+}
+
 /// The Rhodes Island Subscription & Kernel Operations (订阅 / 内核).
 /// Manages multi-subscription merge, single-source quota, manual overrides,
 /// and secondary advanced kernel/TUN environments.
@@ -22,6 +32,11 @@ extension _SubscriptionPage on _HomePageState {
               onPressed: _busy ? null : _showAddSubscriptionDialog,
               icon: const Icon(Icons.add_rounded, size: 16),
               label: const Text('添加订阅'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _busy ? null : _showSocksImportDialog,
+              icon: const Icon(Icons.public_rounded, size: 16),
+              label: const Text('导入出口 IP'),
             ),
             if (!_isMergedSubscription && enabledCount > 0)
               OutlinedButton.icon(
@@ -62,25 +77,21 @@ extension _SubscriptionPage on _HomePageState {
         _Panel(
           child:
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      const Text('已保存的订阅源',
-                          style: TextStyle(
-                              fontSize: 14, fontWeight: FontWeight.w700)),
-                      const SizedBox(width: 8),
-                      if (_isMergedSubscription)
-                        const _Badge(
-                          label: '当前运行：已合并主源',
-                          color: Tokens.ok,
-                          tint: Tokens.okTint,
-                          showDot: true,
-                        ),
-                    ],
+                const Text('已保存的订阅源',
+                    style: TextStyle(
+                        fontSize: 14, fontWeight: FontWeight.w700)),
+                if (_isMergedSubscription)
+                  const _Badge(
+                    label: '当前运行：已合并主源',
+                    color: Tokens.ok,
+                    tint: Tokens.okTint,
+                    showDot: true,
                   ),
-                ),
                 Text(
                   '共 ${_savedSubscriptions.length} 个源 · 已启用 $enabledCount 个用于合并',
                   style: Tokens.hint,
@@ -140,7 +151,7 @@ extension _SubscriptionPage on _HomePageState {
               labelText: '订阅地址',
               hintText: _isMergedSubscription
                   ? '当前正在使用多订阅合并；输入新链接保存将切换为单源直连'
-                  : 'https://… 或多个链接用 | 分隔，或直接粘贴 hysteria2:// 等节点',
+                    : 'https://… 或多个链接用 | 分隔，也可粘贴 Throne 的 wg:// 节点链接',
               prefixIcon: const Icon(Icons.link_rounded, size: 18),
             ),
           ),
@@ -186,10 +197,12 @@ extension _SubscriptionPage on _HomePageState {
         padding: EdgeInsets.zero,
         child: ExpansionTile(
             title: const Text('内核与底层环境'),
-            subtitle: const Text('程序路径、权限与 TUN 配置'),
+            subtitle: const Text('代理内核、权限与 TUN 配置'),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             expandedCrossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (_rustKernel case final kernel?)
+                _KeyValueRow(label: '代理内核', value: '纯 Rust 引擎 ($kernel)'),
               if (Platform.isAndroid) ...[
                 const Text(
                   '内核随应用原生编译打包，没有外置路径需要配置；底层虚拟网卡由 Android VpnService 统一管理。',
@@ -208,17 +221,18 @@ extension _SubscriptionPage on _HomePageState {
                   valueColor: _elevated ? Tokens.ok : Tokens.warn,
                 ),
               ] else ...[
-                TextField(
-                  controller: _mihomo,
-                  enabled: !_connected && !_busy,
-                  decoration: InputDecoration(
-                    labelText: 'Mihomo 程序路径',
-                    hintText: _mihomoResolved.isEmpty
-                        ? '留空则使用配置目录下的 mihomo.exe'
-                        : '留空则使用 $_mihomoResolved',
-                    prefixIcon: const Icon(Icons.memory_rounded, size: 18),
-                  ),
-                ),
+                if (_rustKernel == null && _mihomoResolved.isNotEmpty)
+                  TextField(
+                    controller: _mihomo,
+                    enabled: !_connected && !_busy,
+                    decoration: InputDecoration(
+                      labelText: 'Mihomo 程序路径',
+                      hintText: '留空则使用 $_mihomoResolved',
+                      prefixIcon: const Icon(Icons.memory_rounded, size: 18),
+                    ),
+                  )
+                else if (_rustKernel == null)
+                  const _KeyValueRow(label: '代理内核', value: '尚未取得内核信息'),
                 const SizedBox(height: 16),
                 Row(children: [
                   Icon(
@@ -368,6 +382,19 @@ extension _SubscriptionPage on _HomePageState {
                 ],
               ),
             ),
+            IconButton(
+              tooltip: '分享订阅',
+              icon: const Icon(Icons.share_outlined, size: 18),
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (_) => ShareDialog(
+                  title: '分享订阅 · ${entry.label}',
+                  formats: const {'original': '原始链接'},
+                  initialFormat: 'original',
+                  payload: (_) => entry.url,
+                ),
+              ),
+            ),
             if (!narrow) ...[
               IconButton(
                 tooltip: '单独拉取刷新',
@@ -463,50 +490,62 @@ extension _SubscriptionPage on _HomePageState {
 
           if (narrow) ...[
             const SizedBox(height: 8),
-            Padding(
-              padding: const EdgeInsets.only(left: 36),
-              child: Wrap(
-                spacing: 4,
-                runSpacing: 4,
-                children: [
-                  TextButton.icon(
-                    onPressed: blocked
-                        ? null
-                        : () => unawaited(_refreshSingleSubscription(entry)),
-                    icon: const Icon(Icons.refresh_rounded, size: 14),
-                    label: const Text('拉取'),
-                  ),
-                  TextButton.icon(
-                    onPressed: (_busy || _quotaRefreshingId != null)
-                        ? null
-                        : () => unawaited(_refreshSubscriptionQuota(entry)),
-                    icon: const Icon(Icons.data_usage_rounded, size: 14),
-                    label: const Text('用量'),
-                  ),
-                  if (!active)
+            Builder(
+              builder: (context) {
+                final compactStyle = TextButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                );
+                return Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
                     TextButton.icon(
+                      style: compactStyle,
                       onPressed: blocked
                           ? null
-                          : () => unawaited(_activateSubscription(entry)),
-                      icon: const Icon(Icons.play_arrow_rounded, size: 14),
-                      label: const Text('单用'),
+                          : () => unawaited(_refreshSingleSubscription(entry)),
+                      icon: const Icon(Icons.refresh_rounded, size: 14),
+                      label: const Text('拉取'),
                     ),
-                  TextButton.icon(
-                    onPressed: blocked
-                        ? null
-                        : () => unawaited(_editSubscription(entry)),
-                    icon: const Icon(Icons.edit_outlined, size: 14),
-                    label: const Text('编辑'),
-                  ),
-                  TextButton.icon(
-                    onPressed: blocked
-                        ? null
-                        : () => unawaited(_deleteSubscription(entry)),
-                    icon: const Icon(Icons.delete_outline_rounded, size: 14),
-                    label: const Text('删除'),
-                  ),
-                ],
-              ),
+                    TextButton.icon(
+                      style: compactStyle,
+                      onPressed: (_busy || _quotaRefreshingId != null)
+                          ? null
+                          : () => unawaited(_refreshSubscriptionQuota(entry)),
+                      icon: const Icon(Icons.data_usage_rounded, size: 14),
+                      label: const Text('用量'),
+                    ),
+                    if (!active)
+                      TextButton.icon(
+                        style: compactStyle,
+                        onPressed: blocked
+                            ? null
+                            : () => unawaited(_activateSubscription(entry)),
+                        icon: const Icon(Icons.play_arrow_rounded, size: 14),
+                        label: const Text('单用'),
+                      ),
+                    TextButton.icon(
+                      style: compactStyle,
+                      onPressed: blocked
+                          ? null
+                          : () => unawaited(_editSubscription(entry)),
+                      icon: const Icon(Icons.edit_outlined, size: 14),
+                      label: const Text('编辑'),
+                    ),
+                    TextButton.icon(
+                      style: compactStyle,
+                      onPressed: blocked
+                          ? null
+                          : () => unawaited(_deleteSubscription(entry)),
+                      icon: const Icon(Icons.delete_outline_rounded, size: 14),
+                      label: const Text('删除'),
+                    ),
+                  ],
+                );
+              },
             ),
           ],
         ],
