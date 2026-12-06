@@ -140,11 +140,13 @@ impl TunStack {
     /// Dropping the run future drops the device and cancels all flow workers.
     pub async fn run(self, mut device: impl TunDevice) -> io::Result<()> {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+        let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
         #[cfg(target_os = "android")]
         let mut last_error_log = None::<Instant>;
         let mut workers = JoinSet::new();
         let mut flows = HashMap::<Flow, (mpsc::Sender<Vec<u8>>, tokio::task::Id)>::new();
         loop {
+            drain_dns(&device, &mut dns_rx).await?;
             tokio::select! {
                 done = workers.join_next_with_id(), if !workers.is_empty() => {
                     let (id, (flow, result)) = done.expect("active flow worker").map_err(io::Error::other)?;
@@ -160,7 +162,11 @@ impl TunStack {
                         eprintln!("TUN {flow:?}: {err}");
                     }
                 }
-                Some(packet) = rx.recv() => device.send_packet(&packet).await?,
+                Some(packet) = dns_rx.recv() => device.send_packet(&packet).await?,
+                Some(packet) = rx.recv() => {
+                    drain_dns(&device, &mut dns_rx).await?;
+                    device.send_packet(&packet).await?;
+                }
                 packet = device.recv_packet() => {
                     let msg = match decode(packet?) {
                         Ok(Some(msg)) => msg,
@@ -187,7 +193,11 @@ impl TunStack {
                     }
                     let (sender, input) = mpsc::channel(128);
                     sender.try_send(msg.data).expect("empty flow queue");
-                    let output = tx.clone();
+                    let output = if !flow.tcp && flow.dst.port() == 53 {
+                        dns_tx.clone()
+                    } else {
+                        tx.clone()
+                    };
                     let handler = self.handler.clone();
                     let worker = workers.spawn(async move {
                         let result = if flow.tcp {
@@ -202,6 +212,18 @@ impl TunStack {
             }
         }
     }
+}
+
+async fn drain_dns(
+    device: &impl TunDevice,
+    dns_rx: &mut mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    // Drain the current backlog. New arrivals must still give input and worker joins a turn.
+    for _ in 0..dns_rx.max_capacity() {
+        let Ok(packet) = dns_rx.try_recv() else { break };
+        device.send_packet(&packet).await?;
+    }
+    Ok(())
 }
 
 async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Result<()> {
@@ -358,5 +380,94 @@ async fn tcp_flow(
             } => {}
 
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dialer::BoxFuture, tun::MemoryTun};
+    use tokio::sync::Notify;
+
+    struct BurstHandler {
+        ordinary_queued: Notify,
+        dns_queued: Notify,
+    }
+
+    impl FlowHandler for BurstHandler {
+        fn tcp(
+            &self,
+            _: SocketAddr,
+            _: SocketAddr,
+            _: DuplexStream,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            unreachable!("UDP-only test")
+        }
+
+        fn udp(
+            &self,
+            _: SocketAddr,
+            dst: SocketAddr,
+            _: mpsc::Receiver<Vec<u8>>,
+            replies: UdpReplies,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            Box::pin(async move {
+                if dst.port() == 53 {
+                    self.ordinary_queued.notified().await;
+                    replies.send(b"dns").await?;
+                    self.dns_queued.notify_one();
+                } else {
+                    for _ in 0..512 {
+                        replies.send(b"data").await?;
+                    }
+                    self.ordinary_queued.notify_one();
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_dns_reply_overtakes_queued_udp_data() {
+        let handler = Arc::new(BurstHandler {
+            ordinary_queued: Notify::new(),
+            dns_queued: Notify::new(),
+        });
+        let (device, mut peer) = MemoryTun::pair(1);
+        let stack = TunStack::with_handler(handler.clone()).run(device);
+        let exercise = async {
+            for port in [53, 443] {
+                // reply() reverses endpoints, so give it the return flow to inject a request.
+                let return_flow = Flow {
+                    src: SocketAddr::from(([198, 18, 0, 2], port)),
+                    dst: SocketAddr::from(([198, 18, 0, 1], 50000)),
+                    tcp: false,
+                };
+                udp::reply(return_flow, b"request", &peer.tx).await.unwrap();
+            }
+            handler.dns_queued.notified().await;
+            // Only one ordinary packet can be in the device and one more in send_packet.
+            let mut ordinary_before_dns = 0;
+            loop {
+                let msg = decode(peer.recv_packet().await.unwrap()).unwrap().unwrap();
+                if msg.flow.src.port() == 53 {
+                    assert_eq!(msg.data, b"dns");
+                    break;
+                }
+                assert_eq!(msg.data, b"data");
+                ordinary_before_dns += 1;
+                assert!(ordinary_before_dns <= 2, "queued ordinary reply overtook DNS");
+            }
+            let next = decode(peer.recv_packet().await.unwrap()).unwrap().unwrap();
+            assert_eq!((next.flow.src.port(), next.data.as_slice()), (443, &b"data"[..]));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = stack => panic!("TUN stack exited: {result:?}"),
+                () = exercise => {}
+            }
+        })
+        .await
+        .expect("DNS reply stalled behind ordinary traffic");
     }
 }

@@ -1,5 +1,10 @@
 # 更新记录
 
+## v0.5.4-dev.38 · Windows x64 / Android ARM64
+
+- 优化 TUN 模式高负载下的 DNS 响应稳定性：`backend-rust/engine/src/tun/stack.rs` 为 UDP 53（DNS）应答拆分独立高优先级通道（容量 256）并在每次主循环及普通数据包发送前有界排空，消除大流量上传时 TCP 拥塞拖慢 DNS 应答导致的超时抖动。
+- 强化 Windows TUN DNS 防泄露：`smartvpn-rust/crates/smartvpn-win-service/src/dns_guard.rs` 在保留原有动态 WFP 拦截非 TUN 网卡 53/853 端口的基础上，自动安装 `Comment="SmartVPN-TUN"` 的临时 Windows NRPT 全局策略（强制 `.` 命名空间仅走 `198.18.0.2`，安装前清理残留、断开 TUN 时自动移除），彻底避免 Windows 多宿主解析回落到物理网卡 DNS 引发 Event ID 1014 超时。
+
 ## v0.5.4-dev.37 · Windows x64 / Android ARM64
 
 - 修复删除代理链或更换节点后持续提示「找不到代理链」的问题：在 `backend-rust` 中新增 `sanitize_chain_references`，删除代理链时同步停用仍引用该链的「应用分组」（保留应用成员不丢失），并在启动加载持久化状态时自动自愈已失效的 `active_chain_id` 与应用分组链引用；设置代理链按 `id` 激活前校验存在性，编译隧道失败时错误提示明确标出对应应用分组名称。
