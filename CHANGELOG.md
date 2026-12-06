@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.36 · Windows x64 / Android ARM64
+
+- 修复 Windows TUN 下 UDP/QUIC 双向并发转发帧损坏问题：`tun/udp.rs` 拆分上行与下行独立循环并共用 60 秒原子活跃计时，彻底消除 `tokio::select!` 取消 `VlessUdpSocket::recv_from` 半帧 `read_exact` 导致的 YouTube HTTP/3（QUIC）卡死与无法播放问题。
+- 优化国内加速 + DNS 防泄露下的域名分类延迟：`Router::classify_address` 增加域名归一化与同域名并发去重（singleflight，取消或失败不缓存错误），`domestic.rs` 新增按 `Router` 隔离的 HTTP/1.1 Keep-Alive DoH 连接复用，显著缩短 YouTube 等多 CDN 域名切换时的首包等待。
+- 优化 Android / Windows TUN 吞吐：解除 `tun/stack.rs` 中 `smoltcp` 32 段突发发包（`MAX_TX_BURST`）的 `#[cfg(windows)]` 限制，并将 TCP 收发缓冲与 `duplex` 升至 256 KiB、上下行临时缓冲升至 32 KiB 堆分配、输出/单流输入通道容量升至 512 / 128。
+
 ## v0.5.4-dev.35 · Windows x64 / Android ARM64
 
 - 优化手机端「线路」页交互：搜索框下方新增横向滚动快捷操作条，直接外露 `测全部延迟`、`代理链`（启用时高亮并显示跳数）、`订阅分流`、`CFNext 面板` 与 `生成 WARP`，保留右上角完整工具菜单。

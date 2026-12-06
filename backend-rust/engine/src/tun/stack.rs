@@ -29,7 +29,7 @@ use tokio::{
 pub(super) struct Flow {
     pub src: SocketAddr,
     pub dst: SocketAddr,
-    tcp: bool,
+    pub(super) tcp: bool,
 }
 struct Incoming {
     flow: Flow,
@@ -139,7 +139,7 @@ impl TunStack {
     }
     /// Dropping the run future drops the device and cancels all flow workers.
     pub async fn run(self, mut device: impl TunDevice) -> io::Result<()> {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
         #[cfg(target_os = "android")]
         let mut last_error_log = None::<Instant>;
         let mut workers = JoinSet::new();
@@ -185,7 +185,7 @@ impl TunStack {
                         eprintln!("TUN flow limit reached for {flow:?}");
                         continue;
                     }
-                    let (sender, input) = mpsc::channel(32);
+                    let (sender, input) = mpsc::channel(128);
                     sender.try_send(msg.data).expect("empty flow queue");
                     let output = tx.clone();
                     let handler = self.handler.clone();
@@ -262,27 +262,26 @@ async fn tcp_flow(
     config.random_seed = rand::random();
     let mut iface = Interface::new(config, &mut dev, now());
     iface.update_ip_addrs(|a| a.push(IpCidr::new(flow.dst.ip().into(), 0)).unwrap());
-    let buffer = || tcp::SocketBuffer::new(vec![0; 32768]);
+    let buffer = || tcp::SocketBuffer::new(vec![0; 262144]);
     let mut sock = tcp::Socket::new(buffer(), buffer());
     sock.listen(flow.dst).map_err(io::Error::other)?;
     sock.set_timeout(Some(SmolDuration::from_secs(120)));
     let mut sockets = SocketSet::new(vec![]);
     let handle = sockets.add(sock);
-    let (bridge, client) = tokio::io::duplex(32768);
+    let (bridge, client) = tokio::io::duplex(262144);
     let (mut reader, mut writer) = tokio::io::split(bridge);
     let relay = handler.tcp(flow.src, flow.dst, client);
     tokio::pin!(relay);
     let (mut started, mut finished, mut sent_fin, mut received_fin) = (false, false, false, false);
-    let mut downstream = [0; 8192];
-    let mut upstream = [0; 8192];
+    let mut downstream = vec![0u8; 32768];
+    let mut upstream = vec![0u8; 32768];
     dev.received = input.recv().await; // The dispatcher enqueues the initial SYN before spawning us.
     loop {
         let time = now();
         iface.poll(time, &mut dev, &mut sockets);
-        #[cfg(windows)]
         if !dev.transmitted.is_empty() {
             // smoltcp dispatches at most one TCP segment per socket per poll.
-            // Drain ready segments before waiting on Wintun for another ACK.
+            // Drain ready segments before waiting for another ACK.
             const MAX_TX_BURST: usize = 32;
             for _ in dev.transmitted.len()..MAX_TX_BURST {
                 if iface.poll_egress(time, &mut dev, &mut sockets)

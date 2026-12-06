@@ -10,12 +10,15 @@ use crate::{
     },
     rule::{RuleAction, RuleContext, RuleSet},
 };
+use futures_util::{future::Shared, FutureExt};
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 
 #[derive(Clone)]
 pub enum NodeSpec {
@@ -202,13 +205,31 @@ pub trait ProcessResolver: Send + Sync {
 }
 pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send + Sync>;
 
+#[derive(Default)]
+struct ClassificationCache {
+    answers: HashMap<String, (IpAddr, Instant)>,
+    pending: HashMap<String, Shared<oneshot::Receiver<IpAddr>>>,
+}
+
+struct PendingLookup<'a> {
+    cache: &'a Mutex<ClassificationCache>,
+    name: &'a str,
+}
+
+impl Drop for PendingLookup<'_> {
+    fn drop(&mut self) {
+        self.cache.lock().unwrap().pending.remove(self.name);
+    }
+}
+
 pub struct Router {
     pub(crate) warp_paths: HashMap<String, crate::warp::PathId>,
     pub(crate) warp_keys: HashMap<String, Vec<[u8;32]>>,
     pub traffic: Arc<crate::traffic::Traffic>,
     pub(crate) block_stun: bool,
     pub(crate) classification_proxy: Option<Dialer>,
-    classification_cache: Arc<std::sync::Mutex<HashMap<String, (IpAddr, std::time::Instant)>>>,
+    classification_cache: Arc<Mutex<ClassificationCache>>,
+    doh: Arc<crate::domestic::DohClient>,
     pub rules: RuleSet,
     pub outbounds: HashMap<String, Dialer>,
     pub fake_ip_pool: Option<Arc<FakeIpPool>>,
@@ -243,6 +264,7 @@ impl Router {
             block_stun: false,
             classification_proxy: None,
             classification_cache: Default::default(),
+            doh: Default::default(),
             rules,
             outbounds,
             fake_ip_pool: None,
@@ -294,6 +316,7 @@ impl Router {
             block_stun: self.block_stun,
             classification_proxy: self.classification_proxy.clone(),
             classification_cache: self.classification_cache.clone(),
+            doh: self.doh.clone(),
             rules: self.rules.clone(),
             outbounds: self.outbounds.clone(),
             fake_ip_pool: self.fake_ip_pool.clone(),
@@ -379,30 +402,52 @@ impl Router {
     }
     async fn classify_address(&self, name: &str, port: u16) -> io::Result<SocketAddr> {
         if let Some(proxy) = &self.classification_proxy {
-            if let Some(&(ip, until)) = self.classification_cache.lock().unwrap().get(name) {
-                if until > std::time::Instant::now() {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            let publish = loop {
+                let waiter = {
+                    let mut cache = self.classification_cache.lock().unwrap();
+                    if let Some(&(ip, until)) = cache.answers.get(&name) {
+                        if until > Instant::now() {
+                            return Ok(SocketAddr::new(ip, port));
+                        }
+                    }
+                    match cache.pending.entry(name.clone()) {
+                        Entry::Occupied(entry) => entry.get().clone(),
+                        Entry::Vacant(entry) => {
+                            let (sender, receiver) = oneshot::channel();
+                            entry.insert(receiver.shared());
+                            break sender;
+                        }
+                    }
+                };
+                // A dropped sender means the leader failed or was cancelled. Recheck the cache
+                // before claiming a new lookup. Successful waiters share even a zero-TTL answer.
+                if let Ok(ip) = waiter.await {
                     return Ok(SocketAddr::new(ip, port));
                 }
-            }
+            };
+            let _flight = PendingLookup {
+                cache: &self.classification_cache,
+                name: &name,
+            };
             let (ip, ttl) = tokio::time::timeout(
-                std::time::Duration::from_secs(12),
-                crate::domestic::encrypted_address(proxy.as_ref(), name),
+                Duration::from_secs(12),
+                self.doh.encrypted_address(proxy.as_ref(), &name),
             )
             .await
             .map_err(io::Error::other)??;
-            let mut cache = self.classification_cache.lock().unwrap();
+            let mut state = self.classification_cache.lock().unwrap();
+            let cache = &mut state.answers;
             if cache.len() >= 4096 {
-                cache.retain(|_, (_, until)| *until > std::time::Instant::now());
+                cache.retain(|_, (_, until)| *until > Instant::now());
             }
             if cache.len() < 4096 {
                 cache.insert(
-                    name.to_owned(),
-                    (
-                        ip,
-                        std::time::Instant::now() + std::time::Duration::from_secs(ttl.into()),
-                    ),
+                    name.clone(),
+                    (ip, Instant::now() + Duration::from_secs(ttl.into())),
                 );
             }
+            publish.send(ip).expect("pending lookup holds a receiver");
             return Ok(SocketAddr::new(ip, port));
         }
         tokio::time::timeout(
@@ -513,6 +558,87 @@ impl Router {
 mod domestic_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn concurrent_classification_shares_one_normalized_doh_request() {
+        let (server, client) = crate::domestic::tests::MockDoh::new().await;
+        let mut router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            HashMap::new(),
+        );
+        router.classification_proxy = Some(server.clone());
+        router.doh = Arc::new(client);
+        let probe = router.clone_for_probe();
+        let queries = [("video.test", 1, Some("192.0.2.3"))];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let clients = async {
+                let (a, b, c) = tokio::join!(
+                    router.classify_address("VIDEO.test.", 80),
+                    probe.classify_address("video.test", 443),
+                    router.classify_address("Video.Test", 8080),
+                );
+                for (result, port) in [(a, 80), (b, 443), (c, 8080)] {
+                    assert_eq!(result.unwrap(), SocketAddr::from(([192, 0, 2, 3], port)));
+                }
+                assert_eq!(
+                    router.classify_address("VIDEO.TEST", 8443).await.unwrap(),
+                    SocketAddr::from(([192, 0, 2, 3], 8443))
+                );
+            };
+            tokio::join!(server.serve(&queries), clients);
+        })
+        .await
+        .unwrap();
+        server.assert_connections(1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_classification_wakes_waiter_and_dial_errors_are_not_cached() {
+        use crate::dialer::BoxFuture;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BlockFirstDial(AtomicUsize);
+        impl OutboundDialer for BlockFirstDial {
+            fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                Box::pin(async {
+                    let attempt = self.0.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(io::Error::other(format!("dial {attempt} failed")))
+                })
+            }
+        }
+
+        let outbound = Arc::new(BlockFirstDial(AtomicUsize::new(0)));
+        let mut router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            HashMap::new(),
+        );
+        router.classification_proxy = Some(outbound.clone());
+        let mut leader = Box::pin(router.classify_address("video.test", 443));
+        let mut waiter = Box::pin(router.classify_address("VIDEO.TEST.", 80));
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        assert_eq!(outbound.0.load(Ordering::Relaxed), 1);
+        drop(leader);
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "dial 1 failed");
+        let err = router
+            .classify_address("video.test", 443)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "dial 2 failed");
+        assert!(router
+            .classification_cache
+            .lock()
+            .unwrap()
+            .pending
+            .is_empty());
+    }
 
     #[tokio::test]
     async fn domestic_routing_preserves_precedence_and_pins_direct_tcp() {
