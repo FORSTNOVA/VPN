@@ -94,7 +94,8 @@ fn engine_yaml(
                 route_groups.push(super::site_routes::policy_group(&name, &g.target_nodes, &known, true)?);
                 name
             }
-            "chain" => chain_exit(&g.target_chain_id)?,
+            "chain" => chain_exit(&g.target_chain_id)
+                .map_err(|e| format!("应用分组「{}」{e}", g.name))?,
             other => return Err(format!("分组「{}」的路由目标无效：{other}", g.name)),
         };
         for app in &g.apps {

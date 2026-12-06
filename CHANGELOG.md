@@ -1,5 +1,9 @@
 # 更新记录
 
+## v0.5.4-dev.37 · Windows x64 / Android ARM64
+
+- 修复删除代理链或更换节点后持续提示「找不到代理链」的问题：在 `backend-rust` 中新增 `sanitize_chain_references`，删除代理链时同步停用仍引用该链的「应用分组」（保留应用成员不丢失），并在启动加载持久化状态时自动自愈已失效的 `active_chain_id` 与应用分组链引用；设置代理链按 `id` 激活前校验存在性，编译隧道失败时错误提示明确标出对应应用分组名称。
+
 ## v0.5.4-dev.36 · Windows x64 / Android ARM64
 
 - 修复 Windows TUN 下 UDP/QUIC 双向并发转发帧损坏问题：`tun/udp.rs` 拆分上行与下行独立循环并共用 60 秒原子活跃计时，彻底消除 `tokio::select!` 取消 `VlessUdpSocket::recv_from` 半帧 `read_exact` 导致的 YouTube HTTP/3（QUIC）卡死与无法播放问题。

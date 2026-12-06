@@ -33,8 +33,8 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde_json::{json, Value};
 use state::{
-    validate_app_groups, AppGroup, HealthParams, ManualNode, PathChecksConfig, PlatformBridge,
-    ProxyChain, RuntimeState, SavedSubscription,
+    sanitize_chain_references, validate_app_groups, AppGroup, HealthParams, ManualNode,
+    PathChecksConfig, PlatformBridge, ProxyChain, RuntimeState, SavedSubscription,
 };
 use std::{
     collections::BTreeMap,
@@ -966,6 +966,9 @@ impl ControlPlane {
         let previous_id = st.persisted.active_chain_id.clone();
         let previous_chains = st.persisted.chains.clone();
         if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() && !st.persisted.chains.iter().any(|c| c.id == id) {
+                return text_resp(StatusCode::BAD_REQUEST, "找不到已保存的代理链");
+            }
             st.persisted.active_chain_id = id.to_owned();
         } else if let Some(name) = val["name"].as_str().filter(|s| !s.is_empty() && val["enabled"] == true) {
             let Some(chain) = st.persisted.chains.iter().find(|c| c.name == name) else {
@@ -1091,19 +1094,10 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "chain name required\n");
         }
         let mut st = self.state.lock().await;
-        let removed_ids: Vec<String> = st
-            .persisted
-            .chains
-            .iter()
-            .filter(|c| c.name == target_name || c.id == target_name)
-            .map(|c| c.id.clone())
-            .collect();
         st.persisted
             .chains
             .retain(|c| c.name != target_name && c.id != target_name);
-        if removed_ids.iter().any(|id| id == &st.persisted.active_chain_id) {
-            st.persisted.active_chain_id.clear();
-        }
+        sanitize_chain_references(&mut st.persisted);
         let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
@@ -2050,6 +2044,77 @@ mod tests {
         drop(st);
 
         cp.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_chain_disables_referencing_app_groups_and_load_sanitizes_stale_refs() {
+        let dir = std::env::temp_dir().join(format!("smartvpn_chain_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+
+        let save = cp
+            .handle_save_chain_profile(
+                br#"{"name":"my-chain","hops":["nodeA","nodeB"]}"#,
+            )
+            .await;
+        assert_eq!(save.status(), 200);
+        let chain_id = {
+            let st = cp.state.lock().await;
+            st.persisted.chains[0].id.clone()
+        };
+
+        // Unknown chain id must be rejected.
+        let bad = cp.handle_set_chain(br#"{"id":"nonexistent-chain"}"#).await;
+        assert_eq!(bad.status(), 400);
+
+        // Attach an enabled app group to the chain.
+        {
+            let mut st = cp.state.lock().await;
+            st.persisted.selected_node = "nodeA".into();
+            st.persisted.app_groups = vec![serde_json::from_value(json!({
+                "id": "g1",
+                "name": "Browser",
+                "enabled": true,
+                "apps": ["chrome.exe"],
+                "targetType": "chain",
+                "targetChainId": chain_id
+            }))
+            .unwrap()];
+            st.save().unwrap();
+        }
+
+        // Delete the chain; app group should be disabled (membership preserved) and active_chain_id cleared.
+        let del = cp.handle_delete_chain_profile("name=my-chain", &[]).await;
+        assert_eq!(del.status(), 200);
+        {
+            let st = cp.state.lock().await;
+            assert!(st.persisted.chains.is_empty());
+            assert!(st.persisted.active_chain_id.is_empty());
+            assert_eq!(st.persisted.app_groups.len(), 1);
+            assert!(!st.persisted.app_groups[0].enabled);
+            assert_eq!(st.persisted.app_groups[0].apps, ["chrome.exe"]);
+            let proxies = vec![json!({
+                "name": "nodeA", "type": "trojan", "server": "localhost", "port": 443, "password": "pw"
+            })];
+            assert!(tunnel::build_engine_yaml(&st.persisted, &proxies).is_ok());
+        }
+
+        // Simulate pre-existing corrupted state on disk with stale active_chain_id and enabled app group.
+        {
+            let mut st = cp.state.lock().await;
+            st.persisted.active_chain_id = "stale-chain".into();
+            st.persisted.app_groups[0].enabled = true;
+            st.save().unwrap();
+        }
+        cp.shutdown().await;
+
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(reloaded.persisted.active_chain_id.is_empty());
+        assert!(!reloaded.persisted.app_groups[0].enabled);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

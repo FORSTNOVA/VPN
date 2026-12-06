@@ -433,6 +433,7 @@ impl RuntimeState {
         if migrate {
             migrate_game_groups(home, &mut persisted)?;
         }
+        let cleaned = sanitize_chain_references(&mut persisted);
         let mut state = Self {
             china: super::china::China::load(home),
             home: home.to_path_buf(),
@@ -455,7 +456,7 @@ impl RuntimeState {
             traffic: super::traffic::Monitor::open(home)?,
             traffic_snapshot: json!({"available":false,"reason":"未连接"}),
         };
-        if migrate { state.save()?; }
+        if migrate || cleaned { state.save()?; }
         Ok(state)
     }
 
@@ -616,6 +617,26 @@ impl RuntimeState {
             "rustEngineActive": self.tun_handle.is_some()
         })
     }
+}
+
+pub fn sanitize_chain_references(persisted: &mut PersistedState) -> bool {
+    let mut changed = false;
+    if !persisted.active_chain_id.is_empty()
+        && !persisted.chains.iter().any(|c| c.id == persisted.active_chain_id)
+    {
+        persisted.active_chain_id.clear();
+        changed = true;
+    }
+    for group in &mut persisted.app_groups {
+        if group.enabled
+            && group.target_type == "chain"
+            && !persisted.chains.iter().any(|c| c.id == group.target_chain_id)
+        {
+            group.enabled = false;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn valid_app_group_text(s: &str) -> bool {
