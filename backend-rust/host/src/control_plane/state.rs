@@ -422,6 +422,11 @@ impl RuntimeState {
         if !path.exists() || persisted.subscriptions.is_empty() {
             migrate_legacy_go_state(home, &*bridge, &mut persisted);
         }
+        for (i, node) in persisted.merged_proxies.iter().enumerate() {
+            if !node["name"].is_string() {
+                return Err(format!("已保存的订阅节点 mergedProxies[{i}] 缺少字符串名称"));
+            }
+        }
         if cfg!(target_os = "android")
             && (persisted.connection_mode == "system-proxy"
                 || persisted.connection_mode.trim().is_empty())
@@ -521,20 +526,20 @@ impl RuntimeState {
     }
 
     pub fn all_proxy_values(&self) -> Vec<Value> {
+        let mut seen = HashSet::new();
         let mut out = self.persisted.merged_proxies.clone();
         for node in &mut out {
-            if let Some(selection) = node["name"].as_str().and_then(|name| self.persisted.warp_selections.get(name)) {
+            let name = node["name"].as_str().expect("validated subscription node name");
+            let unique = super::subs::unique_node_name(&mut seen, name, "");
+            if let Some(selection) = self.persisted.warp_selections.get(name) {
                 selection.apply(node);
             }
+            node["name"] = Value::String(unique);
         }
-        let mut seen: HashSet<String> = out
-            .iter()
-            .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned))
-            .collect();
-        for m in &self.persisted.manual_nodes {
-            if seen.insert(m.name.clone()) && m.proxy.is_object() {
-                out.push(m.proxy.clone());
-            }
+        for m in self.persisted.manual_nodes.iter().filter(|m| m.proxy.is_object()) {
+            let mut node = m.proxy.clone();
+            node["name"] = json!(super::subs::unique_node_name(&mut seen, &m.name, ""));
+            out.push(node);
         }
         out
     }

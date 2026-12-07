@@ -19,7 +19,8 @@ import android.os.ParcelFileDescriptor;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.util.List;
+import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * The tunnel, and the foreground service that keeps it.
@@ -66,6 +67,9 @@ public class SmartVpnService extends VpnService {
     }
 
     private static Listener pending;
+    // Service lifecycle and method-channel requests both run on the main thread.
+    private static SmartVpnService running;
+    private CompletableFuture<Void> pendingStop;
     volatile boolean systemStarted;
 
     static void setListener(Listener listener) {
@@ -81,6 +85,7 @@ public class SmartVpnService extends VpnService {
     public void onCreate() {
         super.onCreate();
         CoreBridge.attachService(this);
+        running = this;
         createChannel();
     }
 
@@ -88,9 +93,9 @@ public class SmartVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            closeTunnel();
-            answer(false, "已断开");
-            stopSelf();
+            IOException failure = closeTunnel();
+            stopSelfResult(startId);
+            answerStop(failure);
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) systemStarted = true;
@@ -359,24 +364,39 @@ public class SmartVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
-        closeTunnel();
+        if (running == this) running = null;
+        IOException failure = closeTunnel();
         CoreBridge.detachService(this);
-        answer(false, "已断开");
         super.onDestroy();
+        answerStop(failure);
     }
 
-    private void closeTunnel() {
+    private IOException closeTunnel() {
         unwatchNetworks();
+        IOException failure = null;
         if (tunnel != null) {
             android.util.Log.i("SmartVPN", "closing tunnel, descriptor " + tunnelFd);
-            CoreBridge.setTunnel(false, 0, "{}");
-            try {
-                tunnel.close();
-            } catch (Exception error) {
-                android.util.Log.w("SmartVPN", "could not close the tunnel: " + error);
+            try (ParcelFileDescriptor descriptor = tunnel) {
+                String refusal = CoreBridge.setTunnel(false, 0, "{}");
+                if (refusal != null && !refusal.isEmpty()) {
+                    throw new IOException(readError(refusal));
+                }
+            } catch (IOException error) {
+                failure = error;
+                android.util.Log.e("SmartVPN", "could not close the tunnel", error);
             }
             tunnel = null;
             tunnelFd = 0;
+        }
+        return failure;
+    }
+
+    private void answerStop(IOException failure) {
+        CompletableFuture<Void> stopped = pendingStop;
+        pendingStop = null;
+        if (stopped != null) {
+            if (failure == null) stopped.complete(null);
+            else stopped.completeExceptionally(failure);
         }
     }
 
@@ -452,7 +472,16 @@ public class SmartVpnService extends VpnService {
         }
     }
 
-    static void stop(Context context) {
-        context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
+    static CompletableFuture<Void> stop(Context context, Runnable onStopped) {
+        SmartVpnService current = running;
+        if (current == null || current.tunnel == null) {
+            onStopped.run();
+            return CompletableFuture.completedFuture(null);
+        }
+        if (current.pendingStop == null) {
+            context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
+            current.pendingStop = new CompletableFuture<>();
+        }
+        return current.pendingStop.thenRun(onStopped);
     }
 }

@@ -3,7 +3,7 @@ mod chain_plan;
 pub(super) use chain_plan::ProbePath;
 use super::state::{PersistedState, RuntimeState, TunnelReport};
 use serde_json::{json, Value};
-use std::ffi::CString;
+use std::collections::HashSet;
 
 pub fn build_engine_yaml(persisted: &PersistedState, proxies: &[Value]) -> Result<String, String> {
     engine_yaml(persisted, proxies, &[])
@@ -32,6 +32,14 @@ fn engine_yaml(
 ) -> Result<String, String> {
     let mut active_proxies: Vec<Value> = proxies.to_vec();
     let mut main_target = persisted.selected_node.clone();
+    let known: HashSet<_> = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    let require_node = |name: &str| {
+        if known.contains(name) {
+            Ok(())
+        } else {
+            Err(format!("指定的节点「{name}」不存在，请在更新订阅后重新选择"))
+        }
+    };
 
     let mut policy_groups = Vec::new();
     let mut chain_exits = std::collections::HashMap::new();
@@ -47,6 +55,9 @@ fn engine_yaml(
             .ok_or_else(|| format!("找不到代理链 {id}"))?;
         if !(2..=8).contains(&chain.hops.len()) {
             return Err(format!("代理链「{}」需要 2 至 8 跳", chain.name));
+        }
+        for node in chain.hops.iter().chain(chain.backups.values().flatten()) {
+            require_node(node).map_err(|e| format!("代理链「{}」{e}", chain.name))?;
         }
         let mut catalog = proxies.to_vec();
         chain_plan::apply_sessions(&mut catalog, &chain.sessions, true).map_err(|e| e.to_string())?;
@@ -78,9 +89,11 @@ fn engine_yaml(
             .to_owned();
     }
 
-    let known = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
     let mut route_groups = Vec::new();
     for (i, site) in persisted.site_routes.iter().enumerate().filter(|(_, s)| !s.target_nodes.is_empty()) {
+        for node in &site.target_nodes {
+            require_node(node).map_err(|e| format!("网站规则「{}」{e}", site.clash_rule(i)))?;
+        }
         route_groups.push(super::site_routes::policy_group(&site.target(i), &site.target_nodes, &known, true)?);
     }
     let mut rules: Vec<String> = persisted.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)).collect();
@@ -88,8 +101,14 @@ fn engine_yaml(
         let target = match g.target_type.as_str() {
             "direct" => "DIRECT".to_owned(),
             "reject" => "REJECT".to_owned(),
-            "node" if !g.target_node.trim().is_empty() => g.target_node.clone(),
+            "node" => {
+                require_node(&g.target_node).map_err(|e| format!("应用分组「{}」{e}", g.name))?;
+                g.target_node.clone()
+            }
             "policy" => {
+                for node in &g.target_nodes {
+                    require_node(node).map_err(|e| format!("应用分组「{}」{e}", g.name))?;
+                }
                 let name = format!("SmartVPN-AppPolicy-{}", route_groups.len());
                 route_groups.push(super::site_routes::policy_group(&name, &g.target_nodes, &known, true)?);
                 name
@@ -187,15 +206,13 @@ pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
         }
     }
     let yaml = engine_yaml(&profile, &proxies, ranges)?;
-    let c_yaml = CString::new(yaml).map_err(|_| "invalid YAML NUL byte".to_owned())?;
+    if yaml.as_bytes().contains(&0) {
+        return Err("invalid YAML NUL byte".to_owned());
+    }
     let protect = state.bridge.protect_hook();
     let resolve = state.bridge.resolve_hook();
-    let handle = unsafe {
-        smartvpn_engine::ffi::smartvpn_engine_tun_start_v1(fd, c_yaml.as_ptr(), protect, resolve)
-    };
-    if handle <= 0 {
-        return Err(format!("pure-Rust TUN engine start failed (code {handle})"));
-    }
+    let handle = unsafe { smartvpn_engine::ffi::start_tun_v1(fd, &yaml, protect, resolve) }
+        .map_err(|err| format!("pure-Rust TUN engine start failed: {err}"))?;
     state.probe_nodes = proxies;
     state.probe_chain = state.active_chain().cloned();
     state.tun_handle = Some(handle);
@@ -268,6 +285,120 @@ pub fn tun_status_json(state: &RuntimeState) -> Value {
 mod tests {
     use super::*;
     use crate::control_plane::state::ProxyChain;
+
+    fn socks_node(name: &str) -> Value {
+        json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080})
+    }
+
+    #[test]
+    fn subscription_and_saved_node_names_build_a_valid_router() {
+        use crate::control_plane::{state::{ManualNode, NoopBridge, SavedSubscription}, subs};
+        let subscription = |label: &str, names: &[&str]| SavedSubscription {
+            label: label.into(),
+            enabled: true,
+            raw_proxies: names.iter().map(|name| socks_node(name)).collect(),
+            ..Default::default()
+        };
+        let merged = subs::merge_enabled_subscriptions(&[
+            subscription("feed", &["A", "A (feed) (2)", "DIRECT"]),
+            subscription("feed", &["A"]),
+            subscription("feed", &["A", "REJECT", "SmartVPN"]),
+            subscription("", &["A"]),
+            subscription("  ", &["A", "", " ", "GLOBAL"]),
+        ]);
+        let names = |nodes: &[Value]| nodes.iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&merged), ["A", "A (feed) (2)", "DIRECT (feed)", "A (feed)",
+            "A (feed) (3)", "REJECT (feed)", "SmartVPN (feed)", "A (2)", "A (3)", "(2)", "(3)", "GLOBAL (2)"]);
+        let dir = std::env::temp_dir().join(format!("smartvpn-node-names-{}", rand::random::<u64>()));
+        let mut state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        state.persisted.merged_proxies = merged.clone();
+        assert_eq!(state.all_proxy_values(), merged);
+        let yaml = build_engine_yaml(&state.persisted, &merged).unwrap();
+        smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
+
+        state.persisted.merged_proxies = ["A", "A", "DIRECT", "REJECT", "SmartVPN", ""]
+            .iter().map(|name| socks_node(name)).collect();
+        state.persisted.manual_nodes = ["A", "DIRECT"].iter().map(|&name| ManualNode {
+            name: name.into(), proxy: socks_node(name), ..Default::default()
+        }).collect();
+        state.save().unwrap();
+        drop(state);
+        let state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        let nodes = state.all_proxy_values();
+        assert_eq!(names(&nodes), ["A", "A (2)", "DIRECT (2)", "REJECT (2)", "SmartVPN (2)",
+            "(2)", "A (3)", "DIRECT (3)"]);
+        let yaml = build_engine_yaml(&state.persisted, &nodes).unwrap();
+        smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_app_and_site_targets_fail_before_yaml_is_emitted() {
+        let proxies = [socks_node("A"), socks_node("B")];
+        let mut state = PersistedState::default();
+        state.chains = serde_json::from_value(json!([{
+            "id":"c","name":"主链","hops":["A","B"],"backups":{"B":["已删除"]}
+        }])).unwrap();
+        for kind in ["node", "policy", "chain"] {
+            state.app_groups = serde_json::from_value(json!([{
+                "id":"g","name":"游戏","apps":["com.example.game"],"enabled":true,
+                "targetType":kind,"targetNode":"已删除","targetNodes":["A","已删除"],"targetChainId":"c"
+            }])).unwrap();
+            let err = build_engine_yaml(&state, &proxies).unwrap_err();
+            assert!(err.contains("应用分组「游戏」") && err.contains("节点「已删除」不存在"), "{err}");
+            state.app_groups[0].enabled = false;
+            assert!(build_engine_yaml(&state, &proxies).is_ok());
+        }
+        state.site_routes = serde_json::from_value(json!([{
+            "host":"example.org","action":"policy","includeSubdomains":false,"targetNodes":["A","已删除"]
+        }])).unwrap();
+        let err = build_engine_yaml(&state, &proxies).unwrap_err();
+        assert!(err.contains("example.org") && err.contains("节点「已删除」不存在"), "{err}");
+    }
+
+    #[test]
+    fn rust_tun_start_reports_the_cause() {
+        let invalid = "mixed-port: 0\nproxy-groups: [{name: DIRECT, type: select, proxies: [DIRECT]}]\nrules: []";
+        assert!(matches!(smartvpn_engine::config_bridge::build_router_from_clash_yaml(invalid, None),
+            Err(e) if e.to_string() == "invalid or duplicate outbound name DIRECT"));
+        #[cfg(unix)]
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        #[cfg(unix)]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        #[cfg(not(unix))]
+        let fd = -1;
+        let error = unsafe { smartvpn_engine::ffi::start_tun_v1(fd, invalid, None, None) }.unwrap_err();
+        #[cfg(unix)]
+        assert_eq!(error, "invalid or duplicate outbound name DIRECT");
+        #[cfg(not(unix))]
+        assert_eq!(error, "TUN stack is only supported on Unix");
+    }
+
+    #[test]
+    fn host_preserves_native_tun_start_failure() {
+        use crate::control_plane::state::NoopBridge;
+        let dir = std::env::temp_dir().join(format!("smartvpn-start-error-{}", rand::random::<u64>()));
+        let mut state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        let mut node = socks_node("fixture");
+        node["smartvpn-session"] = json!("invalid-mode");
+        state.persisted.merged_proxies.push(node);
+        #[cfg(unix)]
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        #[cfg(unix)]
+        { state.tun_fd = Some(std::os::fd::AsRawFd::as_raw_fd(&file)); }
+        #[cfg(not(unix))]
+        { state.tun_fd = Some(0); }
+        let cause = if cfg!(unix) {
+            "unsupported session mode invalid-mode for fixture"
+        } else {
+            "TUN stack is only supported on Unix"
+        };
+        assert_eq!(start_tun(&mut state).unwrap_err(), format!("pure-Rust TUN engine start failed: {cause}"));
+        assert!(!state.connected && state.tun_handle.is_none());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn platform_probe_does_not_bypass_failed_entry() -> anyhow::Result<()> {

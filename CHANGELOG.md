@@ -1,5 +1,12 @@
 # 更新记录
 
+## v0.5.4-dev.39 · Windows x64 / Android ARM64
+
+- Android 纯 Rust TUN 引擎启动失败时显示具体错误，便于定位原先仅显示 `code -2` 的故障。
+- Windows 和 Android 在更新订阅时为重名节点和使用保留名（`DIRECT`、`REJECT`、`SmartVPN`、`GLOBAL`）的节点分配唯一名称，避免名称冲突导致内核配置构建失败。
+- 两端在生成配置时检查应用分组指定的单个节点。若节点已随订阅更新失效，中文提示会指出分组名和节点名，并提示重新选择。
+- Android 断开后快速重连时会等待 `closeTunnel()` 完成，并隔离停止与连接回调，避免旧连接的关闭操作影响新隧道。
+
 ## v0.5.4-dev.38 · Windows x64 / Android ARM64
 
 - 优化 TUN 模式高负载下的 DNS 响应稳定性：`backend-rust/engine/src/tun/stack.rs` 为 UDP 53（DNS）应答拆分独立高优先级通道（容量 256）并在每次主循环及普通数据包发送前有界排空，消除大流量上传时 TCP 拥塞拖慢 DNS 应答导致的超时抖动。

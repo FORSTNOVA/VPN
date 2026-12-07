@@ -529,7 +529,7 @@ impl Profile {
                     let node = app_group.target_node.as_deref().unwrap();
                     ensure!(
                         node_names.contains(node),
-                        "app group {}: unknown target node {node}",
+                        "应用分组「{}」指定的节点「{node}」不存在，请在更新订阅后重新选择",
                         app_group.name
                     );
                     let name = loop {
@@ -774,11 +774,10 @@ mod tests {
         }
         input["appGroups"][0]["targetNode"] = json!("deleted node");
         let profile: Profile = serde_json::from_value(input).unwrap();
-        assert!(profile
-            .generate("secret")
-            .unwrap_err()
-            .to_string()
-            .contains("deleted node"));
+        assert_eq!(
+            profile.generate_for("secret", false).unwrap_err().to_string(),
+            "应用分组「Google」指定的节点「deleted node」不存在，请在更新订阅后重新选择"
+        );
     }
     #[test]
     fn generates_clash_schema() {
