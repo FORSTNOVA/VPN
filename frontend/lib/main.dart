@@ -1280,7 +1280,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     if (_kernelRunning)
                       Padding(
                           padding: const EdgeInsets.symmetric(vertical: 8),
-                          child: Text(Platform.isWindows ? '修改正在使用的链路会自动重新连接，已有连接可能短暂中断。' : '断开连接后可切换代理链')),
+                          child: Text(Platform.isWindows ? '切换主代理链或单节点将即时热切生效，现有连接不中断；修改被应用分组使用的链路会自动重连。' : '断开连接后可切换代理链')),
                     for (final entry in _chains.entries)
                       Card(
                           child: Padding(

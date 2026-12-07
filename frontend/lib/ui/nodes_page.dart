@@ -684,7 +684,7 @@ extension _NodesPage on _HomePageState {
         : null;
 
     return _AkHoverRow(
-      onTap: _busy || (_chainEnabled && _kernelRunning)
+      onTap: _busy || (_chainEnabled && _kernelRunning && !Platform.isWindows)
           ? null
           : () => unawaited(_selectNode(node.name)),
       selected: selected || active,
