@@ -179,10 +179,15 @@ pub fn set_windows_egress(index: u32) {
 }
 
 #[cfg(windows)]
+pub fn clear_windows_bypass_routes() {
+    crate::windows_routes::clear_host_bypass_routes();
+}
+
+#[cfg(windows)]
 fn windows_egress_for(peer: std::net::IpAddr) -> io::Result<u32> {
     let owned = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire);
     match peer {
-        std::net::IpAddr::V4(ip) if owned == 0 => crate::windows_routes::underlay_if_tunneled(ip),
+        std::net::IpAddr::V4(ip) if owned == 0 => crate::windows_routes::prepare_egress_for(ip),
         _ => Ok(owned),
     }
 }
@@ -204,12 +209,13 @@ pub(crate) async fn resolve_endpoint((host, port): (&str, u16)) -> io::Result<st
         return Ok(vec![SocketAddr::new(ip, port)].into_iter());
     }
     #[cfg(windows)]
-    let protected = match windows_egress_for(Ipv4Addr::new(223, 5, 5, 5).into()) {
-        Ok(index) => index != 0,
-        // On an IPv6-only network SmartVPN's IPv4 split routes cannot capture DNS.
-        Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable => false,
-        Err(e) => return Err(e),
-    };
+    let protected = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire) != 0
+        || match crate::windows_routes::tun_captures_default_ipv4() {
+            Ok(captured) => captured,
+            // On an IPv6-only network SmartVPN's IPv4 split routes cannot capture DNS.
+            Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable => false,
+            Err(e) => return Err(e),
+        };
     #[cfg(target_os = "android")]
     let protected = PROTECT.read().unwrap().is_some();
     #[cfg(any(windows, target_os = "android"))]

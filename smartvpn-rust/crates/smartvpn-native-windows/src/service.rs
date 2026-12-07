@@ -65,7 +65,7 @@ struct Kernel {
     state: Arc<Control>,
     controller: Controller,
     mixed: u16,
-    rt: Tokio,
+    rt: Option<Tokio>,
     worker: tokio::task::JoinHandle<io::Result<()>>,
     server: Arc<tiny_http::Server>,
     control: Option<thread::JoinHandle<Result<()>>>,
@@ -81,8 +81,12 @@ impl Drop for Kernel {
             }
         }
         self.worker.abort();
-        let _cancelled = self.rt.block_on(&mut self.worker);
+        let rt = self.rt.take().expect("Kernel owns its runtime until drop");
+        let _cancelled = rt.block_on(&mut self.worker);
+        // Detached connection tasks can still dial after the listener is aborted.
+        drop(rt);
         smartvpn_engine::dialer::set_windows_egress(0);
+        smartvpn_engine::dialer::clear_windows_bypass_routes();
     }
 }
 struct Windows {
@@ -412,7 +416,7 @@ impl TunnelDataPlane for Windows {
         let router = main.as_ref().map_or(&kernel.state.router, |m| &m.router);
         let active = kernel.state.selection.active.read().unwrap();
         let path = router.warp_underlay(&active, existing)?;
-        Ok(smartvpn_engine::warp::LivePath { runtime: kernel.rt.handle().clone(), path })
+        Ok(smartvpn_engine::warp::LivePath { runtime: kernel.state.rt.clone(), path })
     }
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()> {
         ensure!(self.kernel.is_none(), "already connected");
@@ -576,7 +580,7 @@ impl TunnelDataPlane for Windows {
             state,
             controller: Controller { port, secret },
             mixed,
-            rt,
+            rt: Some(rt),
             worker,
             server,
             control: Some(control),
