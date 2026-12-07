@@ -4,7 +4,12 @@ part of '../main.dart';
 /// Answers at a glance: connection state, route flow, real-time telemetry,
 /// and core proxy/routing mode controls.
 extension _ConnectPage on _HomePageState {
+  bool get _androidOverview => defaultTargetPlatform == TargetPlatform.android;
+  bool get _windowsOverview => defaultTargetPlatform == TargetPlatform.windows;
+  bool get _supportsLanProxy => _windowsOverview || _androidOverview;
+
   Future<void> _editSocksPort() async {
+    final minPort = _androidOverview ? 1024 : 1;
     final form = GlobalKey<FormState>();
     var input = _socksPort == 0 ? '' : '$_socksPort';
     final port = await showDialog<int>(
@@ -12,12 +17,12 @@ extension _ConnectPage on _HomePageState {
       builder: (dialog) {
         void save() {
           if (form.currentState!.validate()) {
-            Navigator.pop(dialog, int.tryParse(input.trim()) ?? 0);
+            Navigator.pop(dialog, input.trim().isEmpty ? 0 : int.parse(input.trim(), radix: 10));
           }
         }
 
         return AlertDialog(
-          title: const Text('SOCKS5 代理端口'),
+          title: const Text('代理端口（HTTP / SOCKS5）'),
           content: Form(
             key: form,
             child: TextFormField(
@@ -34,7 +39,7 @@ extension _ConnectPage on _HomePageState {
                 final text = (value ?? '').trim();
                 if (text.isEmpty) return null;
                 final n = int.tryParse(text, radix: 10);
-                return n == null || n < 1 || n > 65535 ? '请输入 1–65535' : null;
+                return n == null || n < minPort || n > 65535 ? '请输入 $minPort–65535' : null;
               },
             ),
           ),
@@ -243,24 +248,13 @@ extension _ConnectPage on _HomePageState {
                   onChanged: (enabled) => unawaited(_startupSetting(enabled)),
                   openVpnSettings: () => unawaited(_startupSetting()),
                 ),
-              if (Platform.isAndroid)
+              if (_supportsLanProxy) _proxyPortTile(),
+              if (_androidOverview)
                 const Text(
                   '连接由系统的 VPN 服务承载：授权之后，全部应用的流量都会经过 SmartVPN。',
                   style: Tokens.small,
                 )
               else ...[
-                if (Platform.isWindows)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('SOCKS5 代理端口'),
-                    subtitle: Text(_connected
-                        ? '127.0.0.1:$_mixedPort · 断开后可修改'
-                        : (_socksPort == 0
-                            ? '自动分配'
-                            : '127.0.0.1:$_socksPort · 固定')),
-                    trailing: const Icon(Icons.edit_outlined),
-                    onTap: _busy || _connected ? null : _editSocksPort,
-                  ),
                 Text(
                   tunMode
                       ? 'TUN 由内核创建虚拟网卡接管系统默认路由，不遵循系统代理的命令行及后台程序也会进入隧道。'
@@ -294,6 +288,51 @@ extension _ConnectPage on _HomePageState {
           ),
         ),
     ]);
+  }
+
+  Widget _proxyPortTile() {
+    final String portLabel;
+    if (_connected) {
+      portLabel = '$_proxyBindHost:$_mixedPort · 断开后可修改';
+    } else if (_socksPort == 0) {
+      portLabel = _allowLan ? '自动分配（允许局域网 · 建议固定端口方便热点设备连接）' : '自动分配';
+    } else {
+      portLabel = '$_proxyBindHost:$_socksPort · 固定${_allowLan ? '（允许局域网）' : ''}';
+    }
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: const Text('代理端口（HTTP / SOCKS5）'),
+      subtitle: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(portLabel),
+          if (_connected && _allowLan) ...[
+            Text(_lanAddresses.isEmpty
+                ? '当前没有可供设备连接的局域网 IPv4 地址'
+                : '手机或热点设备可使用以下代理地址'),
+            for (final ip in _lanAddresses)
+              TextButton.icon(
+                icon: const Icon(Icons.copy_outlined, size: 16),
+                label: Text('$ip:$_mixedPort'),
+                onPressed: () async {
+                  final endpoint = '$ip:$_mixedPort';
+                  await Clipboard.setData(ClipboardData(text: endpoint));
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('已复制代理地址 $endpoint')),
+                    );
+                  }
+                },
+              ),
+            if (_windowsOverview && !_elevated)
+              const Text('非管理员模式如热点设备无法连接，请在 Windows 防火墙放行该端口或切换管理员模式'),
+          ],
+        ],
+      ),
+      trailing: _connected ? null : const Icon(Icons.edit_outlined),
+      onTap: _busy || _connected ? null : _editSocksPort,
+    );
   }
 
   Widget _quickControls(bool tunMode) {
@@ -331,7 +370,16 @@ extension _ConnectPage on _HomePageState {
           const SizedBox(height: 8),
         ],
         Wrap(spacing: 8, runSpacing: 4, children: [
-          if (tunMode || Platform.isAndroid) ...[
+          if (_supportsLanProxy)
+            FilterChip(
+              label: const Text('允许局域网'),
+              tooltip: '允许局域网和热点设备通过本机代理端口（HTTP / SOCKS5）上网。',
+              selected: _allowLan,
+              onSelected: editable
+                  ? (v) => _setConnectionMode(_connectionMode, allowLan: v)
+                  : null,
+            ),
+          if (tunMode || _androidOverview) ...[
             FilterChip(
               label: const Text('国内加速'),
               tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',

@@ -17,7 +17,7 @@ use smartvpn_runtime::{
 use std::{
     collections::HashMap,
     io::{self, Write},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{atomic::Ordering, Arc, Mutex, RwLock},
     thread,
@@ -70,6 +70,7 @@ struct Kernel {
     server: Arc<tiny_http::Server>,
     control: Option<thread::JoinHandle<Result<()>>>,
     _guard: Option<dns_guard::DnsGuard>,
+    _lan_firewall: Option<LanFirewallGuard>,
 }
 impl Drop for Kernel {
     fn drop(&mut self) {
@@ -161,6 +162,44 @@ fn ps(script: &str) -> Result<String> {
     );
     Ok(String::from_utf8(out.stdout)?.trim().into())
 }
+fn mixed_bind_addr(allow_lan: bool, port: u16) -> SocketAddr {
+    let ip = if allow_lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    (ip, port).into()
+}
+
+const LAN_RULE: &str = "SmartVPN-LAN-Proxy";
+
+fn remove_lan_rule_script() -> String {
+    format!("Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -eq '{LAN_RULE}' | Remove-NetFirewallRule")
+}
+
+fn install_lan_rule_script(program: &str, port: u16) -> String {
+    // A literal here-string preserves apostrophes, dollar signs and backticks in the path.
+    format!(
+        "$program = @'\n{program}\n'@\n{}\nNew-NetFirewallRule -PolicyStore PersistentStore -Name '{LAN_RULE}' -DisplayName '{LAN_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -Program $program -Profile Any | Out-Null",
+        remove_lan_rule_script()
+    )
+}
+
+struct LanFirewallGuard;
+
+impl LanFirewallGuard {
+    fn install(port: u16) -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        let program = exe.to_str().context("invalid Unicode in executable path")?;
+        ps(&install_lan_rule_script(program, port)).context("install SmartVPN LAN firewall rule")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for LanFirewallGuard {
+    fn drop(&mut self) {
+        if let Err(err) = ps(&remove_lan_rule_script()) {
+            eprintln!("remove SmartVPN LAN firewall rule: {err:#}");
+        }
+    }
+}
+
 fn probe_router(nodes: &[Value]) -> Result<Arc<Router>> {
     let cfg = probe_config(nodes, 0, "127.0.0.1:0".parse()?, "");
     Ok(build_router_from_clash_yaml(&cfg.to_string(), None)?.router)
@@ -423,7 +462,7 @@ impl TunnelDataPlane for Windows {
         let rt = runtime()?;
         let mixed = req.config.mixed_port.get();
         let listener = rt.block_on(MixedServer::bind(
-            (Ipv4Addr::LOCALHOST, mixed).into(),
+            mixed_bind_addr(req.config.allow_lan, mixed),
             router.clone(),
         ))?;
         let port = req.config.controller_port.get();
@@ -431,6 +470,15 @@ impl TunnelDataPlane for Windows {
             tiny_http::Server::http((Ipv4Addr::LOCALHOST, port))
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         );
+        let session_id = smartvpn_runtime::token()?;
+        let egress = match std::env::var("SMARTVPN_WINDOWS_EGRESS_INDEX") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<u32>()
+                .with_context(|| format!("invalid SMARTVPN_WINDOWS_EGRESS_INDEX: {raw}"))?,
+            Err(std::env::VarError::NotPresent) => 0,
+            Err(e) => return Err(e).context("reading SMARTVPN_WINDOWS_EGRESS_INDEX"),
+        };
         let mut guard = None;
         let device = if req.config.tun {
             let expected = std::env::current_exe()?
@@ -445,31 +493,41 @@ impl TunnelDataPlane for Windows {
             );
             let dev = WintunDevice::create("SmartVPN")?;
             let setup = ps(include_str!("tun.ps1"))?;
-            let (uplink, tunnel) = setup.split_once(',').context("invalid Windows interface indices")?;
-            let physical = uplink.parse::<u32>()?;
-            let index = tunnel.parse()?;
-            if req.config.prevent_dns_leaks {
-                guard = Some(dns_guard::DnsGuard::install(index)?);
-            }
-            smartvpn_engine::dialer::set_windows_egress(physical);
+            let (uplink, tunnel) = setup
+                .split_once(',')
+                .context("invalid Windows interface indices")?;
+            let physical = uplink.parse::<u32>().context("invalid uplink index from tun.ps1")?;
+            let index = tunnel.parse::<u32>().context("invalid TUN index from tun.ps1")?;
+            ensure!(
+                physical != 0 && index != 0 && physical != index,
+                "invalid Windows TUN setup: uplink index {physical}, SmartVPN index {index}"
+            );
+            ensure!(
+                egress != index,
+                "SMARTVPN_WINDOWS_EGRESS_INDEX points to SmartVPN ({index})"
+            );
+            guard = Some(if req.config.prevent_dns_leaks {
+                dns_guard::DnsGuard::install(index)?
+            } else {
+                dns_guard::DnsGuard::install_nrpt_only()?
+            });
             Some(dev)
         } else {
-            if let Ok(raw) = std::env::var("SMARTVPN_WINDOWS_EGRESS_INDEX") {
-                let physical = raw
-                    .trim()
-                    .parse::<u32>()
-                    .with_context(|| format!("invalid SMARTVPN_WINDOWS_EGRESS_INDEX: {raw}"))?;
-                smartvpn_engine::dialer::set_windows_egress(physical);
-            }
             None
         };
+        let lan_firewall = if req.config.allow_lan && smartvpn_runtime::windows_is_elevated() {
+            Some(LanFirewallGuard::install(mixed)?)
+        } else {
+            None
+        };
+        smartvpn_engine::dialer::set_windows_egress(egress);
         let traffic_router = router.clone();
         let worker=rt.spawn(async move{
         if let Some(dev)=device{tokio::select!{r=listener.serve()=>r,r=TunStack::new(traffic_router,None).run(dev)=>r}}
         else{listener.serve().await}
     });
         let ctl = Arc::new(Control {
-            session_id: smartvpn_runtime::token()?,
+            session_id,
             retired_bytes: Mutex::default(),
             cfg,
             main: RwLock::new(None),
@@ -523,6 +581,7 @@ impl TunnelDataPlane for Windows {
             server,
             control: Some(control),
             _guard: guard,
+            _lan_firewall: lan_firewall,
         });
         Ok(())
     }
@@ -611,6 +670,37 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_listener_exposes_only_the_selected_ipv4_scope() {
+        assert_eq!(mixed_bind_addr(false, 7890), SocketAddr::from(([127, 0, 0, 1], 7890)));
+        assert_eq!(mixed_bind_addr(true, 7890), SocketAddr::from(([0, 0, 0, 0], 7890)));
+    }
+
+    #[test]
+    fn firewall_script_replaces_the_named_rule_and_quotes_the_program_literally() -> Result<()> {
+        let program = r"C:\Smart VPN\O'Brien’s $test`dir\proxy.exe";
+        let mock = r#"
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            function Get-NetFirewallRule($PolicyStore) {
+                [pscustomobject]@{ Name = 'Other' }
+                [pscustomobject]@{ Name = 'SmartVPN-LAN-Proxy' }
+            }
+            function Remove-NetFirewallRule { process { 'remove ' + $_.Name } }
+            function New-NetFirewallRule($PolicyStore,$Name,$DisplayName,$Direction,$Action,$Protocol,$LocalPort,$Program,$Profile) {
+                $script:created = @($PolicyStore,$Name,$DisplayName,$Direction,$Action,$Protocol,$LocalPort,$Program,$Profile) -join '|'
+            }
+        "#;
+        let install = install_lan_rule_script(program, 17890);
+        let output = ps(&format!("{mock}\n{install}\n$created\n{}", remove_lan_rule_script()))?;
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines, [
+            "remove SmartVPN-LAN-Proxy",
+            &format!("PersistentStore|SmartVPN-LAN-Proxy|SmartVPN-LAN-Proxy|Inbound|Allow|TCP|17890|{program}|Any"),
+            "remove SmartVPN-LAN-Proxy",
+        ]);
+        Ok(())
+    }
 
     #[test]
     fn swaps_live_selector_and_controller_view_together() -> Result<()> {

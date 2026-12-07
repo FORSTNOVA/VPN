@@ -15,7 +15,7 @@ pub struct Store {
     pub sample: Option<(Instant, u64, u64)>,
 }
 fn defaults() -> Value {
-    json!({"subscriptionUrl":"","connectionMode":if cfg!(target_os="android"){"vpn"}else{"system-proxy"},"domesticWeb":false,"webRTCProtection":false,"dnsProtection":false,"importPolicy":false,"siteRoutes":[],"appGroups":[],"socksPort":0,"mihomoPath":"","wintunPath":""})
+    json!({"subscriptionUrl":"","connectionMode":if cfg!(target_os="android"){"vpn"}else{"system-proxy"},"allowLan":false,"domesticWeb":false,"webRTCProtection":false,"dnsProtection":false,"importPolicy":false,"siteRoutes":[],"appGroups":[],"socksPort":0,"mihomoPath":"","wintunPath":""})
 }
 pub(crate) fn existing_connection(dir: &Path, flags: rusqlite::OpenFlags) -> Result<Connection> {
     let db = Connection::open_with_flags(dir.join("smartvpn.db"), flags)?;
@@ -686,6 +686,20 @@ mod tests {
             );
         }
         assert_eq!(store.settings().unwrap(), saved);
+    }
+    #[test]
+    fn allow_lan_persists_only_boolean_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        assert_eq!(store.settings()?["allowLan"], false);
+        store.update(&json!({"allowLan":true}))?;
+        drop(store);
+        let mut store = Store::open(dir.path())?;
+        for invalid in [json!("true"), json!(1)] {
+            assert!(store.update(&json!({"allowLan":invalid})).is_err());
+        }
+        assert_eq!(store.settings()?["allowLan"], true);
+        Ok(())
     }
     #[test]
     fn invalid_settings_patch_is_atomic() {

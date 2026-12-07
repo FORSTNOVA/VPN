@@ -254,7 +254,7 @@ impl ControlPlane {
     pub async fn shutdown(&self) {
         {
             let mut st = self.state.lock().await;
-            if let Err(e) = tunnel::stop_tun(&mut st) {
+            if let Err(e) = tunnel::stop_tun(&mut st).await {
                 eprintln!("shutdown: {e}");
             }
             let _ = st.save();
@@ -271,7 +271,7 @@ impl ControlPlane {
         info_json: &str,
     ) -> Result<(), String> {
         let mut st = self.state.lock().await;
-        tunnel::apply_tunnel_report(&mut st, authorized, fd, info_json)
+        tunnel::apply_tunnel_report(&mut st, authorized, fd, info_json).await
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -302,14 +302,14 @@ impl ControlPlane {
             (Method::POST, "/api/connect") => self.handle_connect().await,
             (Method::POST, "/api/disconnect") => {
                 let mut st = self.state.lock().await;
-                if let Err(e) = tunnel::stop_tun(&mut st) {
+                if let Err(e) = tunnel::stop_tun(&mut st).await {
                     return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 json_resp(StatusCode::OK, json!({"ok": true}))
             }
             (Method::POST, "/api/shutdown") => {
                 let mut st = self.state.lock().await;
-                if let Err(e) = tunnel::stop_tun(&mut st) {
+                if let Err(e) = tunnel::stop_tun(&mut st).await {
                     return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 let _ = st.save();
@@ -605,6 +605,23 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
+        let mut allow_lan = st.persisted.allow_lan;
+        if let Some(value) = obj.get("allowLan") {
+            let Some(enabled) = value.as_bool() else {
+                return text_resp(StatusCode::BAD_REQUEST, "allowLan must be boolean");
+            };
+            allow_lan = enabled;
+        }
+        let mut socks_port = st.persisted.socks_port;
+        if let Some(value) = obj.get("socksPort") {
+            let Some(port @ (0 | 1024..=65535)) = value.as_u64() else {
+                return text_resp(StatusCode::BAD_REQUEST, "socksPort must be 0 or an integer from 1024 to 65535");
+            };
+            socks_port = port as u16;
+        }
+        if st.connected && (allow_lan != st.persisted.allow_lan || socks_port != st.persisted.socks_port) {
+            return text_resp(StatusCode::CONFLICT, "disconnect before changing tunnel settings");
+        }
         let site_routes = if let Some(value) = obj.get("siteRoutes") {
             if st.connected {
                 return text_resp(StatusCode::CONFLICT, "请断开连接后修改网址规则");
@@ -659,9 +676,8 @@ impl ControlPlane {
         if let Some(v) = obj.get("strictPrivacy").and_then(|v| v.as_bool()) {
             st.persisted.strict_privacy = v;
         }
-        if let Some(v) = obj.get("socksPort").and_then(|v| v.as_u64()) {
-            st.persisted.socks_port = v as u16;
-        }
+        st.persisted.allow_lan = allow_lan;
+        st.persisted.socks_port = socks_port;
         if let Err(e) = st.save() {
             return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}\n"));
         }
@@ -670,7 +686,7 @@ impl ControlPlane {
 
     async fn handle_connect(&self) -> Response<Full<Bytes>> {
         let mut st = self.state.lock().await;
-        if let Err(e) = tunnel::start_tun(&mut st) {
+        if let Err(e) = tunnel::start_tun(&mut st).await {
             return text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n"));
         }
         json_resp(StatusCode::OK, json!({"ok": true, "connected": true}))
@@ -1848,6 +1864,60 @@ fn json_resp(status: StatusCode, val: Value) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use state::NoopBridge;
+
+    #[tokio::test]
+    async fn mixed_proxy_settings_validate_before_mutating_and_persist() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-proxy-settings-{}", rand::random::<u64>()));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge)).await.unwrap();
+        let state = cp.state.lock().await.state_json();
+        assert_eq!(state["allowLan"], false);
+        assert_eq!(state["mixedPort"], 0);
+        for invalid in [json!(1), json!(null), json!("true")] {
+            let body = json!({"allowLan":invalid}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::BAD_REQUEST);
+        }
+        for invalid in [json!(-1), json!(1), json!(1023), json!(65536), json!(1024.5), json!("1080"), Value::Null] {
+            let body = json!({"allowLan":true,"socksPort":invalid}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::BAD_REQUEST);
+            assert!(!cp.state.lock().await.persisted.allow_lan);
+        }
+        for port in [0, 1024, 65535] {
+            let body = json!({"allowLan":true,"socksPort":port}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::OK);
+        }
+        cp.state.lock().await.connected = true;
+        for patch in [json!({"allowLan":false}), json!({"socksPort":0})] {
+            let response = cp.handle_update_settings(patch.to_string().as_bytes()).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "disconnect before changing tunnel settings");
+        }
+        assert_eq!(cp.handle_update_settings(br#"{"allowLan":true,"socksPort":65535}"#).await.status(), StatusCode::OK);
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(reloaded.persisted.allow_lan);
+        assert_eq!(reloaded.persisted.socks_port, 65535);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_allow_lan_import_preserves_a_later_opt_out() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-legacy-lan-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), br#"{"allowLan":true}"#).unwrap();
+        std::fs::write(dir.join("rust_host_state.json"), b"{}").unwrap();
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(st.persisted.allow_lan);
+        st.persisted.allow_lan = false;
+        st.save().unwrap();
+        drop(st);
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(!reloaded.persisted.allow_lan);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_games_migrate_once_from_both_files() {

@@ -4,6 +4,9 @@ pub(super) use chain_plan::ProbePath;
 use super::state::{PersistedState, RuntimeState, TunnelReport};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub fn build_engine_yaml(persisted: &PersistedState, proxies: &[Value]) -> Result<String, String> {
     engine_yaml(persisted, proxies, &[])
@@ -173,7 +176,29 @@ fn engine_yaml(
     serde_yaml_ng::to_string(&doc).map_err(|e| format!("YAML serialize failed: {e}"))
 }
 
-pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
+pub(super) fn mixed_bind_addr(allow_lan: bool, port: u16) -> SocketAddr {
+    let ip = if allow_lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    SocketAddr::from((ip, port))
+}
+
+pub(super) async fn start_mixed(
+    router: Arc<smartvpn_engine::router::Router>,
+    allow_lan: bool,
+    port: u16,
+) -> Result<(u16, JoinHandle<()>), String> {
+    let addr = mixed_bind_addr(allow_lan, port);
+    let server = smartvpn_engine::inbound::MixedServer::bind(addr, router).await
+        .map_err(|e| format!("bind HTTP/SOCKS5 proxy at {addr}: {e}"))?;
+    let port = server.local_addr().map_err(|e| format!("read HTTP/SOCKS5 proxy address: {e}"))?.port();
+    let task = tokio::spawn(async move {
+        if let Err(e) = server.serve().await {
+            eprintln!("HTTP/SOCKS5 proxy stopped: {e}");
+        }
+    });
+    Ok((port, task))
+}
+
+pub async fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     let Some(fd) = state.tun_fd else {
         return Err("VPN tunnel is not authorized yet".to_owned());
     };
@@ -213,10 +238,23 @@ pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     let resolve = state.bridge.resolve_hook();
     let handle = unsafe { smartvpn_engine::ffi::start_tun_v1(fd, &yaml, protect, resolve) }
         .map_err(|err| format!("pure-Rust TUN engine start failed: {err}"))?;
+    state.tun_handle = Some(handle);
+    let mixed = async {
+        let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
+        let (port, task) = start_mixed(router.clone(), profile.allow_lan, profile.socks_port).await?;
+        Ok::<_, String>((router, port, task))
+    }.await;
+    let (router, port, task) = match mixed {
+        Ok(started) => started,
+        Err(error) => {
+            stop_tun(state).await.map_err(|e| format!("{error}; rollback failed: {e}"))?;
+            return Err(error);
+        }
+    };
+    state.mixed_port = port;
+    state.mixed_task = Some(task);
     state.probe_nodes = proxies;
     state.probe_chain = state.active_chain().cloned();
-    state.tun_handle = Some(handle);
-    let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
     state.traffic.attach(router.traffic.clone());
     state.china.active = !ranges.is_empty();
     state.connected = true;
@@ -229,7 +267,17 @@ pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
+pub async fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
+    state.mixed_port = 0;
+    let mut mixed_result = Ok(());
+    if let Some(task) = state.mixed_task.take() {
+        task.abort();
+        if let Err(e) = task.await {
+            if !e.is_cancelled() {
+                mixed_result = Err(format!("stop HTTP/SOCKS5 proxy: {e}"));
+            }
+        }
+    }
     state.probe_nodes.clear();
     state.probe_chain = None;
     state.china.active = false;
@@ -245,10 +293,10 @@ pub fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
     }
     state.traffic.finish()?;
     state.traffic_snapshot = json!({"available":false,"reason":"未连接"});
-    Ok(())
+    mixed_result
 }
 
-pub fn apply_tunnel_report(
+pub async fn apply_tunnel_report(
     state: &mut RuntimeState,
     authorized: bool,
     fd: i32,
@@ -257,13 +305,13 @@ pub fn apply_tunnel_report(
     if !authorized || fd < 0 {
         state.tun_fd = None;
         state.tunnel_report = None;
-        return stop_tun(state);
+        return stop_tun(state).await;
     }
     let report: TunnelReport = serde_json::from_str(info_json).unwrap_or_default();
     state.tun_fd = Some(fd);
     state.tunnel_report = Some(report);
     if state.connected && state.tun_handle.is_none() {
-        start_tun(state)?;
+        start_tun(state).await?;
     }
     Ok(())
 }
@@ -288,6 +336,92 @@ mod tests {
 
     fn socks_node(name: &str) -> Value {
         json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080})
+    }
+
+    #[tokio::test]
+    async fn mixed_proxy_binds_serves_and_releases_the_reported_port() {
+        use crate::control_plane::state::NoopBridge;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = std::env::temp_dir().join(format!("smartvpn-mixed-{}", rand::random::<u64>()));
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        let router = smartvpn_engine::config_bridge::build_router_from_clash_yaml(
+            "mixed-port: 0\nrules: ['MATCH,DIRECT']", None,
+        ).unwrap().router;
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        for (allow_lan, ip) in [(false, Ipv4Addr::LOCALHOST), (true, Ipv4Addr::UNSPECIFIED)] {
+            assert_eq!(mixed_bind_addr(allow_lan, 1080), SocketAddr::from((ip, 1080)));
+            let (port, task) = start_mixed(router.clone(), allow_lan, 0).await.unwrap();
+            assert_ne!(port, 0);
+            st.mixed_port = port;
+            st.mixed_task = Some(task);
+            assert_eq!(st.state_json()["mixedPort"], port);
+            assert!(start_mixed(router.clone(), allow_lan, port).await.is_err());
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut greeting = [0; 2];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 0]);
+            let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            request.extend(target.port().to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..2], &[5, 0]);
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            peer.write_all(b"S").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'S');
+            drop(peer);
+            drop(client);
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            client.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+            let expected = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+            let mut reply = vec![0; expected.len()];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            peer.write_all(b"H").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'H');
+            drop(peer);
+            drop(client);
+
+            stop_tun(&mut st).await.unwrap();
+            assert_eq!(st.state_json()["mixedPort"], 0);
+            assert!(st.mixed_task.is_none());
+            let (fixed, task) = start_mixed(router.clone(), allow_lan, port).await.unwrap();
+            assert_eq!(fixed, port);
+            st.mixed_task = Some(task);
+            stop_tun(&mut st).await.unwrap();
+        }
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_mixed_port_rolls_back_tun_and_allows_retry() {
+        use crate::control_plane::state::NoopBridge;
+        use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+        let dir = std::env::temp_dir().join(format!("smartvpn-tun-rollback-{}", rand::random::<u64>()));
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        let (tun, _peer) = UnixDatagram::pair().unwrap();
+        let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        st.tun_fd = Some(tun.as_raw_fd());
+        st.persisted.socks_port = occupied.local_addr().unwrap().port();
+        st.persisted.merged_proxies.push(socks_node("fixture"));
+        assert!(start_tun(&mut st).await.unwrap_err().contains("bind HTTP/SOCKS5 proxy"));
+        assert!(!st.connected && st.tun_handle.is_none() && st.mixed_task.is_none());
+        assert_eq!(st.mixed_port, 0);
+        drop(occupied);
+        start_tun(&mut st).await.unwrap();
+        assert_eq!(st.mixed_port, st.persisted.socks_port);
+        stop_tun(&mut st).await.unwrap();
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -375,8 +509,8 @@ mod tests {
         assert_eq!(error, "TUN stack is only supported on Unix");
     }
 
-    #[test]
-    fn host_preserves_native_tun_start_failure() {
+    #[tokio::test]
+    async fn host_preserves_native_tun_start_failure() {
         use crate::control_plane::state::NoopBridge;
         let dir = std::env::temp_dir().join(format!("smartvpn-start-error-{}", rand::random::<u64>()));
         let mut state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
@@ -394,7 +528,7 @@ mod tests {
         } else {
             "TUN stack is only supported on Unix"
         };
-        assert_eq!(start_tun(&mut state).unwrap_err(), format!("pure-Rust TUN engine start failed: {cause}"));
+        assert_eq!(start_tun(&mut state).await.unwrap_err(), format!("pure-Rust TUN engine start failed: {cause}"));
         assert!(!state.connected && state.tun_handle.is_none());
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();

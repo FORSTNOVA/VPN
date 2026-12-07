@@ -751,12 +751,17 @@ fn wintun_status(custom: &str, bundled: &Path, data_dir: &Path) -> Result<Value>
 }
 
 #[cfg(windows)]
-fn windows_tun(settings: &Value, dir: &Path, connected: bool) -> Result<Value> {
+pub fn windows_is_elevated() -> bool {
     #[link(name = "shell32")]
     extern "system" {
         fn IsUserAnAdmin() -> i32;
     }
-    let elevated = unsafe { IsUserAnAdmin() != 0 };
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+#[cfg(windows)]
+fn windows_tun(settings: &Value, dir: &Path, connected: bool) -> Result<Value> {
+    let elevated = windows_is_elevated();
     let bundled = std::env::current_exe()?.with_file_name("wintun.dll");
     let wintun = wintun_status(settings["wintunPath"].as_str().unwrap(), &bundled, dir)?;
     let installed = wintun["installed"] == true;
@@ -942,7 +947,7 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
         }
     }
     let mixed = TcpListener::bind((
-        "127.0.0.1",
+        if settings["allowLan"] == true { "0.0.0.0" } else { "127.0.0.1" },
         mixed_port.unwrap_or(settings["socksPort"].as_u64().unwrap() as u16),
     ))?;
     let ctrl = TcpListener::bind(("127.0.0.1", 0))?;
@@ -961,7 +966,7 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
     let catalog = store.active_catalog()?;
     nodes.extend(group_nodes);
     let stored_names: Vec<_> = nodes.iter().map(|n| &n["name"]).collect();
-    let profile = json!({"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
+    let profile = json!({"allowLan":settings["allowLan"],"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
         "proxyProviders":{},"ruleProviders":providers,"webRtcProtection":settings["webRTCProtection"],"importPolicy":settings["importPolicy"],"subscriptionRuleProviders":catalog.rule_providers,"subscriptionRules":catalog.rules,"domesticDirect":settings["domesticWeb"],"preventDnsLeaks":settings["dnsProtection"]});
     drop((mixed, ctrl));
     #[cfg(target_os = "windows")]
@@ -2019,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_app_group_updates_conflict_even_when_unchanged() -> Result<()> {
+    fn connected_settings_reject_lan_changes_and_app_group_updates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let plane = OnlinePlane(Controller {
             port: 0,
@@ -2027,7 +2032,7 @@ mod tests {
         });
         let runtime = Runtime::start(Arc::new(Mutex::new(plane)), dir.path())?;
         for method in ["POST", "PUT"] {
-            let response = http::agent()
+            let request = http::agent()
                 .request(
                     method,
                     &format!("http://{}/api/settings", runtime.bootstrap.address),
@@ -2035,9 +2040,10 @@ mod tests {
                 .set(
                     "Authorization",
                     &format!("Bearer {}", runtime.bootstrap.token),
-                )
-                .send_json(json!({"appGroups":[]}));
-            assert!(matches!(response, Err(ureq::Error::Status(409, _))));
+                );
+            for patch in [json!({"appGroups":[]}), json!({"allowLan":true})] {
+                assert!(matches!(request.clone().send_json(patch), Err(ureq::Error::Status(409, _))));
+            }
         }
         runtime.stop()
     }

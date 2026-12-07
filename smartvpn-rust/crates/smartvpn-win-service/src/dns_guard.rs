@@ -24,7 +24,7 @@ pub struct DnsGuard {
 // WFP engine handles are process-wide. The owning Kernel serializes access.
 unsafe impl Send for DnsGuard {}
 
-const NRPT_REMOVE: &str = "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object { $_.Comment -eq 'SmartVPN-TUN' } | Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue";
+const NRPT_REMOVE: &str = "Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq 'SmartVPN-TUN' } | Remove-DnsClientNrptRule -Force -ErrorAction Stop";
 
 fn nrpt_install_script() -> String {
     format!("{NRPT_REMOVE}\nAdd-DnsClientNrptRule -Namespace '.' -NameServers '198.18.0.2' -Comment 'SmartVPN-TUN' -ErrorAction Stop | Out-Null")
@@ -67,13 +67,12 @@ extern "system" {
     ) -> i32;
 }
 
-struct NlaSvcDescriptor(FWP_BYTE_BLOB);
+struct DnsServiceDescriptor(FWP_BYTE_BLOB);
 
-impl NlaSvcDescriptor {
+impl DnsServiceDescriptor {
     fn new() -> Result<Self> {
-        // Two allow ACEs grant FWP_ACTRL_MATCH_FILTER (CC) only to NT SERVICE\NlaSvc
-        // (Windows 10/11 legacy NCSI) and NT SERVICE\netprofm (Windows 11 22H2+ NCSI host).
-        let sddl = w!("D:(A;;CC;;;S-1-5-80-3141615172-2057878085-1754447212-2405740020-3916490453)(A;;CC;;;S-1-5-80-3635958274-2059881490-2225992882-984577281-633327304)");
+        // Grant FWP_ACTRL_MATCH_FILTER to the NCSI and ICS services only.
+        let sddl = w!("D:(A;;CC;;;S-1-5-80-3141615172-2057878085-1754447212-2405740020-3916490453)(A;;CC;;;S-1-5-80-3635958274-2059881490-2225992882-984577281-633327304)(A;;CC;;;S-1-5-80-2009329905-444645132-2728249442-922493431-93864177)(A;;CC;;;S-1-5-80-3935728946-315639613-922904133-3250794525-491832002)");
         let mut descriptor = ptr::null_mut();
         let mut size = 0;
         if unsafe {
@@ -85,7 +84,8 @@ impl NlaSvcDescriptor {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error()).context("构建 NlaSvc 的 WFP 安全描述符");
+            return Err(io::Error::last_os_error())
+                .context("构建 NCSI 和 ICS 服务的 WFP 安全描述符");
         }
         Ok(Self(FWP_BYTE_BLOB {
             size,
@@ -94,7 +94,7 @@ impl NlaSvcDescriptor {
     }
 }
 
-impl Drop for NlaSvcDescriptor {
+impl Drop for DnsServiceDescriptor {
     fn drop(&mut self) {
         unsafe { LocalFree(self.0.data.cast()) };
     }
@@ -112,6 +112,14 @@ fn remote_port(port: u16) -> FWPM_FILTER_CONDITION0 {
 }
 
 impl DnsGuard {
+    pub fn install_nrpt_only() -> Result<Self> {
+        Self {
+            handle: ptr::null_mut(),
+            nrpt_started: false,
+        }
+        .install_nrpt()
+    }
+
     pub fn install(tun_index: u32) -> Result<Self> {
         use windows_sys::Win32::NetworkManagement::{
             IpHelper::ConvertInterfaceIndexToLuid, Ndis::NET_LUID_LH,
@@ -134,12 +142,12 @@ impl DnsGuard {
             ))
         }
         .context("打开 Windows DNS 防泄漏过滤会话")?;
-        let mut guard = Self {
+        let guard = Self {
             handle,
             nrpt_started: false,
         };
         unsafe { status(FwpmTransactionBegin0(handle, 0)) }?;
-        let mut nla = NlaSvcDescriptor::new()?;
+        let mut services = DnsServiceDescriptor::new()?;
         // Our permit may outrank our blocks, without shadowing another provider's filters.
         let mut sublayer_key = GUID::default();
         let uuid_status = unsafe { UuidCreate(&mut sublayer_key) };
@@ -170,12 +178,14 @@ impl DnsGuard {
                 },
             },
         };
-        let nla_user = FWPM_FILTER_CONDITION0 {
+        let service_user = FWPM_FILTER_CONDITION0 {
             fieldKey: FWPM_CONDITION_ALE_USER_ID,
             matchType: FWP_MATCH_EQUAL,
             conditionValue: FWP_CONDITION_VALUE0 {
                 r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
-                Anonymous: FWP_CONDITION_VALUE0_0 { sd: &mut nla.0 },
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    sd: &mut services.0,
+                },
             },
         };
         for layer in [
@@ -211,9 +221,9 @@ impl DnsGuard {
             add(
                 FWP_ACTION_PERMIT,
                 10,
-                &mut [remote_port(53), non_tun, nla_user],
+                &mut [remote_port(53), non_tun, service_user],
             )
-            .context("添加 NlaSvc 的 DNS 端口 53 放行规则")?;
+            .context("添加 NCSI 和 ICS 服务的 DNS 端口 53 放行规则")?;
             for port in [53, 853] {
                 add(FWP_ACTION_BLOCK, 5, &mut [remote_port(port), non_tun])
                     .with_context(|| format!("添加非 TUN 网卡的 DNS 端口 {port} 过滤器"))?;
@@ -221,16 +231,22 @@ impl DnsGuard {
         }
         unsafe { status(FwpmTransactionCommit0(handle)) }
             .context("启用 Windows DNS 防泄漏过滤器")?;
-        guard.nrpt_started = true;
+        guard.install_nrpt()
+    }
+
+    fn install_nrpt(mut self) -> Result<Self> {
+        self.nrpt_started = true;
         run_powershell(&nrpt_install_script()).context("安装 SmartVPN-TUN NRPT 规则")?;
-        Ok(guard)
+        Ok(self)
     }
 }
 impl Drop for DnsGuard {
     fn drop(&mut self) {
         // Closing a session aborts any open transaction and deletes dynamic filters.
-        unsafe {
-            FwpmEngineClose0(self.handle);
+        if !self.handle.is_null() {
+            if let Err(err) = status(unsafe { FwpmEngineClose0(self.handle) }) {
+                let _ = writeln!(io::stderr(), "关闭 Windows DNS 防泄漏过滤会话失败: {err}");
+            }
         }
         if self.nrpt_started {
             if let Err(err) = run_powershell(NRPT_REMOVE) {
@@ -245,18 +261,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptor_grants_only_nlasvc_the_wfp_match_right() {
+    fn descriptor_grants_only_ncsi_and_ics_services_the_wfp_match_right() {
         use windows_sys::Win32::Security::{
             EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
             GetSecurityDescriptorLength, IsValidSecurityDescriptor, LookupAccountNameW,
             ACCESS_ALLOWED_ACE, SE_SELF_RELATIVE, SE_SID,
         };
 
-        let nla = NlaSvcDescriptor::new().unwrap();
-        let sd = nla.0.data.cast();
+        let services = DnsServiceDescriptor::new().unwrap();
+        let sd = services.0.data.cast();
         unsafe {
             assert_ne!(IsValidSecurityDescriptor(sd), 0);
-            assert_eq!(GetSecurityDescriptorLength(sd), nla.0.size);
+            assert_eq!(GetSecurityDescriptorLength(sd), services.0.size);
             let mut control = 0;
             assert_ne!(GetSecurityDescriptorControl(sd, &mut control, &mut 0), 0);
             assert_ne!(control & SE_SELF_RELATIVE, 0);
@@ -269,11 +285,14 @@ mod tests {
             );
             assert_ne!(present, 0);
             assert!(!dacl.is_null());
-            assert_eq!((*dacl).AceCount, 2);
-            for (index, account) in [w!("NT SERVICE\\NlaSvc"), w!("NT SERVICE\\netprofm")]
-                .into_iter()
-                .enumerate()
-            {
+            let accounts = [
+                w!("NT SERVICE\\NlaSvc"),
+                w!("NT SERVICE\\netprofm"),
+                w!("NT SERVICE\\SharedAccess"),
+                w!("NT SERVICE\\icssvc"),
+            ];
+            assert_eq!(usize::from((*dacl).AceCount), accounts.len());
+            for (index, account) in accounts.into_iter().enumerate() {
                 let mut ace = ptr::null_mut();
                 assert_ne!(GetAce(dacl, index as u32, &mut ace), 0);
                 let ace = ace.cast::<ACCESS_ALLOWED_ACE>();

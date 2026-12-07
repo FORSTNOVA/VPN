@@ -97,6 +97,8 @@ pub struct Connect {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Profile {
     #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
     pub tun: bool,
     #[serde(default, deserialize_with = "deserialize_groups")]
     pub app_groups: Vec<AppGroup>,
@@ -463,7 +465,7 @@ impl Profile {
                 out
             })
             .collect();
-        let mut cfg = json!({"mixed-port":self.mixed_port,"bind-address":"127.0.0.1","allow-lan":false,
+        let mut cfg = json!({"mixed-port":self.mixed_port,"bind-address":if self.allow_lan { "0.0.0.0" } else { "127.0.0.1" },"allow-lan":self.allow_lan,
             "external-controller":format!("127.0.0.1:{}",self.controller_port),"secret":secret,
             "mode":"rule","profile":{"store-selected":false},"proxies":nodes});
         if !self.proxy_providers.is_empty() {
@@ -786,6 +788,15 @@ mod tests {
             "proxyProviders":{"sub":"nodes.yaml"},"ruleProviders":{"china":"china.txt"},
             "domesticDirect":true,"preventDnsLeaks":true});
         let android: Profile = serde_json::from_value(input.clone()).unwrap();
+        assert!(!android.allow_lan);
+        for (allow, address) in [(false, "127.0.0.1"), (true, "0.0.0.0")] {
+            let mut lan_input = input.clone();
+            lan_input["allowLan"] = json!(allow);
+            let cfg = serde_json::from_value::<Profile>(lan_input).unwrap().generate("test").unwrap();
+            assert_eq!(cfg["bind-address"], address);
+            assert_eq!(cfg["allow-lan"], allow);
+            assert_eq!(cfg["external-controller"], "127.0.0.1:12346");
+        }
         let android = android.generate_for("test", true).unwrap();
         let dns = &android["dns"];
         assert_eq!(dns["enhanced-mode"], "fake-ip");

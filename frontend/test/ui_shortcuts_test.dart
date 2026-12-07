@@ -82,6 +82,17 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  test('hotspot gateway ranks first and only usable IPv4 addresses remain', () {
+    expect(rankLanIpv4Addresses([
+      '10.0.0.3', '192.168.137.42', '127.1.2.3', '169.254.1.1',
+      '172.16.0.1', '192.168.42.129', '192.168.43.1', '192.168.43.7',
+      '198.18.0.1', '192.168.137.1', '192.168.43.1', '10.0.0.3', '172.16.0.2',
+    ]), [
+      '192.168.137.1', '192.168.43.1', '192.168.137.42', '192.168.42.129',
+      '192.168.43.7', '10.0.0.3', '172.16.0.2',
+    ]);
+  });
+
   testWidgets('route shortcuts measure, open tools and keep the full menu',
       (tester) async {
     final service = await _pumpHome(tester, {
@@ -164,6 +175,49 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('Android hotspot settings at 390px toggle and save a fixed port',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connectionMode': 'vpn'},
+        size: const Size(390, 844));
+    final chip = find.widgetWithText(FilterChip, '允许局域网');
+    expect(tester.widget<FilterChip>(chip).selected, isFalse);
+    await tap(tester, chip);
+    expect(service.patches.last, {'connectionMode': 'vpn', 'allowLan': true});
+    expect(tester.widget<FilterChip>(chip).selected, isTrue);
+
+    await tap(tester, find.text('高级与系统设置'));
+    expect(find.textContaining('自动分配（允许局域网'), findsOneWidget);
+    await tap(tester, find.text('代理端口（HTTP / SOCKS5）'));
+    final dialog = find.byType(AlertDialog);
+    final field = find.descendant(of: dialog, matching: find.byType(TextFormField));
+    final save = find.descendant(of: dialog, matching: find.text('保存'));
+    await tester.enterText(field, '1023');
+    await tap(tester, save);
+    expect(find.text('请输入 1024–65535'), findsOneWidget);
+    await tester.enterText(field, '1080');
+    await tap(tester, save);
+    expect(service.patches.last, {'connectionMode': 'vpn', 'socksPort': 1080});
+    expect(find.text('0.0.0.0:1080 · 固定（允许局域网）'), findsOneWidget);
+    await tap(tester, chip);
+    expect(find.text('127.0.0.1:1080 · 固定'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Android shows the bound port while sharing at 390px',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connectionMode': 'vpn', 'connected': true, 'tunActive': true,
+      'allowLan': true, 'socksPort': 0, 'mixedPort': 32109, 'elevated': false,
+    }, size: const Size(390, 844));
+    final chip = tester.widget<FilterChip>(find.widgetWithText(FilterChip, '允许局域网'));
+    expect(chip.selected, isTrue);
+    expect(chip.onSelected, isNull);
+    await tap(tester, find.text('高级与系统设置'));
+    expect(find.text('0.0.0.0:32109 · 断开后可修改'), findsOneWidget);
+    expect(find.textContaining('Windows 防火墙'), findsNothing);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   for (final size in [const Size(360, 640), const Size(1280, 800)]) {
     testWidgets('quick controls save changes at ${size.width}px',
         (tester) async {
@@ -188,8 +242,9 @@ void main() {
             ],
           },
           size: size);
-      expect(find.text('SOCKS5 代理端口'), findsNothing);
+      expect(find.text('代理端口（HTTP / SOCKS5）'), findsNothing);
       for (final (label, field) in [
+        ('允许局域网', 'allowLan'),
         ('国内加速', 'domesticWeb'),
         ('WebRTC 防泄露', 'webRTCProtection'),
         ('DNS 防泄露', 'dnsProtection'),
@@ -219,15 +274,20 @@ void main() {
       expect(find.text('软件分组 (0/1)'), findsOneWidget);
 
       await tap(tester, find.text('高级与系统设置'));
-      expect(find.byType(FilterChip), findsNWidgets(3));
+      expect(find.byType(FilterChip), findsNWidgets(4));
+      expect(find.text('代理端口（HTTP / SOCKS5）'), findsOneWidget);
+      expect(find.text('自动分配（允许局域网 · 建议固定端口方便热点设备连接）'), findsOneWidget);
       if (Platform.isWindows) {
-        expect(find.text('SOCKS5 代理端口'), findsOneWidget);
         await tap(tester, find.text('系统代理'));
         expect(service.patches.last, {'connectionMode': 'system-proxy'});
-        expect(find.byType(FilterChip), findsNothing);
+        final lanChip = find.widgetWithText(FilterChip, '允许局域网');
+        expect(tester.widget<FilterChip>(lanChip).selected, isTrue);
+        await tap(tester, lanChip);
+        expect(service.patches.last, {'connectionMode': 'system-proxy', 'allowLan': false});
+        expect(tester.widget<FilterChip>(lanChip).selected, isFalse);
       }
       expect(tester.takeException(), isNull);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('connected quick controls are read-only at ${size.width}px',
         (tester) async {
@@ -251,7 +311,7 @@ void main() {
                 .onSelectionChanged,
             isNull);
       }
-      expect(tester.widgetList<FilterChip>(find.byType(FilterChip)).length, 3);
+      expect(find.byType(FilterChip), findsNWidgets(4));
       for (final chip
           in tester.widgetList<FilterChip>(find.byType(FilterChip))) {
         expect(chip.onSelected, isNull);
@@ -265,7 +325,7 @@ void main() {
             isNull);
       }
       expect(tester.takeException(), isNull);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
   for (final (state, expected) in <(Map<String, dynamic>, String)>[

@@ -256,6 +256,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub strict_privacy: bool,
     #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
     pub socks_port: u16,
     #[serde(default, deserialize_with = "super::site_routes::deserialize")]
     pub site_routes: Vec<super::site_routes::SiteRoute>,
@@ -318,6 +320,7 @@ impl Default for PersistedState {
             webrtc_protection: true,
             dns_protection: true,
             strict_privacy: false,
+            allow_lan: false,
             socks_port: 0,
             site_routes: Vec::new(),
             game_bypass: Vec::new(),
@@ -347,6 +350,8 @@ pub struct RuntimeState {
     pub connected: bool,
     pub tun_fd: Option<i32>,
     pub tun_handle: Option<i64>,
+    pub mixed_port: u16,
+    pub mixed_task: Option<tokio::task::JoinHandle<()>>,
     pub probe_nodes: Vec<Value>,
     pub probe_chain: Option<ProxyChain>,
     pub tunnel_report: Option<TunnelReport>,
@@ -392,10 +397,14 @@ impl RuntimeState {
     pub fn load(home: &Path, bridge: Arc<dyn PlatformBridge>) -> Result<Self, String> {
         fs::create_dir_all(home).map_err(|e| e.to_string())?;
         let path = home.join("rust_host_state.json");
-        let mut persisted: PersistedState = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| format!("invalid rust_host_state.json: {e}"))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PersistedState::default(),
+        let (mut persisted, import_allow_lan): (PersistedState, bool) = match fs::read(&path) {
+            Ok(bytes) => {
+                let doc: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("invalid rust_host_state.json: {e}"))?;
+                let missing = doc.get("allowLan").is_none();
+                (serde_json::from_value(doc).map_err(|e| format!("invalid rust_host_state.json: {e}"))?, missing)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (PersistedState::default(), true),
             Err(error) => return Err(format!("read rust_host_state.json: {error}")),
         };
         if persisted.subscription_url.starts_with("enc:v1:") {
@@ -419,8 +428,8 @@ impl RuntimeState {
                 }
             }
         }
-        if !path.exists() || persisted.subscriptions.is_empty() {
-            migrate_legacy_go_state(home, &*bridge, &mut persisted);
+        if import_allow_lan || persisted.subscriptions.is_empty() {
+            migrate_legacy_go_state(home, &*bridge, &mut persisted, import_allow_lan)?;
         }
         for (i, node) in persisted.merged_proxies.iter().enumerate() {
             if !node["name"].is_string() {
@@ -447,6 +456,8 @@ impl RuntimeState {
             connected: false,
             tun_fd: None,
             tun_handle: None,
+            mixed_port: 0,
+            mixed_task: None,
             probe_nodes: Vec::new(),
             probe_chain: None,
             tunnel_report: None,
@@ -461,7 +472,7 @@ impl RuntimeState {
             traffic: super::traffic::Monitor::open(home)?,
             traffic_snapshot: json!({"available":false,"reason":"未连接"}),
         };
-        if migrate || cleaned { state.save()?; }
+        if migrate || cleaned || import_allow_lan { state.save()?; }
         Ok(state)
     }
 
@@ -577,7 +588,8 @@ impl RuntimeState {
             "home": self.home.to_string_lossy(),
             "portable": false,
             "proxyEnabled": false,
-            "mixedPort": 0,
+            "allowLan": self.persisted.allow_lan,
+            "mixedPort": self.mixed_port,
             "socksPort": self.persisted.socks_port,
             "startedAt": self.started_at,
             "selectedNode": self.persisted.selected_node,
@@ -708,10 +720,22 @@ fn migrate_legacy_go_state(
     home: &Path,
     bridge: &dyn PlatformBridge,
     persisted: &mut PersistedState,
-) {
+    import_allow_lan: bool,
+) -> Result<(), String> {
     // 1. Import settings.json if present.
-    if let Ok(bytes) = fs::read(home.join("settings.json")) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+    let settings = match fs::read(home.join("settings.json")) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| format!("invalid settings.json: {e}"))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("read settings.json: {e}")),
+    };
+    if let Some(v) = settings {
+        if import_allow_lan {
+            if let Some(enabled) = v["allowLan"].as_bool() {
+                persisted.allow_lan = enabled;
+            }
+        }
+        if persisted.subscriptions.is_empty() {
             if persisted.subscription_url.is_empty() {
                 if let Some(u) = v.get("subscriptionUrl").and_then(|s| s.as_str()) {
                     if let Some(opened) = open_maybe_sealed(bridge, u) {
@@ -780,4 +804,5 @@ fn migrate_legacy_go_state(
             let _ = store.close();
         }
     }
+    Ok(())
 }

@@ -17,6 +17,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -35,6 +36,24 @@ part 'ui/widgets.dart';
 
 void main(List<String> args) => runApp(SmartVpnApp(
     startupConnect: Platform.isWindows && args.contains('--startup-connect')));
+
+List<String> rankLanIpv4Addresses(Iterable<String> addresses) {
+  final candidates = addresses.where((ip) =>
+      !ip.startsWith('127.') &&
+      !ip.startsWith('169.254.') &&
+      !ip.startsWith('198.18.') &&
+      ip != '172.16.0.1').toSet();
+  bool hotspotSubnet(String ip) =>
+      ip.startsWith('192.168.137.') ||
+      ip.startsWith('192.168.43.') ||
+      ip.startsWith('192.168.42.');
+  return [
+    if (candidates.remove('192.168.137.1')) '192.168.137.1',
+    if (candidates.remove('192.168.43.1')) '192.168.43.1',
+    ...candidates.where(hotspotSubnet),
+    ...candidates.where((ip) => !hotspotSubnet(ip)),
+  ];
+}
 
 /// The sub-pages of the rail, in the order they are offered:
 /// 总览, 线路, 订阅, 流量, 保护策略, 工具.
@@ -120,6 +139,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Timer? _stateTimer;
   int _mixedPort = 0;
   int _socksPort = 0;
+  bool _allowLan = false;
+  List<String> _lanAddresses = const [];
+  String get _proxyBindHost => _allowLan ? '0.0.0.0' : '127.0.0.1';
   bool _busy = false;
   bool _hasFetchedNodes = false;
   String _savedSubscriptionUrl = '';
@@ -759,6 +781,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _mihomoResolved = value['mihomoResolved'] as String? ?? '';
       _rustKernel = _rustKernelName(value);
     });
+    await _refreshLanAddresses();
     await _loadNodes();
     await _loadRegions();
     await _loadTun();
@@ -767,6 +790,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     await _loadPathChecks();
     _syncPathPoll();
     _syncTrafficPoll();
+  }
+
+  Future<void> _refreshLanAddresses() async {
+    if (!(Platform.isWindows || Platform.isAndroid) || !_allowLan || !_connected) return;
+    try {
+      final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+      final addresses = rankLanIpv4Addresses(
+          interfaces.expand((i) => i.addresses).map((a) => a.address));
+      if (mounted) setState(() => _lanAddresses = addresses);
+    } on SocketException catch (e) {
+      if (mounted) {
+        setState(() {
+          _lanAddresses = const [];
+          _error = '读取局域网 IPv4 地址失败：$e';
+        });
+      }
+    }
   }
 
   void _applyRegionState(Map<String, dynamic> value) {
@@ -781,6 +821,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _applyTunState(Map<String, dynamic> value) {
+    _allowLan = value['allowLan'] as bool? ?? false;
     _connectionMode = value['connectionMode'] as String? ?? 'system-proxy';
     _appGroupChains = (value['appGroupChains'] as Map?)?.cast<String, String>();
     if (value.containsKey('appGroups')) {
@@ -843,12 +884,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!mounted || _busy) return;
       setState(() {
         _connected = value['connected'] as bool? ?? false;
+        _mixedPort = value['mixedPort'] as int? ?? 0;
         _proxyEnabled = value['proxyEnabled'] as bool? ?? false;
         _activeNode = _nodeLabel(value['activeNode'] as String? ?? '');
         _applyRegionState(value);
         _applyTunState(value);
         _applyChinaState(value);
       });
+      await _refreshLanAddresses();
       // The per-node region table only lives on /api/regions, so refresh it
       // while a check runs and once more when it finishes.
       if (_regionJob.running || wasRunning) {
@@ -2209,11 +2252,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _setConnectionMode(String mode,
-      {bool? domesticWeb,
+      {bool? allowLan,
+      bool? domesticWeb,
       bool? webRTCProtection,
       bool? dnsProtection,
       int? socksPort}) async {
     if (mode == _connectionMode &&
+        allowLan == null &&
         domesticWeb == null &&
         webRTCProtection == null &&
         dnsProtection == null &&
@@ -2222,6 +2267,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     await _updateTunnelSettings({
       'connectionMode': mode,
+      if (allowLan != null) 'allowLan': allowLan,
       if (domesticWeb != null) 'domesticWeb': domesticWeb,
       if (webRTCProtection != null) 'webRTCProtection': webRTCProtection,
       if (dnsProtection != null) 'dnsProtection': dnsProtection,
@@ -3113,7 +3159,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
                       child: Text(
-                        _connected ? '内核运行中 · 127.0.0.1:$_mixedPort' : '内核待命',
+                        _connected ? '内核运行中 · $_proxyBindHost:$_mixedPort' : '内核待命',
                         style: Tokens.hint.copyWith(fontSize: 10.5),
                       ),
                     ),
