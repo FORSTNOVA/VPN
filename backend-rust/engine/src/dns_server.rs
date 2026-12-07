@@ -127,9 +127,9 @@ pub(crate) async fn answer(
         domain: Some(&q.name),
         ..Default::default()
     });
-    let fake =
-        upstream.is_none() || matches!(action, Some(RuleAction::Proxy(_) | RuleAction::Reject));
-    if fake && matches!(q.kind, 1 | 28) {
+    let Some(upstream) =
+        upstream.filter(|_| !matches!(action, Some(RuleAction::Proxy(_) | RuleAction::Reject)))
+    else {
         let mut out = reply(query, Some(&q), 0);
         if q.kind == 1 {
             out[7] = 1;
@@ -137,9 +137,6 @@ pub(crate) async fn answer(
             out.extend_from_slice(&pool.allocate(&q.name).octets());
         }
         return out;
-    }
-    let Some(upstream) = upstream else {
-        return reply(query, Some(&q), 3);
     };
     match timeout(Duration::from_secs(4), forward(query, &q, upstream))
         .await
@@ -180,4 +177,41 @@ async fn forward(query: &[u8], q: &Question, upstream: SocketAddr) -> io::Result
         ));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn without_upstream_only_a_has_answer_data() {
+        let pool = FakeIpPool::default();
+        let rules = RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap();
+        for kind in [1u16, 28, 65, 64, 16, 33] {
+            let mut query =
+                b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04test\x00".to_vec();
+            query.extend_from_slice(&kind.to_be_bytes());
+            query.extend_from_slice(&1u16.to_be_bytes());
+            let response = answer(&query, &pool, &rules, None).await;
+            assert_eq!(response[3] & 0x0f, 0, "RCODE for type {kind}");
+            assert_eq!(
+                &response[6..8],
+                &[0, u8::from(kind == 1)],
+                "ANCOUNT for type {kind}"
+            );
+            assert_eq!(&response[12..query.len()], &query[12..]);
+            if kind == 1 {
+                assert_eq!(
+                    &response[response.len() - 4..],
+                    &pool.allocate("test").octets()
+                );
+                assert_eq!(
+                    &response[response.len() - 4..response.len() - 2],
+                    &[198, 18]
+                );
+            } else {
+                assert_eq!(response.len(), query.len());
+            }
+        }
+    }
 }

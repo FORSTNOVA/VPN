@@ -93,8 +93,8 @@ fn domestic_dns(name: &str) -> bool {
 }
 
 type Sender = SendRequest<Empty<Bytes>>;
-const REUSED_DOH_TIMEOUT: Duration = Duration::from_secs(3);
-const NEW_DOH_TIMEOUT: Duration = Duration::from_secs(5);
+const REUSED_DOH_TIMEOUT: Duration = Duration::from_secs(2);
+const NEW_DOH_TIMEOUT: Duration = Duration::from_millis(2500);
 
 struct DohEndpoint<'a> {
     address: &'a str,
@@ -487,10 +487,12 @@ pub(crate) mod tests {
         let lookup = |name| client.encrypted_address(server.as_ref(), name);
         let slow = async {
             lookup("warm.test").await.unwrap();
-            assert_eq!(
-                lookup("slow.test").await.unwrap_err().kind(),
-                io::ErrorKind::TimedOut
-            );
+            // Allow scheduling overhead on top of the 2 s reuse and 2.5 s retry.
+            let error = timeout(Duration::from_millis(5500), lookup("slow.test"))
+                .await
+                .expect("DoH reuse and retry exceeded their combined deadline")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             lookup("after.test").await.unwrap();
         };
         let fast = async {

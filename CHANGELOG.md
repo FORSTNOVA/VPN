@@ -1,5 +1,11 @@
 # 更新记录
 
+## v0.5.4-dev.41 · Windows x64 / Android ARM64
+
+- 修复 Fake-IP DNS 对非 `A`/`AAAA` 查询（如浏览器/Electron 发出的 `HTTPS(65)`、`SVCB(64)`、`TXT`、`SRV`）误返 `NXDOMAIN`（`RCODE 3`）的问题，统一返回空 `NOERROR`（`RCODE 0` / NODATA），同时保持 `DIRECT` 分流原样透传上游应答。
+- 收紧国内加速 DoH 分类超时（复用连接 `2s` / 新建连接 `2.5s`），大幅减轻节点首连较慢或瞬时抖动时的新域名卡顿。
+- 优化 Windows TUN WFP DNS 防泄露过滤器：在独立动态子层中仅精确放行 `NT SERVICE\NlaSvc`（Windows 10）与 `NT SERVICE\netprofm`（Windows 11 NCSI 宿主）的远端 `53` 端口连通性探针，继续严格阻断 `Dnscache` 及全部应用进程的非 TUN DNS 流量，消除 Windows NCSI 周期性 `SuspectDnsProbeFailed` 导致的网络状态震荡。
+
 ## v0.5.4-dev.40 · Windows x64 / Android ARM64
 
 - 修复 TUN 高负载及长运行断流与 DNS 超时问题：

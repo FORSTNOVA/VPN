@@ -16,8 +16,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。
 
 ### 当前预发布包
 
-- [Windows x64 纯 Rust 便携版 v0.5.4-dev.40](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.40/SmartVPN-0.5.4-dev.40-windows-x64.zip)
-- [Android ARM64 v0.5.4-dev.40](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.40/SmartVPN-0.5.4-dev.40-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.40)
+- [Windows x64 纯 Rust 便携版 v0.5.4-dev.41](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.41/SmartVPN-0.5.4-dev.41-windows-x64.zip)
+- [Android ARM64 v0.5.4-dev.41](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.41/SmartVPN-0.5.4-dev.41-release-arm64-v8a.apk) · [发布说明与 SHA-256](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.41)
 - [Android ARM64 纯 Rust 预览版 v0.4.0-alpha.21](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.5/SmartVPN-0.4.0-alpha.21-rust-pure-arm64-v8a.apk)（已有手机安装后启动闪退的反馈）
 
 ### v0.5.3 · Android Rust 预发布版（2026-11-25）
