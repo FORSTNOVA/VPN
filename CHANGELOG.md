@@ -1,5 +1,15 @@
 # 更新记录
 
+## v0.5.4-dev.42 · Windows x64 / Android ARM64
+
+- 修复 Windows 纯 Rust TUN 模式与系统移动热点（`icssvc` / `SharedAccess`）冲突导致的断网问题：
+  - 将 `SmartVPN` Wintun 网卡跃点数由 `1` 调整为 `500` 并显式关闭转发与路由发现，避免抢占组播/广播及 ICS 热点共享目标；查找物理上游时排除 `SmartVPN` 自身。
+  - 取消 TUN 启动时静态写死 `WINDOWS_EGRESS`，改为按目标 IP 动态查询当前路由表（局域网/热点子网直连，公网实时选择最优非 TUN 出口），物理网卡切换或热点重连后无需重启 TUN。
+  - WFP `DnsGuard` 白名单新增 `NT SERVICE\SharedAccess` 与 `NT SERVICE\icssvc` 的远端 `53` 端口放行规则；同时支持 NRPT-only 模式，确保 `InterfaceMetric 500` 下 TUN DNS 始终稳定走 `198.18.0.2`。
+- 新增 Windows & Android 跨平台「允许局域网连接」功能（默认关闭），支持热点与同局域网设备共享代理：
+  - 开启后 HTTP / SOCKS5 混合代理监听 `0.0.0.0:<端口>`（本地控制面 API 仍严格仅限 `127.0.0.1`），Windows 管理员模式下自动安装 `SmartVPN-LAN-Proxy` 入站防火墙规则并在断开时清理。
+  - 前端新增「允许局域网」开关、固定端口配置与一键复制热点/局域网代理地址（自动过滤回环/链路本地与 TUN 虚拟地址，优先置顶 Windows `192.168.137.1` 与 Android `192.168.43.1` 热点网关）。
+
 ## v0.5.4-dev.41 · Windows x64 / Android ARM64
 
 - 修复 Fake-IP DNS 对非 `A`/`AAAA` 查询（如浏览器/Electron 发出的 `HTTPS(65)`、`SVCB(64)`、`TXT`、`SRV`）误返 `NXDOMAIN`（`RCODE 3`）的问题，统一返回空 `NOERROR`（`RCODE 0` / NODATA），同时保持 `DIRECT` 分流原样透传上游应答。
