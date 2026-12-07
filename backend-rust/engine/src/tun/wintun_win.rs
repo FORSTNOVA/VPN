@@ -7,7 +7,7 @@ use windows_sys::Win32::System::Threading::{
     PTP_CALLBACK_INSTANCE, PTP_WAIT,
 };
 use windows_sys::Win32::{
-    Foundation::{FreeLibrary, ERROR_NO_MORE_ITEMS, HMODULE},
+    Foundation::{FreeLibrary, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HMODULE},
     System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
         LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -92,6 +92,7 @@ pub struct WintunDevice {
     adapter: Handle,
     session: Handle,
     read_wait: PTP_WAIT,
+    wait_armed: bool,
     readable: Box<Notify>,
 }
 unsafe extern "system" fn wake_receiver(
@@ -160,6 +161,7 @@ impl WintunDevice {
             adapter,
             session,
             read_wait,
+            wait_armed: false,
             readable,
         })
     }
@@ -191,9 +193,11 @@ impl TunDevice for WintunDevice {
             loop {
                 match self.receive() {
                     Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) => {
-                        let event = unsafe { (self.api.read_event)(self.session) };
-                        unsafe { SetThreadpoolWait(self.read_wait, event, ptr::null()) };
-                        self.readable.notified().await;
+                        wait_readable(&mut self.wait_armed, &self.readable, || unsafe {
+                            let event = (self.api.read_event)(self.session);
+                            SetThreadpoolWait(self.read_wait, event, ptr::null());
+                        })
+                        .await;
                     }
                     result => return result,
                 }
@@ -210,7 +214,7 @@ impl TunDevice for WintunDevice {
             }
             let p = unsafe { (self.api.allocate)(self.session, pkt.len() as u32) };
             if p.is_null() {
-                return Err(io::Error::last_os_error());
+                return send_allocation_error(io::Error::last_os_error());
             }
             unsafe {
                 ptr::copy_nonoverlapping(pkt.as_ptr(), p, pkt.len());
@@ -218,5 +222,67 @@ impl TunDevice for WintunDevice {
             };
             Ok(())
         })
+    }
+}
+
+fn wait_readable<'a>(
+    armed: &'a mut bool,
+    readable: &'a Notify,
+    arm: impl FnOnce(),
+) -> impl std::future::Future<Output = ()> + 'a {
+    // Only recv_packet owns this flag. Keep the one-shot wait armed across select! cancellation.
+    if !*armed {
+        arm();
+        *armed = true;
+    }
+    // notify_one retains a permit even if the sole receiver is between polls.
+    async move {
+        readable.notified().await;
+        *armed = false;
+    }
+}
+
+fn send_allocation_error(err: io::Error) -> io::Result<()> {
+    if err.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW as i32) {
+        Ok(()) // The send ring is full. Drop just this datagram.
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::poll;
+    use std::cell::Cell;
+    use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+
+    #[test]
+    fn only_send_ring_overflow_drops_the_packet() {
+        send_allocation_error(io::Error::from_raw_os_error(ERROR_BUFFER_OVERFLOW as i32)).unwrap();
+        let err = send_allocation_error(io::Error::from_raw_os_error(ERROR_HANDLE_EOF as i32))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_HANDLE_EOF as i32));
+    }
+
+    #[tokio::test]
+    async fn cancelled_receiver_preserves_one_shot_wait_and_notification() {
+        let readable = Notify::new();
+        let mut armed = false;
+        let arms = Cell::new(0);
+        let arm = || arms.set(arms.get() + 1);
+        for _ in 0..8 {
+            assert!(poll!(Box::pin(wait_readable(&mut armed, &readable, arm))).is_pending());
+        }
+        {
+            let mut wait = Box::pin(wait_readable(&mut armed, &readable, arm));
+            assert!(poll!(&mut wait).is_pending());
+            readable.notify_one();
+            // select! takes another branch after the callback wakes this waiter.
+        }
+        assert!(poll!(Box::pin(wait_readable(&mut armed, &readable, arm))).is_ready());
+        assert_eq!(arms.get(), 1);
+        assert!(poll!(Box::pin(wait_readable(&mut armed, &readable, arm))).is_pending());
+        assert_eq!(arms.get(), 2);
     }
 }

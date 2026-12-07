@@ -1,5 +1,20 @@
 # 更新记录
 
+## v0.5.4-dev.40 · Windows x64 / Android ARM64
+
+- 修复 TUN 高负载及长运行断流与 DNS 超时问题：
+  - 将 UDP 53（DNS）与常规流上限解耦（普通 TCP/UDP 流上限升至 `4096`，DNS 独立 `256` 并发配额且应答后立即释放 worker，消除 30 秒僵尸 DNS 占满流配额导致的 `no such host`）。
+  - 修复国内加速 DoH 分类持全局互斥锁做网络 I/O 导致的队头阻塞：改为短锁取放空闲连接并加严格超时（复用 3 秒 / 新建 5 秒）；DoH 瞬时分类失败时安全回落至非中国代理规则，不阻断连接也不直连泄露。
+  - 修复 Windows Wintun 发送环满（`ERROR_BUFFER_OVERFLOW`）时直接终止整个 TUN 协议栈的问题，按背压丢包处理；修复 `recv_packet` 在 `select!` 取消下的唤醒竞争。
+  - `FakeIpPool` 起始分配地址由 `198.18.0.2` 调整为 `198.18.0.3`（共 `65532` 个），避免与 TUN DNS 服务器 IP `198.18.0.2` 冲突。
+- 强化长连接稳定性与建连可靠性：
+  - TUN `smoltcp` 开启 30 秒本地 TCP Keep-Alive（保留 120 秒超时），出站 TCP socket 开启 30s/10s OS Keep-Alive，防止静默长连接被误杀或被 NAT 静默回收。
+  - 出站 TCP 拨号按 IPv4 优先于 IPv6 稳定排序，单地址建连限时 10 秒，避免无 IPv6 路由时阻塞 21 秒。
+  - `tcp_flow` 在中继或桥接读写异常退出时统一向本机客户端发送 TCP RST，避免应用层干等超时。
+- 实现 Windows 端代理链之间、代理链与单节点之间的毫秒级无感热切换：
+  - 解除代理链激活时选择单节点的 `409` 拦截，在节点列表点击单节点自动停用代理链并热切。
+  - `smartvpn-native-windows` 支持内存编译并原子替换 `SmartVPN` 主出站，全程不拆建 Wintun 网卡、WFP/NRPT 与监听端口，既有 TCP 长连接不断开。
+
 ## v0.5.4-dev.39 · Windows x64 / Android ARM64
 
 - Android 纯 Rust TUN 引擎启动失败时显示具体错误，便于定位原先仅显示 `code -2` 的故障。

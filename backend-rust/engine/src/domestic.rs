@@ -7,8 +7,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use std::{io, net::IpAddr};
-use tokio::sync::Mutex;
+use std::{io, net::IpAddr, sync::Mutex, time::Duration};
+use tokio::time::timeout;
 
 pub fn prefix(line: &str) -> io::Result<(IpAddr, u8)> {
     let invalid = || {
@@ -93,6 +93,8 @@ fn domestic_dns(name: &str) -> bool {
 }
 
 type Sender = SendRequest<Empty<Bytes>>;
+const REUSED_DOH_TIMEOUT: Duration = Duration::from_secs(3);
+const NEW_DOH_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct DohEndpoint<'a> {
     address: &'a str,
@@ -194,31 +196,55 @@ impl<'a> DohEndpoint<'a> {
         tls: &TlsConfig,
         req: http::Request<Empty<Bytes>>,
     ) -> io::Result<Bytes> {
-        let mut slot = self.sender.lock().await;
-        // Taking the sender also discards a half-read exchange if the caller is cancelled.
-        if let Some(mut tx) = slot.take() {
-            if tx.ready().await.is_ok() {
-                match exchange(&mut tx, req.clone()).await {
-                    Ok(bytes) => {
-                        *slot = Some(tx);
-                        return Ok(bytes);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
-                    Err(e) => return Err(e),
+        // End the lock's scope before awaiting. Cancellation drops only this request's sender.
+        let idle = self.sender.lock().expect("DoH sender poisoned").take();
+        if let Some(mut tx) = idle {
+            let reused = timeout(REUSED_DOH_TIMEOUT, async {
+                tx.ready().await.map_err(io::Error::other)?;
+                exchange(&mut tx, req.clone()).await
+            })
+            .await;
+            match reused {
+                Ok(Ok(bytes)) => {
+                    self.cache_sender(tx);
+                    return Ok(bytes);
                 }
+                Ok(Err(err)) => eprintln!(
+                    "DoH {}: retrying failed idle connection: {err}",
+                    self.server_name
+                ),
+                Err(_) => eprintln!(
+                    "DoH {}: idle connection timed out, reconnecting",
+                    self.server_name
+                ),
             }
         }
-        // An idle connection may have closed. Only the reused connection is retried.
         let target = TargetAddr::Ip(self.address.parse().map_err(io::Error::other)?);
-        let raw = resolver.dial_tcp(&target).await?;
-        let stream = connect_tls(raw, self.server_name, tls).await?;
-        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(io::Error::other)?;
-        tokio::spawn(conn);
-        let bytes = exchange(&mut tx, req).await?;
-        *slot = Some(tx);
-        Ok(bytes)
+        timeout(NEW_DOH_TIMEOUT, async {
+            let raw = resolver.dial_tcp(&target).await?;
+            let stream = connect_tls(raw, self.server_name, tls).await?;
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(io::Error::other)?;
+            tokio::spawn(conn);
+            let bytes = exchange(&mut tx, req).await?;
+            self.cache_sender(tx);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DoH {}: new connection timed out", self.server_name),
+            )
+        })?
+    }
+
+    fn cache_sender(&self, tx: Sender) {
+        self.sender
+            .lock()
+            .expect("DoH sender poisoned")
+            .get_or_insert(tx);
     }
 
     async fn lookup(
@@ -436,6 +462,59 @@ pub(crate) mod tests {
         .await
         .unwrap();
         server.assert_connections(1);
+    }
+
+    #[tokio::test]
+    async fn stalled_doh_reuse_and_reconnect_allow_other_lookups() {
+        let (server, client) = MockDoh::new().await;
+        let stalled = tokio::sync::Notify::new();
+        let retry_stalled = tokio::sync::Notify::new();
+        let upstream = async {
+            let mut first = server.accept().await;
+            answer_query(&mut first, "warm.test", 1, Some("192.0.2.1")).await;
+            expect_query(&mut first, "slow.test", 1).await;
+            stalled.notify_one();
+
+            let mut fast = server.accept().await;
+            answer_query(&mut fast, "fast.test", 1, Some("192.0.2.2")).await;
+            let mut retry = server.accept().await;
+            expect_query(&mut retry, "slow.test", 1).await;
+            retry_stalled.notify_one();
+            answer_query(&mut fast, "during-retry.test", 1, Some("192.0.2.2")).await;
+            // Keep both slow sockets open until the client's own deadlines expire.
+            answer_query(&mut fast, "after.test", 1, Some("192.0.2.2")).await;
+        };
+        let lookup = |name| client.encrypted_address(server.as_ref(), name);
+        let slow = async {
+            lookup("warm.test").await.unwrap();
+            assert_eq!(
+                lookup("slow.test").await.unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            lookup("after.test").await.unwrap();
+        };
+        let fast = async {
+            for (gate, name) in [
+                (&stalled, "fast.test"),
+                (&retry_stalled, "during-retry.test"),
+            ] {
+                gate.notified().await;
+                let (ip, _) = timeout(Duration::from_secs(2), lookup(name))
+                    .await
+                    .expect("unrelated DoH lookup blocked")
+                    .unwrap();
+                assert_eq!(ip, "192.0.2.2".parse::<IpAddr>().unwrap());
+            }
+        };
+        timeout(
+            REUSED_DOH_TIMEOUT + NEW_DOH_TIMEOUT + Duration::from_secs(4),
+            async {
+                tokio::join!(upstream, slow, fast);
+            },
+        )
+        .await
+        .expect("stalled DoH request did not time out");
+        server.assert_connections(3);
     }
 
     #[tokio::test]

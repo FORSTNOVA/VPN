@@ -5,7 +5,7 @@ use std::{
 };
 
 const BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);
-const CAPACITY: usize = 65533;
+const CAPACITY: usize = 65532;
 
 pub struct FakeIpPool {
     capacity: usize,
@@ -46,7 +46,7 @@ impl FakeIpPool {
             s.names.remove(&old);
             ip
         } else {
-            Ipv4Addr::from(BASE + 2 + s.order.len() as u32)
+            Ipv4Addr::from(BASE + 3 + s.order.len() as u32)
         };
         s.order.push_back(ip);
         s.addresses.insert(ip, domain.clone());
@@ -152,6 +152,21 @@ pub fn sniff_http_host(prefix: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fake_ip_skips_tun_dns_through_exhaustion_and_reuse() {
+        let pool = FakeIpPool::default();
+        let first = pool.allocate("first");
+        assert_eq!(first, Ipv4Addr::new(198, 18, 0, 3));
+        for offset in 4..=65534 {
+            assert_eq!(
+                pool.allocate(&offset.to_string()),
+                Ipv4Addr::from(BASE + offset)
+            );
+        }
+        assert_eq!(pool.allocate("recycled"), first);
+        assert_eq!(pool.lookup(Ipv4Addr::new(198, 18, 0, 2).into()), None);
+    }
+
     #[test]
     fn fake_ip_eviction() {
         let pool = FakeIpPool::new(2);

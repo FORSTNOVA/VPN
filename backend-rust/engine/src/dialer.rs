@@ -6,6 +6,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
+    time::Duration,
 };
 
 use tokio::{
@@ -219,9 +220,28 @@ pub(crate) async fn resolve_endpoint((host, port): (&str, u16)) -> io::Result<st
     Ok(tokio::net::lookup_host((host,port)).await?.collect::<Vec<_>>().into_iter())
 }
 
-// Like TcpStream::connect, try the resolved addresses in order. Protection
-// and socket creation errors are fatal before any connect attempt.
+async fn connect_with_timeout(
+    addr: SocketAddr,
+    connect: impl Future<Output = io::Result<TcpStream>>,
+) -> io::Result<TcpStream> {
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("TCP connect timeout for {addr}"),
+            )
+        })?
+}
+
+// Prefer IPv4 while preserving resolver order within each family.
+// Socket setup errors are fatal. Only connection failures advance to the next address.
 async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<TcpStream> {
+    let mut addresses: Vec<_> = addresses.collect();
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
     let mut error = io::Error::new(io::ErrorKind::InvalidInput, "no TCP target addresses");
     for addr in addresses {
         let socket = socket2::Socket::new(
@@ -234,10 +254,9 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
         #[cfg(windows)]
         if !addr.ip().is_loopback() { bind_windows_egress(&socket, addr.ip())?; }
         socket.set_nonblocking(true)?;
-        match TcpSocket::from_std_stream(socket.into())
-            .connect(addr)
-            .await
-        {
+        socket.set_tcp_keepalive(&keepalive)?;
+        let socket = TcpSocket::from_std_stream(socket.into());
+        match connect_with_timeout(addr, socket.connect(addr)).await {
             Ok(stream) => return Ok(stream),
             Err(err) => error = err,
         }
@@ -278,4 +297,31 @@ pub trait UdpPacketSocket: Send + Sync {
 
 pub trait OutboundUdpDialer: Send + Sync {
     fn dial_udp(&self) -> BoxFuture<'_, io::Result<Box<dyn UdpPacketSocket>>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_prefers_first_ipv4_and_enables_keepalive() {
+        let ipv6 = TcpListener::bind("[::1]:0").await.unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = [&ipv6, &first, &second].map(|s| s.local_addr().unwrap());
+        let stream = connect_addresses(addresses.into_iter()).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addresses[1]);
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stalled_connect_reports_timed_out_with_address() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let err = connect_with_timeout(addr, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), format!("TCP connect timeout for {addr}"));
+    }
 }

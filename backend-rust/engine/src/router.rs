@@ -522,19 +522,22 @@ impl Router {
         let mut direct_addr = None;
         if let Some((crate::rule::Rule::China, _)) = selected {
             let addr = match real_ip {
-                Some(ip) => SocketAddr::new(ip, target.port()),
+                Some(ip) => Ok(SocketAddr::new(ip, target.port())),
                 None => {
-                    self.classify_address(
-                        host.as_deref().expect("domain classification candidate"),
-                        target.port(),
-                    )
-                    .await?
+                    let host = host.as_deref().expect("domain classification candidate");
+                    self.classify_address(host, target.port()).await.inspect_err(|err| {
+                        eprintln!("domestic classification failed for {host}, falling back to non-China rules: {err}");
+                    })
                 }
             };
-            if self.rules.china.contains(addr.ip()) {
-                direct_addr = Some(addr);
-            } else {
-                selected = self.rules.match_rule(&ctx, false, country.as_deref());
+            match addr {
+                Ok(addr) if self.rules.china.contains(addr.ip()) => direct_addr = Some(addr),
+                other => {
+                    selected = self.rules.match_rule(&ctx, false, country.as_deref());
+                    if other.is_err() && matches!(selected, Some((_, RuleAction::Direct))) {
+                        return Ok((&RuleAction::Reject, target.clone()));
+                    }
+                }
             }
         }
         let action = selected.map(|(_, a)| a).ok_or_else(|| {
@@ -558,6 +561,28 @@ impl Router {
 mod domestic_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn failed_doh_classification_preserves_proxy_domain_and_never_falls_back_to_direct() {
+        for (last_rule, expected) in [
+            ("MATCH,SmartVPN", RuleAction::Proxy("SmartVPN".into())),
+            ("MATCH,REJECT", RuleAction::Reject),
+            ("MATCH,DIRECT", RuleAction::Reject),
+        ] {
+            let rules = RuleSet::from_clash_lines(
+                &["GEOIP,CN,DIRECT", last_rule],
+                crate::domestic::Ranges::new(&["192.0.2.0/24".into()]).unwrap(),
+            )
+            .unwrap();
+            let mut router = Router::new(rules, HashMap::new());
+            router.classification_proxy = Some(Arc::new(crate::proxy_group::Reject));
+            let target = TargetAddr::domain("overseas.test", 443);
+            let src = SocketAddr::from(([127, 0, 0, 1], 4321));
+            let (action, dest) = router.route(src, &target, None, None, false).await.unwrap();
+            assert_eq!(action, &expected);
+            assert_eq!(dest, target);
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_classification_shares_one_normalized_doh_request() {

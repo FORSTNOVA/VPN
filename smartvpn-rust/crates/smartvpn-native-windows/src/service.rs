@@ -28,12 +28,13 @@ use tokio::runtime::Runtime as Tokio;
 mod dns_guard;
 type Dialer = Arc<dyn OutboundDialer>;
 struct Selection {
-    members: HashMap<String, Dialer>,
+    members: RwLock<HashMap<String, Dialer>>,
     active: RwLock<String>,
 }
 impl Selection {
     fn current(&self) -> Dialer {
-        self.members[&*self.active.read().unwrap()].clone()
+        let members = self.members.read().unwrap();
+        members[&*self.active.read().unwrap()].clone()
     }
 }
 impl OutboundDialer for Selection {
@@ -176,10 +177,21 @@ fn with_mixed<T>(nodes: &[Value], f: impl FnOnce(u16) -> Result<T>) -> Result<T>
     task.abort();
     r
 }
+// Entries from the live main graph shadow their startup descriptions and probe paths.
+struct MainProfile {
+    cfg: Value,
+    router: Arc<Router>,
+}
+
+fn proxy_rows(cfg: &Value) -> impl Iterator<Item = &Value> {
+    cfg["proxies"].as_array().unwrap().iter().chain(cfg["proxy-groups"].as_array().unwrap())
+}
+
 struct Control {
     session_id: String,
     retired_bytes: Mutex<(u64, u64)>,
     cfg: Value,
+    main: RwLock<Option<MainProfile>>,
     selection: Arc<Selection>,
     router: Arc<Router>,
     rt: tokio::runtime::Handle,
@@ -188,18 +200,65 @@ impl Control {
     async fn delay(&self, raw_url: &str) -> Result<Value> {
         let url = url::Url::parse(&format!("http://localhost{raw_url}"))?;
         let name = url.path().strip_prefix("/proxies/").and_then(|p| p.strip_suffix("/delay")).context("invalid delay endpoint")?;
-            let name = percent_encoding::percent_decode_str(name).decode_utf8()?;
-            let query: HashMap<_, _> = url.query_pairs().collect();
-            let dest = query.get("url").context("missing delay URL")?;
-            let timeout = query.get("timeout").context("missing timeout")?.parse()?;
-            let dialer = self
-                .router
-                .outbounds
-                .get(name.as_ref())
-                .context("unknown probe node")?;
-        let (first, unified) = smartvpn_engine::probe_latency_pair(dialer, dest, timeout).await?;
+        let name = percent_encoding::percent_decode_str(name).decode_utf8()?;
+        let query: HashMap<_, _> = url.query_pairs().collect();
+        let dest = query.get("url").context("missing delay URL")?;
+        let timeout = query.get("timeout").context("missing timeout")?.parse()?;
+        let dialer = self.probe_dialer(&name)?;
+        let (first, unified) = smartvpn_engine::probe_latency_pair(&dialer, dest, timeout).await?;
         Ok(json!({"delay":unified,"overall":first}))
     }
+    fn probe_dialer(&self, name: &str) -> Result<Dialer> {
+        let main = self.main.read().unwrap();
+        let members = self.selection.members.read().unwrap();
+        members.get(name)
+            .or_else(|| main.as_ref().and_then(|m| m.router.outbounds.get(name)))
+            .or_else(|| self.router.outbounds.get(name))
+            .cloned().with_context(|| format!("unknown probe node {name}"))
+    }
+
+    fn swap_main_outbound(&self, active: &str, nodes: &[Value]) -> Result<()> {
+        let mut cfg = json!({"mixed-port":0,"proxies":[],"proxy-groups":[],"rules":[format!("MATCH,{active}")]});
+        smartvpn_runtime::install_chain_members(&mut cfg, nodes);
+        let router = build_router_from_clash_yaml(&cfg.to_string(), None)?.router;
+        // Dependencies belong to the chain. Only top-level exits may be selected directly.
+        let mut dependencies = std::collections::HashSet::new();
+        for node in nodes {
+            if let Some(parent) = node["dialer-proxy"].as_str() {
+                dependencies.insert(parent);
+            }
+            if let Some(children) = node["proxies"].as_array() {
+                for child in children {
+                    dependencies.insert(child.as_str().context("invalid chain group member")?);
+                }
+            }
+        }
+        for dependency in &dependencies {
+            ensure!(router.outbounds.contains_key(*dependency), "unknown outbound dependency {dependency}");
+        }
+        let mut members = HashMap::new();
+        let mut choices = Vec::new();
+        for node in nodes {
+            let name = node["name"].as_str().context("missing outbound name")?;
+            let dialer = router.outbounds.get(name).with_context(|| format!("unsupported outbound {name}"))?;
+            if !dependencies.contains(name) {
+                choices.push(name);
+                members.insert(name.to_owned(), dialer.clone());
+            }
+        }
+        ensure!(members.contains_key(active), "unknown selectable exit {active}");
+        cfg["proxy-groups"].as_array_mut().unwrap().push(json!({"name":"SmartVPN","type":"select","proxies":choices}));
+
+        // All readers use the same lock order: profile, members, active.
+        let mut main = self.main.write().unwrap();
+        let mut loaded = self.selection.members.write().unwrap();
+        let mut current = self.selection.active.write().unwrap();
+        *loaded = members;
+        *current = active.to_owned();
+        *main = Some(MainProfile { cfg, router });
+        Ok(())
+    }
+
     fn connections(&self, record: Option<&mut dyn FnMut(&Value) -> Result<()>>) -> Result<Value> {
         let mut retired = self.retired_bytes.lock().unwrap();
         let (mut up, mut down) = *retired;
@@ -251,17 +310,13 @@ impl Control {
         }
         if path == "/proxies" {
             let mut records = serde_json::Map::new();
-            for row in self.cfg["proxies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .chain(self.cfg["proxy-groups"].as_array().unwrap())
-            {
+            let main = self.main.read().unwrap();
+            for row in proxy_rows(&self.cfg).chain(main.iter().flat_map(|m| proxy_rows(&m.cfg))) {
                 let name = row["name"].as_str().context("missing proxy name")?;
-                records.insert(name.to_owned(), self.describe(name)?);
+                records.insert(name.to_owned(), self.describe_row(row));
             }
             for name in ["DIRECT", "REJECT"] {
-                records.insert(name.to_owned(), self.describe(name)?);
+                records.insert(name.to_owned(), json!({"name":name,"type":name}));
             }
             return Ok((200, json!({"proxies":records})));
         }
@@ -272,46 +327,52 @@ impl Control {
         if req.method() == &tiny_http::Method::Put && name == "SmartVPN" {
             let body: Value = serde_json::from_reader(req.as_reader())?;
             let n = body["name"].as_str().context("missing group selection")?;
-            ensure!(
-                self.selection.members.contains_key(n),
-                "unknown selectable node {n}"
-            );
+            let members = self.selection.members.read().unwrap();
+            if !members.contains_key(n) {
+                return Ok((404, json!({"code":"member_not_loaded","message":format!("unknown selectable node {n}")})));
+            }
             *self.selection.active.write().unwrap() = n.into();
             return Ok((202, json!({"message":format!("selected proxy {n} for SmartVPN")})));
         }
         Ok((200, self.describe(&name)?))
     }
     fn describe(&self, name: &str) -> Result<Value> {
-        if let Some(g) = self.cfg["proxy-groups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|g| g["name"] == name)
+        let main = self.main.read().unwrap();
+        if let Some(row) = main.iter().flat_map(|m| proxy_rows(&m.cfg)).chain(proxy_rows(&self.cfg))
+            .find(|row| row["name"] == name)
         {
-            let active = if name == "SmartVPN" {
-                json!(*self.selection.active.read().unwrap())
-            } else {
-                g["proxies"][0].clone()
-            };
-            return Ok(json!({"name":name,"type":g["type"],"all":g["proxies"],"now":active}));
-        }
-        let node = self.cfg["proxies"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == name);
-        if let Some(p) = node {
-            return Ok(json!({"name":name,"type":p["type"]}));
+            return Ok(self.describe_row(row));
         }
         ensure!(matches!(name, "DIRECT" | "REJECT"), "unknown node {name}");
         Ok(json!({"name":name,"type":name}))
     }
+
+    fn describe_row(&self, row: &Value) -> Value {
+        let mut desc = json!({"name":row["name"],"type":row["type"]});
+        if let Some(choices) = row["proxies"].as_array() {
+            desc["all"] = json!(choices);
+            desc["now"] = if row["name"] == "SmartVPN" {
+                json!(*self.selection.active.read().unwrap())
+            } else {
+                row["proxies"][0].clone()
+            };
+        }
+        desc
+    }
 }
 impl TunnelDataPlane for Windows {
+    fn swap_main_outbound(&mut self, active: &str, nodes: &[Value]) -> Result<bool> {
+        let Some(kernel) = &self.kernel else { return Ok(false) };
+        kernel.state.swap_main_outbound(active, nodes)?;
+        Ok(true)
+    }
+
     fn warp_path(&self, existing: Option<&Value>) -> Result<smartvpn_engine::warp::LivePath> {
         let kernel = self.kernel.as_ref().context("请先连接代理节点")?;
+        let main = kernel.state.main.read().unwrap();
+        let router = main.as_ref().map_or(&kernel.state.router, |m| &m.router);
         let active = kernel.state.selection.active.read().unwrap();
-        let path = kernel.state.router.warp_underlay(&active, existing)?;
+        let path = router.warp_underlay(&active, existing)?;
         Ok(smartvpn_engine::warp::LivePath { runtime: kernel.rt.handle().clone(), path })
     }
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()> {
@@ -354,7 +415,7 @@ impl TunnelDataPlane for Windows {
             .context("empty selection")?
             .to_owned();
         let selection = Arc::new(Selection {
-            members,
+            members: RwLock::new(members),
             active: RwLock::new(active),
         });
         r.outbounds.insert("SmartVPN".into(), selection.clone());
@@ -411,6 +472,7 @@ impl TunnelDataPlane for Windows {
             session_id: smartvpn_runtime::token()?,
             retired_bytes: Mutex::default(),
             cfg,
+            main: RwLock::new(None),
             router,
             selection,
             rt: rt.handle().clone(),
@@ -544,4 +606,56 @@ pub fn run() -> Result<()> {
     println!("{}", serde_json::to_string(&runtime.bootstrap)?);
     io::stdout().flush()?;
     runtime.wait()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_live_selector_and_controller_view_together() -> Result<()> {
+        let socks = |name: &str| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
+        let single = socks("single");
+        let cfg = json!({"mixed-port":0,"proxies":[single],"proxy-groups":[
+            {"name":"SmartVPN","type":"select","proxies":["single"]}],"rules":["MATCH,SmartVPN"]});
+        let mut router = build_router_from_clash_yaml(&cfg.to_string(), None)?.router;
+        let initial = router.outbounds["single"].clone();
+        let selection = Arc::new(Selection {
+            members: RwLock::new(HashMap::from([("single".into(), initial.clone())])),
+            active: RwLock::new("single".into()),
+        });
+        Arc::get_mut(&mut router).unwrap().outbounds.insert("SmartVPN".into(), selection.clone());
+        let rt = runtime()?;
+        let control = Control {
+            session_id: String::new(), retired_bytes: Mutex::default(), cfg,
+            main: RwLock::new(None), selection, router, rt: rt.handle().clone(),
+        };
+        assert!(Arc::ptr_eq(&control.selection.current(), &initial));
+        let group = json!({"name":"first","type":"ordered-failover","proxies":["entry","backup"],
+            "url":"https://example.org/","hop-timeout":6});
+        let mut exit = socks("single");
+        exit["dialer-proxy"] = json!("first");
+        let start = std::time::Instant::now();
+        control.swap_main_outbound("single", &[socks("entry"), socks("backup"), group, exit])?;
+        let to_chain = start.elapsed();
+        let chain = control.selection.current();
+        assert!(!Arc::ptr_eq(&chain, &initial));
+        assert!(Arc::ptr_eq(&chain, &control.probe_dialer("single")?));
+        assert_eq!(control.describe("SmartVPN")?, json!({"name":"SmartVPN","type":"select","all":["single"],"now":"single"}));
+        assert_eq!(control.describe("first")?["all"], json!(["entry","backup"]));
+        assert!(!control.selection.members.read().unwrap().contains_key("entry"));
+        assert!(control.swap_main_outbound("missing", std::slice::from_ref(&single)).is_err());
+        assert!(Arc::ptr_eq(&chain, &control.selection.current()));
+
+        let start = std::time::Instant::now();
+        control.swap_main_outbound("other", &[single, socks("other")])?;
+        let to_single = start.elapsed();
+        assert_eq!(control.describe("SmartVPN")?, json!({"name":"SmartVPN","type":"select","all":["single","other"],"now":"other"}));
+        assert!(Arc::ptr_eq(&control.probe_dialer("other")?, &control.selection.current()));
+        assert!(!Arc::ptr_eq(&chain, &control.probe_dialer("single")?));
+        assert!(control.describe("first").is_err());
+        assert!(control.probe_dialer("entry").is_err());
+        eprintln!("local in-memory swap to chain {to_chain:?}, to single {to_single:?}");
+        Ok(())
+    }
 }
