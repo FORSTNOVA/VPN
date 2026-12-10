@@ -483,39 +483,53 @@ extension _NodesPage on _HomePageState {
       );
   }
 
-  String _warpRankingText(Map<String, dynamic> ranking) {
-    final rows = <String>[ranking['label'] as String];
-    final entries = ranking['entries'] as List;
-    for (var i = 0; i < entries.length; i++) {
-      final e = entries[i];
-      final country = e['exitCountry'] as String?;
-      final region = country == null ? '地区待测' : warpCountryLabel(country);
-      final speed = e['downloadMbps'] as num?;
-      final download = speed == null ? '下载未测' : '下载 ${speed.toStringAsFixed(2)} Mbps';
-      rows.add('${i + 1}. 【$region】${e['endpoint']}  ·  TCP + UDP ${e['successes']}/2\n'
-          '冷 ${e['coldMs']} ms  ·  热 ${e['warmMs']} ms  ·  UDP ${e['udpMs']} ms\n$download');
-    }
-    return rows.join('\n');
+  Widget _warpPool(BuildContext dialog, String name, String path, Map<String, dynamic> ranking) {
+    final entries = (ranking['entries'] as List).cast<Map<String, dynamic>>();
+    final unavailable = ranking['unavailable'] as Map<String, dynamic>? ?? const {};
+    final selected = warpSelectedEndpoint(ranking);
+    void act(String action, [String? endpoint]) => Navigator.pop(dialog, {
+      'action': action, 'name': name, 'path': path, if (endpoint != null) 'endpoint': endpoint,
+    });
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(ranking['label'] as String, style: Theme.of(dialog).textTheme.titleMedium),
+      if (entries.isEmpty) const Text('本批入口全部未测通。可复测本批地址，或重新优选获取新 IP。'),
+      if (selected != null) SelectableText('已选入口　$selected'),
+      for (final entry in entries) ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(entry['endpoint'] as String),
+        subtitle: Text([
+          '出口 IP　${entry['exitIp'] ?? '待复测'}　${entry['exitCountry'] == null ? '地区待测' : warpCountryLabel(entry['exitCountry'] as String)}',
+          'TCP + UDP ${entry['successes']}/2　冷 ${entry['coldMs']} ms　热 ${entry['warmMs']} ms　UDP ${entry['udpMs']} ms',
+          if (entry['downloadMbps'] != null) '下载 ${(entry['downloadMbps'] as num).toStringAsFixed(2)} Mbps'
+          else if (entry['downloadError'] != null) '下载测速失败　${entry['downloadError']}'
+          else '下载未测',
+        ].join('\n')),
+        trailing: entry['endpoint'] == selected ? const Icon(Icons.check)
+            : TextButton(onPressed: () => act('choose', entry['endpoint'] as String), child: const Text('选用')),
+      ),
+      for (final item in unavailable.entries) ListTile(
+        contentPadding: EdgeInsets.zero, title: Text('${item.key} · 未测通'), subtitle: Text(item.value as String)),
+      TextButton(onPressed: (path == 'direct' ? !_connected : _connected) ? () => act('retest') : null,
+          child: Text(path == 'direct' && _connected ? '断开后可复测本批 IP'
+              : path != 'direct' && !_connected ? '连接原前置路径后可复测' : '复测本批 IP')),
+    ]);
   }
 
   Future<void> _showWarp([ProxyNode? node]) async {
-    final name = node?.name;
-    final generating = name == null;
+    final generating = node == null;
     var viaCurrent = !generating && _connected;
-    final accepted = await showDialog<bool>(
+    var action = await showDialog<Map<String, dynamic>>(
       context: context,
       builder: (dialog) => StatefulBuilder(builder: (_, setDialogState) => AlertDialog(
-        title: Text(generating ? '生成 Cloudflare WARP 节点' : 'WARP IP 优选 · ${node!.name}'),
+        title: Text(generating ? '生成 Cloudflare WARP 节点' : 'WARP IP 优选 · ${node.name}'),
         content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
-          SelectableText(generating
-            ? 'SmartVPN 会向 Cloudflare 注册设备公钥，并通过实际隧道测试入口。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'
-            : '使用「${node!.displayName}」已有的密钥测试入口，按前置路径保存最多三个 TCP 和 UDP 双验证通过的入口，连接时使用对应路径的第一名。'),
-          const Text('测试节点已有入口，并从 WARP 的两个 IPv4 网段各抽取 2 个新 IP。按成功次数和延迟选出最多 4 个入口，再通过各自的 WARP 隧道下载 2 MiB 排名。'),
+          if (generating) const SelectableText('SmartVPN 会向 Cloudflare 注册设备公钥。使用此服务须同意 Cloudflare 消费者服务条款。\n\nhttps://www.cloudflare.com/application/terms/'),
+          const Text('优选会测试已有入口和本次抽取的新 IP，记录实测出口 IP 与地区，并对最多 4 个入口测下载速度。'),
           if (node != null && node.warpRankings.isNotEmpty)
-            ExpansionTile(title: const Text('已保存的入口排名'), children: [
-              for (final ranking in node.warpRankings.values)
-                ListTile(title: SelectableText(_warpRankingText(ranking as Map<String, dynamic>))),
-            ]),
+            for (final group in node.warpRankings.entries)
+              ExpansionTile(title: Text('已保存的入口 · ${group.value['label']}'), children: [
+                _warpPool(dialog, node.name, group.key, group.value as Map<String, dynamic>),
+              ]),
           CheckboxListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('通过当前节点优选 WARP 入口'),
@@ -525,45 +539,41 @@ extension _NodesPage on _HomePageState {
           ),
         ])),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
-          FilledButton(onPressed: !generating && _connected && !viaCurrent ? null : () => Navigator.pop(dialog, true),
-              child: Text(generating ? '同意并生成' : '开始优选')),
+          TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+          FilledButton(onPressed: !generating && _connected && !viaCurrent ? null : () => Navigator.pop(dialog, {
+            'action': generating ? 'generate' : 'optimize', 'viaCurrent': viaCurrent,
+            if (node != null) 'name': node.name else 'acceptTerms': true,
+          }), child: Text(generating ? '同意并生成' : '重新优选')),
         ],
       )),
     );
-    if (accepted != true || !mounted) return;
-    late final operation = _request('POST', '/api/nodes/warp', body: generating
-        ? {'action': 'generate', 'acceptTerms': true, 'viaCurrent': viaCurrent}
-        : {'action': 'optimize', 'name': name, 'viaCurrent': viaCurrent});
-    await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialog) => FutureBuilder<Map<String, dynamic>>(
-        future: operation,
-        builder: (_, snapshot) {
-          final done = snapshot.connectionState == ConnectionState.done;
-          final result = snapshot.data;
-          return PopScope(
-            canPop: done,
-            child: AlertDialog(
-              title: Text(done ? (snapshot.hasError ? 'WARP 操作失败' : '已保存 WARP 入口')
-                  : (generating ? '正在注册并优选入口' : '正在优选入口')),
-              content: SingleChildScrollView(child: !done
-                  ? const LinearProgressIndicator()
-                  : snapshot.hasError
-                      ? SelectableText(snapshot.error.toString())
-                      : SelectableText([
-                          _warpRankingText(result!['ranking'] as Map<String, dynamic>),
-                          for (final error in result['downloadErrors'] as List)
-                            '下载测速失败　$error',
-                        ].join('\n'))),
-              actions: [if (done) TextButton(
-                onPressed: () => Navigator.pop(dialog, !snapshot.hasError), child: const Text('关闭'))],
-            ),
-          );
-        },
-      ),
-    );
+    if (action == null) return;
+    while (action != null && mounted) {
+      final choosing = action['action'] == 'choose';
+      final operation = _request('POST', '/api/nodes/warp', body: action);
+      action = await showDialog<Map<String, dynamic>>(
+        context: context, barrierDismissible: false,
+        builder: (dialog) => FutureBuilder<Map<String, dynamic>>(
+          future: operation,
+          builder: (_, snapshot) {
+            final done = snapshot.connectionState == ConnectionState.done;
+            final result = snapshot.data;
+            return PopScope(canPop: done, child: AlertDialog(
+              title: Text(!done ? (choosing ? '正在保存所选入口' : '正在测试 WARP 入口')
+                  : snapshot.hasError ? 'WARP 操作失败' : '已保存 WARP 入口'),
+              content: SingleChildScrollView(child: !done ? const LinearProgressIndicator()
+                  : snapshot.hasError ? SelectableText(snapshot.error.toString())
+                  : Column(mainAxisSize: MainAxisSize.min, children: [
+                      if (_connected) const Text('选择保存在本机，重新连接使用此路径时生效。'),
+                      _warpPool(dialog, result!['node']['name'] as String, result['path'] as String,
+                          result['ranking'] as Map<String, dynamic>),
+                    ])),
+              actions: [if (done) TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('关闭'))],
+            ));
+          },
+        ),
+      );
+    }
     if (!mounted) return;
     try {
       await _loadNodes();

@@ -613,12 +613,24 @@ mod tests {
         let original = store.warp_input(&request)?.unwrap();
         let mut winner = original.clone();
         winner["server"] = json!("162.159.192.42");
-        winner["warp-rankings"] = json!({"direct":{"label":"直连","entries":[]}});
+        let candidates = ["162.159.192.42:2408","192.0.2.7:500"].map(|endpoint| json!({
+            "endpoint":endpoint,"coldMs":50,"warmMs":20,"udpMs":10,"successes":2,
+            "exitIp":"203.0.113.9","exitCountry":"JP"}));
+        winner["warp-rankings"] = json!({"direct":{"label":"直连","entries":candidates}});
         store.save_generated(Some(&original),&winner)?;
+        let choose = serde_json::from_value(json!({"action":"choose","name":"sub-warp",
+            "path":"direct","endpoint":"192.0.2.7:500"}))?;
+        let prior = store.warp_input(&choose)?;
+        smartvpn_engine_core::warp::provision_blocking(choose, prior, None, |old,node|
+            store.save_generated(old,node).map_err(std::io::Error::other))?;
+        let chosen = store.warp_input(&request)?.unwrap();
+        assert_eq!(chosen["server"], "192.0.2.7");
+        assert_eq!(chosen["port"], 500);
+        assert_eq!(chosen["warp-rankings"]["direct"]["entries"], json!(candidates));
         drop(store);
         let mut store = Store::open(dir.path())?;
         publish(&store,&base)?;
-        assert_eq!(store.warp_input(&request)?,Some(winner.clone()));
+        assert_eq!(store.warp_input(&request)?,Some(chosen));
         assert!(store.manual_nodes()?.is_empty());
         base["ip"] = json!("10.8.0.3");
         publish(&store,&base)?;

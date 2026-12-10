@@ -56,8 +56,8 @@ impl NodeSpec {
         match self {
             Self::Profiled { node, identity, rankings } => {
                 if let Self::Warp(cfg) = node.as_mut() {
-                    if let Some(first) = rankings.get(&parent.key).and_then(|r| r.entries.first()) {
-                        cfg.peer = first.endpoint;
+                    if let Some(peer) = rankings.get(&parent.key).and_then(|r| r.peer()) {
+                        cfg.peer = peer;
                     }
                 }
                 let key = format!("{:x}", Sha256::digest(format!("{}/{}", parent.key, identity.key)));

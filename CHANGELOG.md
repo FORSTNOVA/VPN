@@ -1,5 +1,10 @@
 # 更新记录
 
+## v0.5.4-dev.43 · Windows x64 / Android ARM64
+
+- 修复 TUN 持续下载时 TCP 确认包排队导致的停顿。改动前 2 MiB 内存下载回归用例连续三次触发 5 秒超时，改动后三次均通过。64 MiB 内存 TUN 对照测试未显示明确的吞吐提升。
+- WARP 入口优选按路径保存本批全部候选、连通结果及实测出口 IP 和地区。可手动选择已测通的入口，也可只复测上次拉取的地址。
+
 ## v0.5.4-dev.42 · Windows x64 / Android ARM64
 
 - 修复 Windows 纯 Rust TUN 模式与系统移动热点（`icssvc` / `SharedAccess`）冲突导致的断网问题：

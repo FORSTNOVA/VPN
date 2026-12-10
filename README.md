@@ -2,17 +2,19 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可以导入多个订阅，为网站或应用分组指定直连、单个节点或 2–8 跳代理链。Windows 支持系统代理和 TUN，Android 通过系统 VPN 接管流量。
 
-## 下载 v0.5.4-dev.42（预发布）
+## 下载 v0.5.4-dev.43（预发布）
 
 | 平台 | 安装包 | 使用方式 |
 |---|---|---|
-| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.42/SmartVPN-0.5.4-dev.42-windows-x64.zip) | 解压后运行 `smartvpn_windows.exe` |
-| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.42/SmartVPN-0.5.4-dev.42-release-arm64-v8a.apk) | 安装后，首次连接时允许系统 VPN 权限请求 |
+| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.42-windows-x64.zip) | 解压后运行 `smartvpn_windows.exe` |
+| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.42-release-arm64-v8a.apk) | 安装后，首次连接时允许系统 VPN 权限请求 |
 
-校验下载文件时，请使用对应安装包的 SHA-256。[dev.42 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.42) · [该版本完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.42/CHANGELOG.md)
+校验下载文件时，请使用对应安装包的 SHA-256。[dev.43 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.43) · [该版本完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.43/CHANGELOG.md)
 
 ### 近期更新
 
+- **WARP 手动换入口（dev.43）**　优选会保存本批全部入口，列出测通入口的出口 IP 和地区。在线路页打开「WARP IP 优选」可选用其他入口，下次连接时生效。「复测本批 IP」保留当前选择和地址列表。
+- **TUN 持续下载（dev.43）**　修复持续下载时 TCP 确认包排队导致的停顿。
 - **热点与局域网共享（dev.42）**　Windows 和 Android 均可开启「允许局域网」，设置固定端口并复制代理地址，供同一网络的设备配置 HTTP 或 SOCKS5 代理。开关默认关闭。Windows TUN 同时修复了与系统移动热点共享的路由冲突。
 - **DNS 与长连接（dev.40–41）**　高负载下的 DNS 请求使用独立配额。浏览器查询 HTTPS、SVCB 等记录时，Fake-IP 解析器会返回空应答，避免把域名误报为不存在。Windows 可在连接期间切换单节点与代理链，保留已建立的 TCP 连接。
 - **节点与重连（dev.39）**　订阅刷新会区分重名节点。应用分组引用已失效的节点时，提示会指出需要修改的分组。Android 快速重连会等待上一次隧道关闭。
@@ -46,7 +48,7 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可�
 ## 核心特性
 
 - **出口 IP 检测**可从节点详情查询出口 IP、归属地、ASN 与 IPPure 风险分，并与 Cloudflare 观测到的出口对照。
-- **Cloudflare WARP 入口优选**（Windows / Android）。每个原生 WARP 节点的详情都有「WARP IP 优选」，手动节点和订阅节点均可使用。除节点配置的入口外，每轮还从 WARP 的两个 IPv4 接入网段各抽取两个地址。订阅节点的优选结果保存在本机；同一节点的源配置发生变化后需要重新测速。在线路页选择「生成 WARP 节点」，同意条款后设备直连注册公钥。可直连优选，也可通过支持 UDP 的当前节点或代理链测试。每个候选入口测两轮，分别记录首次 HTTPS、复用连接 HTTPS 和隧道内 UDP DNS 延迟。按成功次数、热请求延迟、UDP 延迟和冷请求延迟选出最多四个入口，各自通过 WARP 隧道从 Cloudflare 串行下载 2 MiB，测速正文合计最多 8 MiB。完整下载成功的入口先按探测成功次数排序，同次数时按「热请求延迟 + 2 MiB 下载耗时的四分之一」从低到高排序，兼顾网页响应和下载速度。直连和每条前置路径各保存前三名，连接时使用匹配路径的第一名。入口排名展示出口地区、延迟和下载速率。已有节点可点「重新优选入口」复用密钥并更新排名。
+- **Cloudflare WARP 入口优选**（Windows / Android）。每个原生 WARP 节点的详情都有「WARP IP 优选」，手动节点和订阅节点均可使用。除节点配置的入口外，每轮还从 WARP 的两个 IPv4 接入网段各抽取两个地址。订阅节点的优选结果保存在本机；同一节点的源配置发生变化后需要重新测速。在线路页选择「生成 WARP 节点」，同意条款后设备直连注册公钥。可直连优选，也可通过支持 UDP 的当前节点或代理链测试。每个候选入口测两轮，分别记录首次 HTTPS、复用连接 HTTPS 和隧道内 UDP DNS 延迟。按成功次数、热请求延迟、UDP 延迟和冷请求延迟选出最多四个入口，各自通过 WARP 隧道从 Cloudflare 串行下载 2 MiB，测速正文合计最多 8 MiB。完整下载成功的入口先按探测成功次数排序，同次数时按「热请求延迟 + 2 MiB 下载耗时的四分之一」从低到高排序，兼顾网页响应和下载速度。直连和每条前置路径分别保存本次全部候选。每个测通的入口显示 Cloudflare 实测的出口 IP 和地区。入口失效时，可在「WARP IP 优选」中展开已保存的列表，选用其他地址并重新连接；「复测本批 IP」只测试已保存的地址。「重新优选」会复用密钥并抽取新地址。
 - **Cloudflare CDN 入口优选**（Windows / Android）。在使用 Cloudflare 的 WebSocket + TLS 节点详情中选择「CDN 入口优选」，可按 IPv4 或 IPv6 测试。节点详情使用 Cloudflare 服务域名的 DNS 应答。CFNext 面板使用当前节点 TLS 域名的 DNS 应答与订阅中同端口、同 TLS 和 WebSocket 域名的入口。域名入口通过系统 DNS 解析，结果与已有 IP 合并去重，对官方网段内全部不同候选地址逐个测 HTTPS 延迟并列出结果。可选择按延迟取前 1、3、5、10、20 个候选或全部通过检测的候选，与原入口各下载 2 MiB，按实测下载速度排序。测试链中节点时可指定已配置的前置首选路径。选择「存为节点」后，在线路列表或代理链编辑器选择新副本即可使用。
 - **CFNext 面板与上报**。在线路页打开「CFNext 面板 → 一键部署 Pages」，填写账户 ID、具有 Pages 编辑和 Workers KV Storage 编辑权限的令牌及面板密码。SmartVPN 创建独立 Pages 项目和专用 KV，保存生产域名并自动登录，即可开始 IP 优选。也可连接已有面板或部署单文件 Worker。保存的面板地址可在下次启动时再次选择，密码、API 令牌和会话不写入面板地址簿。从测速结果勾选入口后，可在同一个管理页追加到目标面板的自定义订阅，按 IP 和端口去重并回读确认。部署模块校验固定版本 Worker 的 SHA-256。[Next_Kit](https://github.com/PAICNI/Next_Kit) · [CFNext](https://github.com/PAICNI/CFNext/tree/ee96768ee553da3535d15ca69d607d29d98b8914)
   CFNext 由 PAICNI 开发。应用内的 Pages 资源来自原作者发布的 CFNext 3.1.8 单文件部署包。
@@ -80,7 +82,7 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可�
 
 ## 构建与测试
 
-要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.42 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.42)。在仓库根目录的 PowerShell 中执行：
+要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.43 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.43)。在仓库根目录的 PowerShell 中执行：
 
 ```powershell
 # Rust 单元测试

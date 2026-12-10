@@ -498,13 +498,13 @@ fn prepare_probe<P: TunnelDataPlane>(
             let path = if request.via_current() {
                 Some(plane.warp_path(existing.as_ref())?)
             } else {
-                ensure!(existing.is_none() || !plane.status()?.connected, "直连重新优选前请先断开连接");
+                ensure!(matches!(request, smartvpn_engine_core::warp::Request::Choose { .. }) || existing.is_none() || !plane.status()?.connected, "直连重新优选前请先断开连接");
                 None
             };
             let dir = store.dir.clone();
             return Ok(Box::new(move || {
                 let mut store = Store::background(&dir)?;
-                let summary = smartvpn_engine_core::warp::provision_blocking(existing, path, |prior, node| {
+                let summary = smartvpn_engine_core::warp::provision_blocking(request, existing, path, |prior, node| {
                     store.save_generated(prior, node).map_err(std::io::Error::other)
                 })?;
                 Ok(serde_json::to_vec(&summary)?)

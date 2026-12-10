@@ -827,7 +827,7 @@ impl ControlPlane {
             let st = self.state.lock().await;
             let nodes = st.all_proxy_values();
             let prior = match request.existing(&nodes) {
-                Ok(Some(_)) if st.connected && !request.via_current() => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
+                Ok(Some(_)) if st.connected && !request.via_current() && !matches!(request, smartvpn_engine::warp::Request::Choose { .. }) => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
                 Ok(v) => v.cloned(), Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
             };
             let underlay = if request.via_current() {
@@ -841,7 +841,7 @@ impl ControlPlane {
             } else { None };
             (prior, underlay)
         };
-        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move {
+        match smartvpn_engine::warp::provision(request, prior, underlay, |old, node| async move {
             let mut st = self.state.lock().await;
             Self::save_generated(&mut st, old.as_ref(), &node)
         }).await {

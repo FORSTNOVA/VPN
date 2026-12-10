@@ -13,6 +13,7 @@ class _Service {
   final Map<String, dynamic> state;
   final patches = <Map<String, dynamic>>[];
   final probe = Completer<Map<String, dynamic>>();
+  late Map<String, dynamic> Function(Map<String, dynamic>) warp;
 
   Future<Map<String, dynamic>> request(String method, String route,
       {Map<String, dynamic>? body}) async {
@@ -34,6 +35,7 @@ class _Service {
           'kernelLogs': []
         },
       ('POST', '/api/nodes/chain/probe') => await probe.future,
+      ('POST', '/api/nodes/warp') => warp(body!),
       ('PUT', '/api/settings') => save(body!),
       _ => throw UnsupportedError('$method $route'),
     };
@@ -82,6 +84,44 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  testWidgets('WARP switches a saved endpoint and retests the same batch', (tester) async {
+    final service = await _pumpHome(tester, {});
+    final actions = <Map<String, dynamic>>[];
+    const a = '192.0.2.1:2408';
+    const b = '192.0.2.2:500';
+    service.warp = (body) {
+      actions.add(body);
+      final exhausted = body['action'] == 'retest';
+      return {
+        'node': {'name': 'W'}, 'path': 'direct',
+        'ranking': {
+          'label': '直连', 'selected': actions.length == 1 ? a : b,
+          'entries': [
+            if (!exhausted) for (final endpoint in [a, b]) {
+              'endpoint': endpoint, 'exitIp': '203.0.113.1', 'exitCountry': 'JP',
+              'successes': 2, 'coldMs': 20, 'warmMs': 10, 'udpMs': 5,
+            },
+          ],
+          'unavailable': {if (exhausted) a: 'UDP 超时', if (exhausted) b: 'UDP 超时'},
+        },
+      };
+    };
+    await tap(tester, nav('线路'));
+    await tap(tester, find.text('生成 WARP'));
+    await tap(tester, find.text('同意并生成'));
+    expect(find.textContaining('日本 JP'), findsNWidgets(2));
+    expect(find.textContaining('203.0.113.1'), findsNWidgets(2));
+    await tap(tester, find.text('选用'));
+    expect(actions.last, {'action': 'choose', 'name': 'W', 'path': 'direct', 'endpoint': b});
+    expect(find.text('已选入口　$b'), findsOneWidget);
+    await tap(tester, find.text('复测本批 IP'));
+    expect(actions.last, {'action': 'retest', 'name': 'W', 'path': 'direct'});
+    expect(find.textContaining('本批入口全部未测通'), findsOneWidget);
+    expect(find.text('选用'), findsNothing);
+    await tap(tester, find.text('关闭'));
+    expect(tester.takeException(), isNull);
+  });
+
   test('hotspot gateway ranks first and only usable IPv4 addresses remain', () {
     expect(rankLanIpv4Addresses([
       '10.0.0.3', '192.168.137.42', '127.1.2.3', '169.254.1.1',

@@ -19,6 +19,13 @@ void main() {
       }});
       expect(node.name, data['name']);
       expect(node.displayName, '【中国大陆 CN / 美国 US】Cloudflare WARP 12345678');
+      final switched = ProxyNode.fromJson({...data, 'exitCountry': 'CN', 'warpRankings': {
+        'direct': {'selected': '192.0.2.2:500', 'entries': [
+          {'endpoint': '192.0.2.1:500', 'exitCountry': 'CN'},
+          {'endpoint': '192.0.2.2:500', 'exitCountry': 'JP'},
+        ]},
+      }});
+      expect(switched.displayName, '【日本 JP】Cloudflare WARP 12345678');
     });
     test('reads every field the local service sends', () {
       final node = ProxyNode.fromJson(const {

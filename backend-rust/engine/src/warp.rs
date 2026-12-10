@@ -45,11 +45,15 @@ pub enum Request {
         #[serde(default, rename = "viaCurrent")]
         via_current: bool,
     },
+    Choose { name: String, path: String, endpoint: SocketAddr },
+    Retest { name: String, path: String },
 }
 impl Request {
     pub fn via_current(&self) -> bool {
         match self {
             Self::Generate { via_current, .. } | Self::Optimize { via_current, .. } => *via_current,
+            Self::Choose { .. } => false,
+            Self::Retest { path, .. } => path != "direct",
         }
     }
     pub fn existing<'a>(&self, nodes: &'a [Value]) -> io::Result<Option<&'a Value>> {
@@ -58,7 +62,7 @@ impl Request {
             Self::Generate {
                 accept_terms: false, ..
             } => Err(io::Error::other("请先同意 Cloudflare WARP 服务条款")),
-            Self::Optimize { name, .. } => nodes
+            Self::Optimize { name, .. } | Self::Choose { name, .. } | Self::Retest { name, .. } => nodes
                 .iter()
                 .find(|n| n["type"] == "warp" && n["name"] == *name)
                 .map(Some)
@@ -186,18 +190,31 @@ pub struct Measurement {
     pub endpoint: SocketAddr,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<IpAddr>,
     pub cold_ms: u64,
     pub warm_ms: u64,
     pub udp_ms: u64,
     pub successes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_mbps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<String>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Ranking {
     pub label: String,
     pub entries: Vec<Measurement>,
+    pub selected: Option<SocketAddr>,
+    #[serde(default)]
+    pub unavailable: std::collections::BTreeMap<SocketAddr, String>,
+}
+
+impl Ranking {
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.selected.or_else(|| self.entries.first().map(|entry| entry.endpoint))
+    }
 }
 
 pub type Rankings = std::collections::BTreeMap<String, Ranking>;
@@ -260,6 +277,7 @@ pub struct LivePath {
 }
 
 pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
+    request: Request,
     existing: Option<Value>,
     path: Option<ProbePath>,
     mut save: impl FnMut(Option<Value>, Value) -> F + Send,
@@ -270,6 +288,18 @@ pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
         .map_err(|_| io::Error::other("WARP 入口优选正在进行"))?;
     if path.as_ref().is_some_and(|p| p.dialer.udp().is_none()) {
         return Err(io::Error::other("当前节点不支持 UDP 转发，无法测试 WARP 入口"));
+    }
+    if let Request::Choose { path, endpoint, .. } = &request {
+        let prior = existing.expect("choose resolves an existing WARP node");
+        let mut ranking: Ranking = serde_json::from_value(prior["warp-rankings"][path].clone())
+            .map_err(|e| io::Error::other(format!("无法读取该路径保存的 WARP 入口：{e}")))?;
+        if !ranking.entries.iter().any(|e| e.endpoint == *endpoint) {
+            return Err(io::Error::other("所选入口不在该路径本批已测通的列表中，请刷新列表"));
+        }
+        ranking.selected = Some(*endpoint);
+        let (node, summary) = store_ranking(prior.clone(), path, ranking);
+        save(Some(prior), node).await?;
+        return Ok(summary);
     }
     let node = match existing {
         Some(node) => node,
@@ -284,7 +314,8 @@ pub async fn provision<F: Future<Output = io::Result<()>> + Send>(
             node
         }
     };
-    let (optimized, summary) = select(&node, path).await.map_err(|e| {
+    let retest = match &request { Request::Retest { path, .. } => Some(path.as_str()), _ => None };
+    let (optimized, summary) = select(&node, path, retest).await.map_err(|e| {
         io::Error::other(format!(
             "节点「{}」已保存。所选路径优选失败：{e}",
             node["name"].as_str().unwrap()
@@ -314,7 +345,7 @@ async fn udp_delay(dialer: &Underlay) -> io::Result<u64> {
     }).await.map_err(|_| io::Error::other("UDP DNS 超时"))?
 }
 
-async fn trace_request(sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Empty<Bytes>>) -> io::Result<String> {
+async fn trace_request(sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Empty<Bytes>>) -> io::Result<(String, IpAddr)> {
     let request = http::Request::get("/cdn-cgi/trace")
         .header("Host", "1.1.1.1")
         .body(http_body_util::Empty::new()).map_err(io::Error::other)?;
@@ -332,10 +363,12 @@ async fn trace_request(sender: &mut hyper::client::conn::http1::SendRequest<http
     let country = trace.lines().find_map(|line| line.strip_prefix("loc="))
         .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_uppercase()))
         .ok_or_else(|| io::Error::other("trace 缺少有效出口地区"))?;
-    Ok(country.to_owned())
+    let ip = trace.lines().find_map(|line| line.strip_prefix("ip="))
+        .ok_or_else(|| io::Error::other("trace 缺少出口 IP"))?.parse().map_err(io::Error::other)?;
+    Ok((country.to_owned(), ip))
 }
 
-async fn trace_pair(dialer: &Underlay) -> io::Result<(u64, u64, String)> {
+async fn trace_pair(dialer: &Underlay) -> io::Result<(u64, u64, (String, IpAddr))> {
     let cold = std::time::Instant::now();
     let (mut sender, _driver) = timeout(Duration::from_secs(6), async {
         let stream = dialer.dial_tcp(&TargetAddr::Ip(SocketAddr::from(([1,1,1,1],443)))).await?;
@@ -353,7 +386,7 @@ async fn trace_pair(dialer: &Underlay) -> io::Result<(u64, u64, String)> {
     Ok((cold_ms, warm.elapsed().as_millis() as u64, country))
 }
 
-async fn measure(dialer: &Underlay) -> io::Result<(u64, u64, u64, String)> {
+async fn measure(dialer: &Underlay) -> io::Result<(u64, u64, u64, (String, IpAddr))> {
     let (cold, warm, country) = trace_pair(dialer)
         .await.map_err(|e| io::Error::other(format!("TCP/HTTPS: {e}")))?;
     let udp = udp_delay(dialer).await.map_err(|e| io::Error::other(format!("UDP: {e}")))?;
@@ -430,15 +463,12 @@ async fn download_sample(sender: &mut hyper::client::conn::http1::SendRequest<ht
     Ok(start.elapsed())
 }
 
-fn shortlist(entries: &mut Vec<Measurement>) {
+fn sort_by_latency(entries: &mut [Measurement]) {
     entries.sort_by_key(|e| (std::cmp::Reverse(e.successes), e.warm_ms, e.udp_ms, e.cold_ms, e.endpoint));
-    entries.truncate(4);
 }
 
-async fn select(prior: &Value, path: Option<ProbePath>) -> io::Result<(Value, Value)> {
-    let node = prior.clone();
-    let configured = SocketAddr::new(serde_json::from_value(node["server"].clone())?, serde_json::from_value(node["port"].clone())?);
-    let mut bases = vec![configured];
+fn fresh_candidates(node: &Value, configured: SocketAddr, current: SocketAddr) -> io::Result<Vec<SocketAddr>> {
+    let mut bases = vec![configured, current];
     if let Some(registered) = node.get("warp-endpoints") {
         bases.extend(serde_json::from_value::<Vec<SocketAddr>>(registered.clone())?);
     }
@@ -459,6 +489,25 @@ async fn select(prior: &Value, path: Option<ProbePath>) -> io::Result<(Value, Va
             if !candidates.contains(&peer) { candidates.push(peer); }
         }
     }
+    Ok(candidates)
+}
+
+async fn select(node: &Value, path: Option<ProbePath>, retest: Option<&str>) -> io::Result<(Value, Value)> {
+    let (id, underlay) = match path {
+        Some(path) => (path.id, Some(path.dialer)),
+        None => (PathId::direct(), None),
+    };
+    let configured = SocketAddr::new(serde_json::from_value(node["server"].clone())?, serde_json::from_value(node["port"].clone())?);
+    let saved = node["warp-rankings"].get(&id.key)
+        .map(|v| serde_json::from_value::<Ranking>(v.clone())).transpose()?;
+    let current = saved.as_ref().and_then(Ranking::peer).unwrap_or(configured);
+    let candidates = if let Some(key) = retest {
+        if key != id.key { return Err(io::Error::other("请连接保存该批入口时使用的前置路径")); }
+        let saved = saved.ok_or_else(|| io::Error::other("该路径没有保存的 WARP 入口"))?;
+        saved.entries.iter().map(|e| e.endpoint).chain(saved.unavailable.keys().copied()).collect()
+    } else {
+        fresh_candidates(node, configured, current)?
+    };
     let field = |k: &str| {
         node[k]
             .as_str()
@@ -470,84 +519,93 @@ async fn select(prior: &Value, path: Option<ProbePath>) -> io::Result<(Value, Va
     let ipv6 = serde_json::from_value(node["ipv6"].clone())?;
     let reserved = serde_json::from_value(node["reserved-bits"].clone())?;
     let settings = serde_json::from_value(node.clone())?;
-    let (id, underlay) = match path {
-        Some(path) => (path.id, Some(path.dialer)),
-        None => (PathId::direct(), None),
-    };
     let mut entries = Vec::new();
-    let mut failures = Vec::new();
+    let mut unavailable = std::collections::BTreeMap::new();
     // One identity can roam between endpoints. Concurrent handshakes would steal each other's replies.
     let dialer_for = |peer| Dialer::new(Config { peer, ip, ipv6, secret, public, reserved, settings }, underlay.clone());
     for peer in candidates {
         let mut samples = Vec::new();
+        let mut errors = Vec::new();
         for _ in 0..2 {
             let dialer: Underlay = Arc::new(dialer_for(peer)?);
             match measure(&dialer).await {
                 Ok(times) => samples.push(times),
-                Err(e) => failures.push(format!("{peer}: {e}")),
+                Err(e) => errors.push(e.to_string()),
             }
         }
         let successes = samples.len();
-        if successes > 0 {
+        if let Some((_, _, _, (country, exit_ip))) = samples.last() {
             let count = successes as u64;
             entries.push(Measurement {
-                endpoint: peer, successes, download_mbps: None,
-                exit_country: samples.last().map(|s| s.3.clone()),
+                endpoint: peer, successes, download_mbps: None, download_error: None,
+                exit_country: Some(country.clone()),
+                exit_ip: Some(*exit_ip),
                 cold_ms: samples.iter().map(|s| s.0).sum::<u64>() / count,
                 warm_ms: samples.iter().map(|s| s.1).sum::<u64>() / count,
                 udp_ms: samples.iter().map(|s| s.2).sum::<u64>() / count,
             });
+        } else {
+            unavailable.insert(peer, errors.join("；"));
         }
     }
-    if entries.is_empty() {
-        return Err(io::Error::other(format!("没有入口同时通过 TCP 和 UDP：{}", failures.join(", "))));
-    }
-    shortlist(&mut entries);
+    sort_by_latency(&mut entries);
     let mut downloads = Vec::new();
-    let mut download_errors = Vec::new();
-    for entry in entries {
+    let mut others = Vec::new();
+    for (i, mut entry) in entries.into_iter().enumerate() {
+        if i >= 4 { others.push(entry); continue; }
         let dialer = dialer_for(entry.endpoint)?;
         match measure_download(&dialer, DownloadTarget::Cloudflare).await {
             Ok(elapsed) => downloads.push((entry, elapsed)),
-            Err(e) => download_errors.push(format!("{}：{e}", entry.endpoint)),
+            Err(e) => { entry.download_error = Some(e.to_string()); others.push(entry); }
         }
     }
-    save_ranking(node, id, downloads, download_errors)
+    let mut entries = rank_downloads(downloads);
+    // A retest updates observations only. A new scan may recommend a completed download.
+    let selected = match (retest, entries.first()) {
+        (None, Some(best)) => best.endpoint,
+        _ => current,
+    };
+    entries.extend(others);
+    Ok(store_ranking(node.clone(), &id.key, Ranking { label: id.label, entries, selected: Some(selected), unavailable }))
 }
 
-fn save_ranking(mut node: Value, id: PathId, mut downloads: Vec<(Measurement, Duration)>, download_errors: Vec<String>) -> io::Result<(Value, Value)> {
+fn rank_downloads(mut downloads: Vec<(Measurement, Duration)>) -> Vec<Measurement> {
     // Estimate a warm request for 512 KiB using the 2 MiB transfer sample.
     downloads.sort_by_key(|(e, elapsed)| (std::cmp::Reverse(e.successes),
         Duration::from_millis(e.warm_ms) + *elapsed / 4, e.cold_ms, e.udp_ms, e.endpoint));
-    let entries: Vec<_> = downloads.into_iter().take(3).map(|(mut entry, elapsed)| {
+    downloads.into_iter().map(|(mut entry, elapsed)| {
         entry.download_mbps = Some(DOWNLOAD_BYTES as f64 * 8.0 / elapsed.as_secs_f64() / 1_000_000.0);
         entry
-    }).collect();
-    let best = entries.first().ok_or_else(|| io::Error::other(format!(
-        "入围入口均未通过下载测速：{}", download_errors.join(", ")
-    )))?.endpoint;
-    if id.key == "direct" {
-        node["server"] = json!(best.ip());
-        node["port"] = json!(best.port());
+    }).collect()
+}
+
+fn store_ranking(mut node: Value, path: &str, ranking: Ranking) -> (Value, Value) {
+    let peer = ranking.selected.expect("saved WARP ranking has a selected peer");
+    if path == "direct" {
+        node["server"] = json!(peer.ip());
+        node["port"] = json!(peer.port());
     }
-    let ranking = json!(Ranking { label: id.label, entries });
-    node["warp-rankings"][id.key] = ranking.clone();
-    let summary = json!({"node":{"name":node["name"],"type":"warp","server":best.ip(),"port":best.port()},"ranking":ranking,"downloadErrors":download_errors});
-    Ok((node, summary))
+    let errors: Vec<_> = ranking.entries.iter().filter_map(|e| e.download_error.as_ref()
+        .map(|error| format!("{}：{error}", e.endpoint))).collect();
+    let summary = json!({"node":{"name":node["name"],"type":"warp","server":peer.ip(),"port":peer.port()},
+        "path":path,"ranking":ranking,"downloadErrors":errors});
+    node["warp-rankings"][path] = summary["ranking"].clone();
+    (node, summary)
 }
 pub fn provision_blocking(
+    request: Request,
     existing: Option<Value>,
     path: Option<LivePath>,
     mut save: impl FnMut(Option<&Value>, &Value) -> io::Result<()> + Send,
 ) -> io::Result<Value> {
     let persist = |prior: Option<Value>, node: Value| std::future::ready(save(prior.as_ref(), &node));
     if let Some(path) = path {
-        return path.runtime.block_on(provision(existing, Some(path.path), persist));
+        return path.runtime.block_on(provision(request, existing, Some(path.path), persist));
     }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(provision(existing, None, persist))
+        .block_on(provision(request, existing, None, persist))
 }
 
 #[cfg(test)]
@@ -590,45 +648,52 @@ mod tests {
                     assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
                     if line == "\r\n" { break; }
                 }
-                let body = format!("colo=LAX\nloc=JP\nwarp={result}\n");
+                let body = format!("colo=LAX\nloc=JP\nip=2001:db8::2\nwarp={result}\n");
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
         let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client)).await.unwrap();
         let driver = tokio::spawn(conn);
-        assert_eq!(trace_request(&mut sender).await.unwrap(), "JP");
+        assert_eq!(trace_request(&mut sender).await.unwrap(), ("JP".to_owned(), "2001:db8::2".parse().unwrap()));
         assert!(trace_request(&mut sender).await.unwrap_err().to_string().contains("WARP"));
         drop(sender);
         server.await.unwrap();
         driver.await.unwrap().unwrap();
     }
 
-    #[test]
-    fn rankings_are_independent_and_only_the_matching_prefix_changes_the_peer() {
+    #[tokio::test]
+    async fn rankings_are_independent_and_only_the_matching_prefix_changes_the_peer() {
         use crate::router::NodeSpec;
         fn entries(port: u16) -> Vec<(Measurement, Duration)> {
             [(4, 80), (1, 400), (3, 81), (2, 80)].map(|(n, ms)| (Measurement {
                 endpoint: SocketAddr::from(([192, 0, 2, n], port)),
                 exit_country: Some("JP".into()), cold_ms: 100, warm_ms: n.into(), udp_ms: 10,
-                successes: if n == 4 { 1 } else { 2 }, download_mbps: None,
+                successes: if n == 4 { 1 } else { 2 }, download_mbps: None, exit_ip: None, download_error: None,
             }, Duration::from_millis(ms))).to_vec()
         }
         let base = json!({"name":"W","server":"192.0.2.99","port":2408});
         let direct = PathId::direct();
-        let (node, _) = save_ranking(base, direct.clone(), entries(500), vec![]).unwrap();
+        let ranking = |label: String, port| {
+            let entries = rank_downloads(entries(port));
+            Ranking { label, selected: Some(entries[0].endpoint), entries, unavailable: Default::default() }
+        };
+        let (node, _) = store_ranking(base, &direct.key, ranking(direct.label.clone(), 500));
         let mut relay = NodeSpec::Profiled {
             node: Box::new(NodeSpec::Socks5(TargetAddr::domain("example.test", 1080), None)),
             identity: PathId { key: "relay".into(), label: "Relay".into() },
             rankings: Rankings::new(),
         };
         let prefix = relay.apply_warp_path(&direct);
-        let (node, _) = save_ranking(node, prefix.clone(), entries(1701), vec![]).unwrap();
+        let (mut node, _) = store_ranking(node, &prefix.key, ranking(prefix.label.clone(), 1701));
+        let prior = node.clone();
+        let choose = Request::Choose { name: "W".into(), path: prefix.key.clone(), endpoint: "192.0.2.4:1701".parse().unwrap() };
+        provision(choose, Some(prior), None, |_, saved| { node = saved; std::future::ready(Ok(())) }).await.unwrap();
         assert_eq!(node["port"], 500);
         let rankings: Rankings = serde_json::from_value(node["warp-rankings"].clone()).unwrap();
         assert_eq!(rankings.len(), 2);
         let selected = &rankings[&prefix.key].entries;
-        assert_eq!(selected.iter().map(|e| e.warm_ms).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(selected.iter().map(|e| e.warm_ms).collect::<Vec<_>>(), [2, 3, 1, 4]);
         assert_eq!(selected[0].download_mbps, Some(209.7152));
         let cfg = Config { peer: "192.0.2.99:2408".parse().unwrap(), ip: [10,0,0,2].into(),
             ipv6: "::1".parse().unwrap(), secret: [1;32], public: [2;32], reserved:[0;3], settings: Default::default() };
@@ -639,20 +704,18 @@ mod tests {
         let NodeSpec::Chain(nodes) = chain else { unreachable!() };
         let NodeSpec::Profiled { node, .. } = &nodes[1] else { unreachable!() };
         let NodeSpec::Warp(cfg) = node.as_ref() else { unreachable!() };
-        assert_eq!(cfg.peer, "192.0.2.2:1701".parse().unwrap());
+        assert_eq!(cfg.peer, "192.0.2.4:1701".parse().unwrap());
     }
 
     #[test]
-    fn latency_shortlist_limits_downloads_and_all_download_failures_are_reported() {
+    fn latency_order_keeps_candidates_beyond_the_download_shortlist() {
         let mut entries: Vec<Measurement> = (1..=6).rev().map(|n| serde_json::from_value(json!({
             "endpoint": format!("192.0.2.{n}:500"), "coldMs": 200, "warmMs": n, "udpMs": 99,
             "successes": if n == 1 { 1 } else { 2 }
         })).unwrap()).collect();
         assert!(entries[0].download_mbps.is_none()); // Stored before download tests existed.
-        shortlist(&mut entries);
-        assert_eq!(entries.iter().map(|e| e.warm_ms).collect::<Vec<_>>(), [2, 3, 4, 5]);
-        let err = save_ranking(json!({}), PathId::direct(), vec![], vec!["endpoint: timeout".into()]).unwrap_err();
-        assert!(err.to_string().contains("endpoint: timeout"));
+        sort_by_latency(&mut entries);
+        assert_eq!(entries.iter().map(|e| e.warm_ms).collect::<Vec<_>>(), [2, 3, 4, 5, 6, 1]);
     }
 
     #[tokio::test]
@@ -706,8 +769,14 @@ mod tests {
             "ip":"10.0.0.2", "ipv6":"fd00::2", "reserved-bits":[0,0,0],
             "server":"192.0.2.1","port":2408
         });
-        let err = select(&node, Some(ProbePath { id: PathId::direct(), dialer: relay.clone() })).await.unwrap_err();
-        assert!(err.to_string().contains("test relay unavailable"));
+        let path = || Some(ProbePath { id: PathId::direct(), dialer: relay.clone() });
+        let (saved, _) = select(&node, path(), None).await.unwrap();
+        let failures = &saved["warp-rankings"]["direct"]["unavailable"];
+        assert_eq!(failures.as_object().unwrap().len(), 8);
+        assert!(failures.as_object().unwrap().values().all(|e| e.as_str().unwrap().contains("test relay unavailable")));
         assert_eq!(relay.0.load(Ordering::SeqCst), 16);
+        let (retested, _) = select(&saved, path(), Some("direct")).await.unwrap();
+        assert_eq!(&retested["warp-rankings"]["direct"]["unavailable"], failures);
+        assert_eq!(relay.0.load(Ordering::SeqCst), 32);
     }
 }
