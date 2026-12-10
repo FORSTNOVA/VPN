@@ -70,7 +70,7 @@ impl Client {
                     self.reset |= TcpPacket::new_checked(ip.payload()).unwrap().rst();
                 }
             }
-            self.dev.received = Some(p);
+            self.dev.received.push_back(p);
         }
     }
     async fn datagram(&mut self, dst: SocketAddr, bytes: &[u8]) -> Vec<u8> {

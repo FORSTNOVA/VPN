@@ -47,7 +47,7 @@ impl TunDevice for MemoryTun {
 /// Synchronous IP device for one smoltcp poll. Drain transmitted packets before the next poll.
 #[derive(Default)]
 pub struct IpDevice {
-    pub received: Option<Vec<u8>>,
+    pub received: VecDeque<Vec<u8>>,
     pub transmitted: VecDeque<Vec<u8>>,
 }
 pub struct Rx(Vec<u8>);
@@ -70,7 +70,7 @@ impl Device for IpDevice {
     type TxToken<'a> = Tx<'a>;
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
         self.received
-            .take()
+            .pop_front()
             .map(|p| (Rx(p), Tx(&mut self.transmitted)))
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {

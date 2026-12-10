@@ -143,7 +143,7 @@ impl TunStack {
     }
     /// Dropping the run future drops the device and cancels all flow workers.
     pub async fn run(self, mut device: impl TunDevice) -> io::Result<()> {
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
         let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
         #[cfg(target_os = "android")]
         let mut last_error_log = None::<Instant>;
@@ -172,6 +172,11 @@ impl TunStack {
                 Some(packet) = rx.recv() => {
                     drain_dns(&device, &mut dns_rx).await?;
                     device.send_packet(&packet).await?;
+                    for _ in 0..16 {
+                        let Ok(packet) = rx.try_recv() else { break };
+                        drain_dns(&device, &mut dns_rx).await?;
+                        device.send_packet(&packet).await?;
+                    }
                 }
                 packet = device.recv_packet() => {
                     let msg = match decode(packet?) {
@@ -199,7 +204,7 @@ impl TunStack {
                         eprintln!("TUN flow limit reached for {flow:?}");
                         continue;
                     };
-                    let (sender, input) = mpsc::channel(if dns { 1 } else { 128 });
+                    let (sender, input) = mpsc::channel(if dns { 1 } else { 512 });
                     sender.try_send(msg.data).expect("empty flow queue");
                     let output = output.clone();
                     let handler = self.handler.clone();
@@ -329,9 +334,20 @@ async fn tcp_flow(
     let (mut started, mut finished, mut sent_fin, mut received_fin) = (false, false, false, false);
     let mut downstream = vec![0u8; 32768];
     let mut upstream = vec![0u8; 32768];
-    dev.received = input.recv().await; // The dispatcher enqueues the initial SYN before spawning us.
+    // The dispatcher enqueues the initial SYN before spawning us.
+    dev.received.push_back(input.recv().await.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "TCP flow closed before initial SYN",
+        )
+    })?);
     let result = async {
         loop {
+            // Include the packet from select (or the initial SYN) in this poll's batch.
+            for _ in dev.received.len()..64 {
+                let Ok(packet) = input.try_recv() else { break };
+                dev.received.push_back(packet);
+            }
             let time = now();
             iface.poll(time, &mut dev, &mut sockets);
             if !dev.transmitted.is_empty() {
@@ -371,7 +387,6 @@ async fn tcp_flow(
                 .len()
                 .min(sock.send_capacity() - sock.send_queue());
             tokio::select! {
-                biased;
                 result = &mut relay, if started && !finished => {
                     finished = true;
                     result?;
@@ -393,10 +408,8 @@ async fn tcp_flow(
                     }
                 }
                 packet = input.recv() => {
-                    dev.received = packet;
-                    if dev.received.is_none() {
-                        return Ok(());
-                    }
+                    let Some(packet) = packet else { return Ok(()) };
+                    dev.received.push_back(packet);
                 }
                 _ = async {
                     match delay {
@@ -493,10 +506,10 @@ mod tests {
         iface.update_ip_addrs(|a| a.push(IpCidr::new(flow.dst.ip().into(), 0)).unwrap());
         let mut sockets = SocketSet::new(vec![]);
         let handle = sockets.add(listening_socket(flow.dst).unwrap());
-        dev.received = Some(client_segment(flow, None, &[]));
+        dev.received.push_back(client_segment(flow, None, &[]));
         iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
         let ack = server_segment(&dev.transmitted.pop_front().unwrap()).seq_number + 1;
-        dev.received = Some(client_segment(flow, Some(ack), &[]));
+        dev.received.push_back(client_segment(flow, Some(ack), &[]));
         iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
         for seconds in [30, 60, 90, 120, 150] {
             let now = SmolInstant::from_secs(seconds);
@@ -506,7 +519,7 @@ mod tests {
             assert_eq!(probe.control, TcpControl::None);
             assert_eq!(probe.seq_number, ack - 1);
             assert_eq!(probe.payload, &[0]);
-            dev.received = Some(client_segment(flow, Some(ack), &[]));
+            dev.received.push_back(client_segment(flow, Some(ack), &[]));
             iface.poll(now, &mut dev, &mut sockets);
             assert_eq!(
                 sockets.get::<tcp::Socket>(handle).state(),
@@ -518,6 +531,80 @@ mod tests {
             sockets.get::<tcp::Socket>(handle).state(),
             tcp::State::Closed
         );
+    }
+
+    struct Download(Vec<u8>);
+
+    impl FlowHandler for Download {
+        fn tcp(
+            &self,
+            _: SocketAddr,
+            _: SocketAddr,
+            mut stream: DuplexStream,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            Box::pin(async move { stream.write_all(&self.0).await })
+        }
+
+        fn udp(
+            &self,
+            _: SocketAddr,
+            _: SocketAddr,
+            _: mpsc::Receiver<Vec<u8>>,
+            _: UdpReplies,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            unreachable!("TCP-only test")
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_flow_services_tun_acks_during_sustained_download() {
+        let flow = tcp_test_flow();
+        let download = Download((0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect());
+        // Room for one 32-segment burst of ACKs. Keep output shallow so the peer
+        // can return those ACKs while the relay still has data ready to read.
+        let (input, rx) = mpsc::channel(40);
+        let (output, tx_packets) = mpsc::channel(1);
+        let mut peer = MemoryTun {
+            rx: tx_packets,
+            tx: input,
+        };
+        let expected = &download.0;
+        let exercise = async move {
+            peer.send_packet(&client_segment(flow, None, &[]))
+                .await
+                .unwrap();
+            let syn_ack = peer.recv_packet().await.unwrap();
+            let syn = server_segment(&syn_ack);
+            assert_eq!(syn.control, TcpControl::Syn);
+            let mut ack = syn.seq_number + 1;
+            peer.send_packet(&client_segment(flow, Some(ack), &[]))
+                .await
+                .unwrap();
+            let mut received = 0;
+            loop {
+                let packet = peer.recv_packet().await.unwrap();
+                let segment = server_segment(&packet);
+                assert_eq!(segment.seq_number, ack);
+                let end = received + segment.payload.len();
+                assert_eq!(segment.payload, &expected[received..end]);
+                received = end;
+                let fin = segment.control == TcpControl::Fin;
+                ack = ack + segment.payload.len() + usize::from(fin);
+                peer.send_packet(&client_segment(flow, Some(ack), &[]))
+                    .await
+                    .unwrap();
+                if fin {
+                    assert_eq!(received, expected.len());
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(tcp_flow(flow, &download, rx, output), exercise);
+            result.unwrap();
+        })
+        .await
+        .expect("download stalled with TUN ACKs pending");
     }
 
     enum Failure {
@@ -532,18 +619,20 @@ mod tests {
             _: SocketAddr,
             stream: DuplexStream,
         ) -> BoxFuture<'_, io::Result<()>> {
-            Box::pin(async move {
-                match self {
-                    Self::Relay => Err(io::Error::new(
+            match self {
+                Self::Relay => Box::pin(async move {
+                    drop(stream);
+                    Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "relay failed",
-                    )),
-                    Self::BridgeWrite => {
-                        drop(stream);
-                        std::future::pending().await
-                    }
+                    ))
+                }),
+                Self::BridgeWrite => {
+                    // The bridge peer must be gone before the first upstream write.
+                    drop(stream);
+                    Box::pin(std::future::pending())
                 }
-            })
+            }
         }
 
         fn udp(
