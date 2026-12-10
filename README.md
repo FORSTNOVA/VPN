@@ -6,8 +6,8 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可�
 
 | 平台 | 安装包 | 使用方式 |
 |---|---|---|
-| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.42-windows-x64.zip) | 解压后运行 `smartvpn_windows.exe` |
-| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.42-release-arm64-v8a.apk) | 安装后，首次连接时允许系统 VPN 权限请求 |
+| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.43-windows-x64.zip) | 解压后运行 `smartvpn_windows.exe` |
+| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.43-release-arm64-v8a.apk) | 安装后，首次连接时允许系统 VPN 权限请求 |
 
 校验下载文件时，请使用对应安装包的 SHA-256。[dev.43 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.43) · [该版本完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.43/CHANGELOG.md)
 
