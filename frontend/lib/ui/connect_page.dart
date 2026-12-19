@@ -58,7 +58,7 @@ extension _ConnectPage on _HomePageState {
   }
 
   PathBackups get _homeSpeedBackups =>
-      _chainEnabled ? (_chainBackups?[_chainName] ?? {}) : {};
+      _chainEnabled && _livePath.isEmpty ? (_chainBackups?[_chainName] ?? {}) : {};
 
   Widget _connectPage() => ListenableBuilder(listenable: Listenable.merge([_probes, _speeds]), builder: (_, __) => _overview());
 

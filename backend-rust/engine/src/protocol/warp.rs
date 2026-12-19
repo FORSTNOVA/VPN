@@ -327,6 +327,7 @@ struct Session {
     v4: Net,
     v6: Net,
     addresses: AddressCache,
+    doh: crate::domestic::DohClient,
     worker: AbortOnDropHandle<()>,
     stopped: Stopped,
 }
@@ -348,13 +349,9 @@ impl Session {
                         self.addresses
                             .resolve(
                                 host,
-                                crate::domestic::doh_address(
-                                    self,
-                                    host,
-                                    "1.1.1.1:443",
-                                    "cloudflare-dns.com",
-                                    "/dns-query",
-                                ),
+                                // Both DoH endpoints must stay inside this WARP session.
+                                self.doh
+                                    .resolve(self, host, Duration::from_millis(500), false),
                             )
                             .await?
                     }
@@ -427,6 +424,7 @@ impl Dialer {
             v4,
             v6,
             addresses: AddressCache::default(),
+            doh: Default::default(),
             worker,
             stopped,
         });

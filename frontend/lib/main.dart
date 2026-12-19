@@ -27,6 +27,7 @@ import 'tokens.dart';
 export 'models.dart';
 
 part 'ui/checks_page.dart';
+part 'ui/adaptive.dart';
 part 'ui/connect_page.dart';
 part 'ui/nodes_page.dart';
 part 'ui/region_page.dart';
@@ -137,6 +138,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool? _startupEnabled;
   bool _proxyEnabled = false;
   Timer? _stateTimer;
+  HttpClient? _watchClient;
+  int _watchEpoch = 0;
+  bool _foreground = true;
+  bool _refreshingState = false;
+  bool _pathLoading = false;
+  Map<String, dynamic> _adaptive = const {};
+  Map<String, dynamic> _routing = const {};
+  Map<String, dynamic> _dnsStats = const {};
+  String get _routeMode => _adaptive['mode'] as String? ?? 'manual';
+  String get _energy => _adaptive['energy'] as String? ?? 'balanced';
+  List<String> get _livePath =>
+      (_routing['active'] as List? ?? const []).whereType<String>().toList();
+  void _readAdaptive(Map<String, dynamic> state) {
+    _adaptive = state['adaptive'] as Map<String, dynamic>? ?? const {};
+    _routing = state['routing'] as Map<String, dynamic>? ?? const {};
+    _dnsStats = state['dnsStats'] as Map<String, dynamic>? ?? const {};
+  }
+
   int _mixedPort = 0;
   int _socksPort = 0;
   bool _allowLan = false;
@@ -316,6 +335,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final visible = state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    if (_foreground != visible) {
+      _foreground = visible;
+      _syncStatusWatch();
+      _syncTrafficPoll();
+      _syncPathPoll();
+      if (visible && _port != null) {
+        unawaited(_pollConnectionState());
+        if (_page == _AppPage.checks) unawaited(_loadPathChecks());
+      }
+    }
     if (state == AppLifecycleState.detached && _port != null) {
       unawaited(_shutdownDetachedService());
     }
@@ -379,7 +410,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (call.method == 'petToggled') {
       final arguments = call.arguments as Map<Object?, Object?>? ?? const {};
       final enabled = arguments['enabled'] as bool? ?? false;
-      if (mounted) setState(() => _desktopPetEnabled = enabled);
+      if (mounted) {
+        setState(() => _desktopPetEnabled = enabled);
+        _syncTrafficPoll();
+      }
       return;
     }
   }
@@ -580,6 +614,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_cfPanels.closeWeb());
+    _watchEpoch++;
+    _watchClient?.close(force:true);
     _stateTimer?.cancel();
     _trafficTimer?.cancel();
     _pathTimer?.cancel();
@@ -678,8 +714,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_page == _AppPage.traffic) {
       unawaited(_loadTrafficHistory());
     }
-    _stateTimer = Timer.periodic(
-        const Duration(seconds: 15), (_) => unawaited(_pollConnectionState()));
+    if (mounted) _syncStatusWatch();
   }
 
   /// Asks the platform for the tunnel this app's mode needs, and refuses the
@@ -720,6 +755,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final token = _token;
     if (port == null || token == null) throw Exception('本地服务尚未启动');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    if (route.startsWith('/api/state/watch?')) _watchClient = client;
     try {
       final request = await client.openUrl(
           method, Uri.parse('http://127.0.0.1:$port$route'));
@@ -737,6 +773,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ? <String, dynamic>{}
           : jsonDecode(text) as Map<String, dynamic>;
     } finally {
+      if (identical(client, _watchClient)) _watchClient = null;
       client.close(force: true);
     }
   }
@@ -769,6 +806,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _chainHops =
           (chain['hops'] as List? ?? const []).whereType<String>().toList();
       _activeNode = _nodeLabel(value['activeNode'] as String? ?? '');
+      _readAdaptive(value);
       _applyRegionState(value);
       _applyTunState(value);
       _applyChinaState(value);
@@ -876,10 +914,50 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  void _syncStatusWatch() {
+    final epoch = ++_watchEpoch;
+    _watchClient?.close(force: true);
+    _watchClient = null;
+    _stateTimer?.cancel();
+    if (_port == null || (!_foreground && !Platform.isWindows)) return;
+    unawaited(_watchStatus(epoch));
+  }
+
+  Future<void> _watchStatus(int epoch) async {
+    var since = 0;
+    while (mounted && _watchEpoch == epoch) {
+      try {
+        final event = await _request('GET', '/api/state/watch?since=$since')
+            .timeout(const Duration(seconds: 70));
+        if (!mounted || _watchEpoch != epoch) return;
+        final revision = event['revision'];
+        if (revision is! int) {
+          throw const FormatException('missing state revision');
+        }
+        since = revision;
+        await _pollConnectionState();
+        if (_foreground && _page == _AppPage.checks) await _loadPathChecks();
+      } catch (_) {
+        if (!mounted || _watchEpoch != epoch) return;
+        _watchClient?.close(force: true);
+        _stateTimer = Timer(const Duration(seconds: 15), () {
+          if (mounted && _watchEpoch == epoch) {
+            unawaited(_pollConnectionState());
+            unawaited(_watchStatus(epoch));
+          }
+        });
+        return;
+      }
+    }
+  }
+
   Future<void> _pollConnectionState() async {
-    if (_busy || _port == null) return;
+    if (_busy || _port == null || _refreshingState) return;
+    _refreshingState = true;
     try {
       final wasRunning = _regionJob.running;
+      final wasConnected = _connected;
+      final oldEnergy = _energy;
       final value = await _request('GET', '/api/state');
       if (!mounted || _busy) return;
       setState(() {
@@ -887,10 +965,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _mixedPort = value['mixedPort'] as int? ?? 0;
         _proxyEnabled = value['proxyEnabled'] as bool? ?? false;
         _activeNode = _nodeLabel(value['activeNode'] as String? ?? '');
+        _readAdaptive(value);
         _applyRegionState(value);
         _applyTunState(value);
         _applyChinaState(value);
       });
+      if (wasConnected != _connected || oldEnergy != _energy) {
+        _syncTrafficPoll();
+        _syncPathPoll();
+      }
       await _refreshLanAddresses();
       // The per-node region table only lives on /api/regions, so refresh it
       // while a check runs and once more when it finishes.
@@ -902,6 +985,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _pushTrayStatus();
     } catch (_) {
       // Keep the current view until the local service becomes reachable again.
+    } finally {
+      _refreshingState = false;
     }
   }
 
@@ -930,23 +1015,30 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// sampled while the page that shows it is open and stopped everywhere else.
   void _syncTrafficPoll() {
     final petNeedsRates = Platform.isWindows && _desktopPetEnabled;
-    final wanted = (_page == _AppPage.connect ||
-            (_page == _AppPage.traffic && !_trafficPaused) ||
-            petNeedsRates) &&
-        _port != null;
+    final wanted = _connected &&
+        _port != null &&
+        (petNeedsRates ||
+            (_foreground &&
+                (_page == _AppPage.connect ||
+                    (_page == _AppPage.traffic && !_trafficPaused))));
     if (!wanted) {
       _trafficTimer?.cancel();
       _trafficTimer = null;
       return;
     }
-    _trafficTimer ??= Timer.periodic(
-        const Duration(seconds: 2), (_) => unawaited(_loadTraffic()));
+    _trafficTimer?.cancel();
+    final seconds = switch (_energy) {
+      'saver' => 5,
+      'performance' => 1,
+      _ => 2,
+    };
+    _trafficTimer = Timer.periodic(
+        Duration(seconds: seconds), (_) => unawaited(_loadTraffic()));
     unawaited(_loadTraffic());
   }
 
-  /// A poll that fails leaves a reason on the page instead of an error banner:
-  /// this runs every two seconds, and a service that has gone away is already
-  /// reported by the connection page.
+  /// A failed foreground sample leaves its reason on the page. The connection
+  /// page already reports service outages.
   Future<void> _loadTraffic() async {
     if (_port == null || _trafficLoading) return;
     _trafficLoading = true;
@@ -1159,12 +1251,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         });
         if (!_connected) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-                content: Text(name == autoGroup
-                    ? '已设为自动选择'
-                    : name == fallbackGroup
-                        ? '已设为故障转移'
-                        : '已保存此节点，连接时将应用')),
+            const SnackBar(content: Text('已保存此节点，连接时将应用')),
           );
         }
       }
@@ -1408,6 +1495,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   List<String> get _homeProbeHops {
+    if (_connected && _livePath.isNotEmpty) return _livePath;
     if (_chainEnabled) return _chainHops;
     final node = _connected ? _activeNode : _selectedNode;
     if (node == null || !_nodes.any((n) => n.name == node)) return const [];
@@ -1416,7 +1504,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _measureLatency() async {
     final hops = _homeProbeHops;
-    if (hops.isNotEmpty) await _probes.forBackups(_chainBackups?[_chainName] ?? {}).run(hops);
+    if (hops.isNotEmpty) {
+      await _probes.forBackups(_homeSpeedBackups).run(hops);
+    }
   }
 
   Future<void> _measureAllNodes() async {
@@ -1525,7 +1615,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// The path monitor's configuration and its last round. The page polls this
   /// while it is open, so a switch can be watched as it happens.
   Future<void> _loadPathChecks() async {
-    if (_port == null) return;
+    if (_port == null || _pathLoading) return;
+    _pathLoading = true;
     try {
       final value = await _request('GET', '/api/path-checks');
       if (!mounted) return;
@@ -1551,6 +1642,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       }
     } catch (_) {
       // The connection page already reports a service that has gone away.
+    } finally {
+      _pathLoading = false;
     }
   }
 
@@ -1639,14 +1732,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// The status only changes while a monitor is running, so it is polled while
   /// the page that shows it is open, and stopped everywhere else.
   void _syncPathPoll() {
-    final wanted = _pathChecks.enabled && _port != null;
+    final wanted = _foreground &&
+        _connected &&
+        _page == _AppPage.checks &&
+        _pathChecks.enabled &&
+        _port != null;
     if (!wanted) {
       _pathTimer?.cancel();
       _pathTimer = null;
       return;
     }
     _pathTimer ??= Timer.periodic(
-        const Duration(seconds: 2), (_) => unawaited(_loadPathChecks()));
+        const Duration(seconds: 30), (_) => unawaited(_loadPathChecks()));
   }
 
   Future<void> _showPathRecoveryAlert(PathStatus status) async {

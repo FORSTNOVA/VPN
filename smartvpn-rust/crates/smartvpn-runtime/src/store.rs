@@ -10,6 +10,9 @@ use url::Url;
 
 pub struct Store {
     pub db: Connection,
+    pub(super) scan: Option<crate::monitor::Scan>,
+    #[cfg(feature = "smartvpn-engine")]
+    pub(super) chain_verified_until: std::cell::Cell<i64>,
     pub dir: PathBuf,
     pub direct: crate::direct::Direct,
     pub sample: Option<(Instant, u64, u64)>,
@@ -121,6 +124,9 @@ impl Store {
             dir: dir.to_owned(),
             direct: Default::default(),
             sample: None,
+            scan: None,
+            #[cfg(feature = "smartvpn-engine")]
+            chain_verified_until: std::cell::Cell::new(0),
         }
     }
     fn values(&self, sql: &str) -> Result<Vec<Value>> {

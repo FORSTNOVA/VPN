@@ -56,6 +56,7 @@ extension _NodesPage on _HomePageState {
             child: Row(spacing: 6, children: [
               _measureAllNodesButton(label: '测全部延迟'),
               _chainShortcut(),
+              _adaptiveButton(),
               OutlinedButton.icon(
                 onPressed: _openPolicy,
                 icon: const Icon(Icons.rule_folder_outlined, size: 16),
@@ -134,18 +135,17 @@ extension _NodesPage on _HomePageState {
                         ),
                       OutlinedButton(onPressed: _openCfPanels, child: const Text('CFNext 面板')),
                       const Text('选择模式', style: Tokens.hint),
+                      _adaptiveButton(),
                       if (!_chainEnabled) ...[
                         _ModeChip(
                           label: '自动选择',
-                          selected: _lockedRegion.isEmpty &&
-                              _selectedNode == autoGroup,
-                          onTap: () => unawaited(_selectNode(autoGroup)),
+                          selected: _routeMode == 'auto',
+                          onTap: () => unawaited(_saveAdaptive({..._adaptive, 'mode': 'auto'})),
                         ),
                         _ModeChip(
                           label: '故障转移',
-                          selected: _lockedRegion.isEmpty &&
-                              _selectedNode == fallbackGroup,
-                          onTap: () => unawaited(_selectNode(fallbackGroup)),
+                          selected: _routeMode == 'fallback',
+                          onTap: () => unawaited(_saveAdaptive({..._adaptive, 'mode': 'fallback'})),
                         ),
                         const SizedBox(width: 4),
                       ],
@@ -243,6 +243,7 @@ extension _NodesPage on _HomePageState {
               for (final item in <(String, bool)>[
                 ('订阅分组与分流', true),
                 ('代理链', !_busy),
+                ('智能选路', !_busy),
                 ('测全部节点', !_measuringNodes && _nodes.isNotEmpty),
                 (_connected ? '刷新' : '获取节点', !_busy),
                 ('添加节点', !_busy),
@@ -264,6 +265,9 @@ extension _NodesPage on _HomePageState {
       case '订阅分组与分流':
         await _openPolicy();
         break;
+      case '智能选路':
+        await _showAdaptive();
+        break;
       case '代理链':
         await _editChain();
         break;
@@ -283,10 +287,10 @@ extension _NodesPage on _HomePageState {
         await _showAddNodeDialog();
         break;
       case '自动选择':
-        await _selectNode(autoGroup);
+        await _saveAdaptive({..._adaptive, 'mode': 'auto'});
         break;
       case '故障转移':
-        await _selectNode(fallbackGroup);
+        await _saveAdaptive({..._adaptive, 'mode': 'fallback'});
         break;
     }
   }

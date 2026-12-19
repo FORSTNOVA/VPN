@@ -207,18 +207,28 @@ pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send
 
 #[derive(Default)]
 struct ClassificationCache {
-    answers: HashMap<String, (IpAddr, Instant)>,
+    answers: HashMap<String, Answer>,
+    hits: u64,
+    refreshes: u64,
+    client: Arc<crate::domestic::DohClient>,
     pending: HashMap<String, Shared<oneshot::Receiver<IpAddr>>>,
 }
 
-struct PendingLookup<'a> {
-    cache: &'a Mutex<ClassificationCache>,
-    name: &'a str,
+struct Answer {
+    ip: IpAddr,
+    until: Instant,
+    refresh: Instant,
+    hits: u32,
 }
 
-impl Drop for PendingLookup<'_> {
+struct PendingLookup {
+    cache: Arc<Mutex<ClassificationCache>>,
+    name: String,
+}
+
+impl Drop for PendingLookup {
     fn drop(&mut self) {
-        self.cache.lock().unwrap().pending.remove(self.name);
+        self.cache.lock().unwrap().pending.remove(&self.name);
     }
 }
 
@@ -228,8 +238,8 @@ pub struct Router {
     pub traffic: Arc<crate::traffic::Traffic>,
     pub(crate) block_stun: bool,
     pub(crate) classification_proxy: Option<Dialer>,
-    classification_cache: Arc<Mutex<ClassificationCache>>,
-    doh: Arc<crate::domestic::DohClient>,
+    classification_cache: Arc<Mutex<Arc<Mutex<ClassificationCache>>>>,
+    pub adaptive: Arc<crate::adaptive::Optimizer>,
     pub rules: RuleSet,
     pub outbounds: HashMap<String, Dialer>,
     pub fake_ip_pool: Option<Arc<FakeIpPool>>,
@@ -264,7 +274,7 @@ impl Router {
             block_stun: false,
             classification_proxy: None,
             classification_cache: Default::default(),
-            doh: Default::default(),
+            adaptive: Default::default(),
             rules,
             outbounds,
             fake_ip_pool: None,
@@ -316,7 +326,7 @@ impl Router {
             block_stun: self.block_stun,
             classification_proxy: self.classification_proxy.clone(),
             classification_cache: self.classification_cache.clone(),
-            doh: self.doh.clone(),
+            adaptive: self.adaptive.clone(),
             rules: self.rules.clone(),
             outbounds: self.outbounds.clone(),
             fake_ip_pool: self.fake_ip_pool.clone(),
@@ -400,55 +410,103 @@ impl Router {
             stream,
         })
     }
+    /// Retire the entire pool. In-flight replies can only publish to their own generation.
+    pub fn reset_dns(&self) {
+        *self.classification_cache.lock().unwrap() = Default::default();
+    }
+
+    pub fn dns_report(&self) -> serde_json::Value {
+        let pool = self.classification_cache.lock().unwrap().clone();
+        let cache = pool.lock().unwrap();
+        let mut report = cache.client.report();
+        report["hits"] = cache.hits.into();
+        report["refreshes"] = cache.refreshes.into();
+        report["enabled"] = self.classification_proxy.is_some().into();
+        report
+    }
+
+    async fn resolve_flight(
+        flight: PendingLookup,
+        publish: oneshot::Sender<IpAddr>,
+        proxy: Dialer,
+        delay: Duration,
+    ) -> io::Result<IpAddr> {
+        let client = flight.cache.lock().unwrap().client.clone();
+        let (ip, ttl) = tokio::time::timeout(
+            Duration::from_secs(12),
+            client.adaptive_address(proxy.as_ref(), &flight.name, delay),
+        )
+        .await
+        .map_err(io::Error::other)??;
+        let mut state = flight.cache.lock().unwrap();
+        let cache = &mut state.answers;
+        let now = Instant::now();
+        if cache.len() >= 4096 {
+            cache.retain(|_, entry| entry.until > now);
+        }
+        if ttl > 0 && cache.len() < 4096 {
+            let life = Duration::from_secs(ttl.into());
+            cache.insert(
+                flight.name.clone(),
+                Answer {
+                    ip,
+                    until: now + life,
+                    refresh: now + life - (life / 5).min(Duration::from_secs(15)),
+                    hits: 0,
+                },
+            );
+        }
+        let _ = publish.send(ip);
+        Ok(ip)
+    }
+
     async fn classify_address(&self, name: &str, port: u16) -> io::Result<SocketAddr> {
         if let Some(proxy) = &self.classification_proxy {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
-            let publish = loop {
+            let pool = self.classification_cache.lock().unwrap().clone();
+            let delay = self.adaptive.dns_delay();
+            let (publish, stale_soon) = loop {
                 let waiter = {
-                    let mut cache = self.classification_cache.lock().unwrap();
-                    if let Some(&(ip, until)) = cache.answers.get(&name) {
-                        if until > Instant::now() {
+                    let mut cache = pool.lock().unwrap();
+                    let now = Instant::now();
+                    let hit = cache
+                        .answers
+                        .get_mut(&name)
+                        .filter(|a| a.until > now)
+                        .map(|a| {
+                            a.hits = a.hits.saturating_add(1);
+                            (a.ip, a.hits >= 3 && now >= a.refresh)
+                        });
+                    if let Some((ip, refresh)) = hit {
+                        cache.hits += 1;
+                        if !refresh || cache.pending.contains_key(&name) {
                             return Ok(SocketAddr::new(ip, port));
                         }
+                        // At most one speculative refresh per TTL, even if the resolver fails.
+                        let entry = cache.answers.get_mut(&name).unwrap();
+                        entry.refresh = entry.until;
+                        cache.refreshes += 1;
                     }
                     match cache.pending.entry(name.clone()) {
                         Entry::Occupied(entry) => entry.get().clone(),
                         Entry::Vacant(entry) => {
                             let (sender, receiver) = oneshot::channel();
                             entry.insert(receiver.shared());
-                            break sender;
+                            break (sender, hit.map(|h| h.0));
                         }
                     }
                 };
-                // A dropped sender means the leader failed or was cancelled. Recheck the cache
-                // before claiming a new lookup. Successful waiters share even a zero-TTL answer.
                 if let Ok(ip) = waiter.await {
                     return Ok(SocketAddr::new(ip, port));
                 }
             };
-            let _flight = PendingLookup {
-                cache: &self.classification_cache,
-                name: &name,
-            };
-            let (ip, ttl) = tokio::time::timeout(
-                Duration::from_secs(12),
-                self.doh.encrypted_address(proxy.as_ref(), &name),
-            )
-            .await
-            .map_err(io::Error::other)??;
-            let mut state = self.classification_cache.lock().unwrap();
-            let cache = &mut state.answers;
-            if cache.len() >= 4096 {
-                cache.retain(|_, (_, until)| *until > Instant::now());
+            let flight = PendingLookup { cache: pool, name };
+            let query = Self::resolve_flight(flight, publish, proxy.clone(), delay);
+            if let Some(ip) = stale_soon {
+                tokio::spawn(query);
+                return Ok(SocketAddr::new(ip, port));
             }
-            if cache.len() < 4096 {
-                cache.insert(
-                    name.clone(),
-                    (ip, Instant::now() + Duration::from_secs(ttl.into())),
-                );
-            }
-            publish.send(ip).expect("pending lookup holds a receiver");
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(SocketAddr::new(query.await?, port));
         }
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -592,7 +650,13 @@ mod domestic_tests {
             HashMap::new(),
         );
         router.classification_proxy = Some(server.clone());
-        router.doh = Arc::new(client);
+        router
+            .classification_cache
+            .lock()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .client = Arc::new(client);
         let probe = router.clone_for_probe();
         let queries = [("video.test", 1, Some("192.0.2.3"))];
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -614,6 +678,69 @@ mod domestic_tests {
         })
         .await
         .unwrap();
+        server.assert_connections(1);
+    }
+
+    #[tokio::test]
+    async fn popular_answer_refreshes_once_and_old_flight_cannot_repopulate_new_network() {
+        let (server, client) = crate::domestic::tests::MockDoh::new().await;
+        let mut router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            HashMap::new(),
+        );
+        router.classification_proxy = Some(server.clone());
+        let old = router.classification_cache.lock().unwrap().clone();
+        let cold: IpAddr = "192.0.2.1".parse().unwrap();
+        {
+            let mut cache = old.lock().unwrap();
+            cache.client = Arc::new(client);
+            cache.answers.insert(
+                "hot.test".into(),
+                Answer {
+                    ip: cold,
+                    until: Instant::now() + Duration::from_secs(8),
+                    refresh: Instant::now(),
+                    hits: 0,
+                },
+            );
+        }
+        // The server has not replied. All callers must still get a valid cached answer.
+        for _ in 0..2 {
+            assert_eq!(
+                router.classify_address("hot.test", 443).await.unwrap().ip(),
+                cold
+            );
+        }
+        assert_eq!(router.dns_report()["refreshes"], 0);
+        for _ in 0..10 {
+            assert_eq!(
+                router
+                    .classify_address("HOT.test.", 443)
+                    .await
+                    .unwrap()
+                    .ip(),
+                cold
+            );
+        }
+        assert_eq!(router.dns_report()["refreshes"], 1);
+        assert_eq!(router.dns_report()["hits"], 12);
+        router.network_changed();
+        let new = router.classification_cache.lock().unwrap().clone();
+        assert!(!Arc::ptr_eq(&old, &new));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            server.serve(&[("hot.test", 1, Some("192.0.2.5"))]).await;
+            while !old.lock().unwrap().pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            old.lock().unwrap().answers["hot.test"].ip.to_string(),
+            "192.0.2.5"
+        );
+        assert!(new.lock().unwrap().answers.is_empty());
+        assert_eq!(router.dns_report()["queries"], 0);
         server.assert_connections(1);
     }
 
@@ -656,9 +783,11 @@ mod domestic_tests {
             .classify_address("video.test", 443)
             .await
             .unwrap_err();
-        assert_eq!(err.to_string(), "dial 2 failed");
+        assert_eq!(err.to_string(), "dial 3 failed"); // Both upstreams failed on the previous lookup.
         assert!(router
             .classification_cache
+            .lock()
+            .unwrap()
             .lock()
             .unwrap()
             .pending

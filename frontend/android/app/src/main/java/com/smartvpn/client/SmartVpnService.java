@@ -80,6 +80,14 @@ public class SmartVpnService extends VpnService {
     /** Descriptor reported to the native backend for this VPN session. */
     private int tunnelFd;
     private ConnectivityManager.NetworkCallback vpnCallback;
+    private ConnectivityManager.NetworkCallback adaptiveNetworkCallback;
+    private final android.os.Handler networkHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private long uplinkGeneration;
+    private final Runnable uplinkChanged = () -> {
+        if (tunnel == null || adaptiveNetworkCallback == null) return;
+        uplinkGeneration++;
+        reportTunnel();
+    };
 
     @Override
     public void onCreate() {
@@ -242,6 +250,7 @@ public class SmartVpnService extends VpnService {
                     dns.put(server.getHostAddress());
                 }
             }
+            report.put("uplinkGeneration", uplinkGeneration);
             report.put("routes", routes);
             report.put("dns", dns);
             android.util.Log.w("SmartVPN", "tunnel network: interface " + report.optString("interface")
@@ -291,14 +300,6 @@ public class SmartVpnService extends VpnService {
     }
 
     /**
-     * watchNetworks tells the system which physical network the tunnel rides on,
-     * and keeps telling it as that changes.
-     *
-     * <p>Switching between Wi-Fi and mobile data is the case this exists for: a
-     * tunnel that does not say what it is riding on is torn down or left without
-     * an upstream at the moment of the switch.
-     */
-    /**
      * watchNetworks watches the tunnel's own network, so that what the system
      * made of it can be reported as it becomes known.
      *
@@ -312,6 +313,14 @@ public class SmartVpnService extends VpnService {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
         if (manager == null) {
             return;
+        }
+        if (BuildConfig.SMARTVPN_RUST_CORE_ENABLED) {
+            try {
+                watchPhysicalDefault(manager);
+            } catch (RuntimeException error) {
+                adaptiveNetworkCallback = null;
+                android.util.Log.w("SmartVPN", "could not observe the default network", error);
+            }
         }
         NetworkRequest tunnelRequest = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -335,8 +344,44 @@ public class SmartVpnService extends VpnService {
         }
     }
 
+    private void watchPhysicalDefault(ConnectivityManager manager) {
+        // This app is excluded from its own VPN. Observe the validated physical default
+        // without pinning protected sockets or forcing the cellular radio to stay awake.
+        Network initial = manager.getActiveNetwork();
+        NetworkCapabilities initialCaps = initial == null ? null : manager.getNetworkCapabilities(initial);
+        adaptiveNetworkCallback = new ConnectivityManager.NetworkCallback() {
+            private Network current = initialCaps != null
+                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ? initial : null;
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (adaptiveNetworkCallback != this || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        || network.equals(current)) return;
+                current = network;
+                networkHandler.removeCallbacks(uplinkChanged);
+                networkHandler.postDelayed(uplinkChanged, 750);
+            }
+            @Override public void onLost(Network network) {
+                if (network.equals(current)) {
+                    current = null;
+                    networkHandler.removeCallbacks(uplinkChanged);
+                }
+            }
+        };
+        manager.registerDefaultNetworkCallback(adaptiveNetworkCallback, networkHandler);
+    }
+
     private void unwatchNetworks() {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        networkHandler.removeCallbacks(uplinkChanged);
+        if (manager != null && adaptiveNetworkCallback != null) {
+            try {
+                manager.unregisterNetworkCallback(adaptiveNetworkCallback);
+            } catch (RuntimeException error) {
+                android.util.Log.w("SmartVPN", "could not unregister uplink callback", error);
+            }
+        }
+        adaptiveNetworkCallback = null;
         if (manager == null || vpnCallback == null) {
             return;
         }

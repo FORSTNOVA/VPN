@@ -11,6 +11,8 @@ use std::{
 #[serde(rename_all = "camelCase")]
 pub struct TunnelReport {
     #[serde(default)]
+    pub uplink_generation: u64,
+    #[serde(default)]
     pub interface: String,
     #[serde(default)]
     pub routes: Vec<String>,
@@ -286,6 +288,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub active_chain_id: String,
     #[serde(default)]
+    pub adaptive: smartvpn_engine::adaptive::Policy,
+    #[serde(default)]
     pub health_params: HealthParams,
     #[serde(default)]
     pub path_checks: PathChecksConfig,
@@ -335,6 +339,7 @@ impl Default for PersistedState {
             manual_nodes: Vec::new(),
             chains: Vec::new(),
             active_chain_id: String::new(),
+            adaptive: Default::default(),
             health_params: HealthParams::default(),
             path_checks: PathChecksConfig::default(),
             events: Vec::new(),
@@ -472,7 +477,25 @@ impl RuntimeState {
             traffic: super::traffic::Monitor::open(home)?,
             traffic_snapshot: json!({"available":false,"reason":"未连接"}),
         };
-        if migrate || cleaned || import_allow_lan { state.save()?; }
+        // Older clients wrote quick-select group identifiers as literal node names.
+        // Respect real subscriptions with those names and migrate only missing groups.
+        let name = state.persisted.selected_node.as_str();
+        let migrate_group = matches!(name, "SmartVPNAuto" | "SmartVPNFallback")
+            && !state
+                .all_proxy_values()
+                .iter()
+                .any(|node| node["name"] == name);
+        if migrate_group {
+            state.persisted.adaptive.mode = if name == "SmartVPNAuto" {
+                smartvpn_engine::adaptive::Mode::Auto
+            } else {
+                smartvpn_engine::adaptive::Mode::Fallback
+            };
+            state.persisted.selected_node.clear();
+        }
+        if migrate || cleaned || import_allow_lan || migrate_group {
+            state.save()?;
+        }
         Ok(state)
     }
 

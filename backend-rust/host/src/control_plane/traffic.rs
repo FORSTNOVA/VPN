@@ -38,6 +38,11 @@ impl Monitor {
             previous: (Instant::now(), 0, 0),
         });
     }
+    pub(super) fn due(&self, interval: std::time::Duration) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.previous.0.elapsed() >= interval)
+    }
     pub(super) fn sample(&mut self) -> Result<Value, String> {
         let Some(session) = self.session.as_mut() else {
             return Ok(json!({"available":false,"reason":"未连接"}));

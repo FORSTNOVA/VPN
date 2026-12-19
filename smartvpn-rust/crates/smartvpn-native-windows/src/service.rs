@@ -26,6 +26,8 @@ use tokio::runtime::Runtime as Tokio;
 
 #[path = "../../smartvpn-win-service/src/dns_guard.rs"]
 mod dns_guard;
+#[path = "uplink.rs"]
+mod uplink;
 type Dialer = Arc<dyn OutboundDialer>;
 struct Selection {
     members: RwLock<HashMap<String, Dialer>>,
@@ -404,6 +406,9 @@ impl Control {
     }
 }
 impl TunnelDataPlane for Windows {
+    fn adaptive_router(&self) -> Option<(&Arc<Router>, &tokio::runtime::Handle)> {
+        self.kernel.as_ref().map(|k| (&k.state.router, &k.state.rt))
+    }
     fn swap_main_outbound(&mut self, active: &str, nodes: &[Value]) -> Result<bool> {
         let Some(kernel) = &self.kernel else { return Ok(false) };
         kernel.state.swap_main_outbound(active, nodes)?;
@@ -415,7 +420,10 @@ impl TunnelDataPlane for Windows {
         let main = kernel.state.main.read().unwrap();
         let router = main.as_ref().map_or(&kernel.state.router, |m| &m.router);
         let active = kernel.state.selection.active.read().unwrap();
-        let path = router.warp_underlay(&active, existing)?;
+        let path = match kernel.state.router.adaptive.warp_path(existing) {
+            Some(result) => result?,
+            None => router.warp_underlay(&active, existing)?,
+        };
         Ok(smartvpn_engine::warp::LivePath { runtime: kernel.state.rt.clone(), path })
     }
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()> {
@@ -462,6 +470,7 @@ impl TunnelDataPlane for Windows {
             active: RwLock::new(active),
         });
         r.outbounds.insert("SmartVPN".into(), selection.clone());
+        r.install_optimizer();
         r.traffic.enable();
         let rt = runtime()?;
         let mixed = req.config.mixed_port.get();
@@ -525,6 +534,7 @@ impl TunnelDataPlane for Windows {
             None
         };
         smartvpn_engine::dialer::set_windows_egress(egress);
+        uplink::watch(&rt, &router);
         let traffic_router = router.clone();
         let worker=rt.spawn(async move{
         if let Some(dev)=device{tokio::select!{r=listener.serve()=>r,r=TunStack::new(traffic_router,None).run(dev)=>r}}

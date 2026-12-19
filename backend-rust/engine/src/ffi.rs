@@ -228,7 +228,10 @@ mod tun_runtime {
     ) -> io::Result<i64> {
         let resolver = resolve
             .map(|cb| Arc::new(CallbackProcessResolver::new(cb)) as Arc<dyn ProcessResolver>);
-        let bundle = build_router_from_clash_yaml(yaml, resolver)?;
+        let mut bundle = build_router_from_clash_yaml(yaml, resolver)?;
+        Arc::get_mut(&mut bundle.router)
+            .ok_or_else(|| io::Error::other("router shared before startup"))?
+            .install_optimizer();
         let mut registry = REGISTRY.lock().unwrap();
         if !registry.instances.is_empty()
             && registry.protect.map(|cb| cb as usize) != protect.map(|cb| cb as usize)

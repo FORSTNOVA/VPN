@@ -37,6 +37,7 @@ class _Service {
       ('POST', '/api/nodes/chain/probe') => await probe.future,
       ('POST', '/api/nodes/warp') => warp(body!),
       ('PUT', '/api/settings') => save(body!),
+      ('PUT', '/api/adaptive') => save({'adaptive': body!}),
       _ => throw UnsupportedError('$method $route'),
     };
   }
@@ -84,6 +85,78 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  testWidgets('adaptive controls persist fixed exit, budget and DNS delay on a phone', (tester) async {
+    final service = await _pumpHome(tester, {'adaptive': {'hedgeMs': 650}});
+    await tap(tester, nav('线路'));
+    await tap(tester, find.text('智能选路 · 手动'));
+    await tap(tester, find.text('固定出口'));
+    await tap(tester, find.text('速度优先'));
+    await tap(tester, find.text('省电'));
+    expect(find.textContaining('不主动下载测速'), findsOneWidget);
+    await tap(tester, find.text('应用策略'));
+    expect(service.patches.single['adaptive'], {
+      'mode': 'fixed',
+      'strategy': 'speed',
+      'energy': 'saver',
+      'hedgeMs': 650,
+    });
+    expect(find.text('智能选路 · 固定出口'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('desktop routing shortcuts keep DNS and energy preferences',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'adaptive': {
+        'mode': 'manual',
+        'strategy': 'latency',
+        'energy': 'performance',
+        'hedgeMs': 350,
+      },
+    }, size: const Size(1280, 800));
+    await tap(tester, find.text('线路').first);
+    await tap(tester, find.text('自动选择').last);
+    expect(find.text('智能选路 · 自动选择'), findsOneWidget);
+    await tap(tester, find.text('故障转移').last);
+    expect(service.patches.last['adaptive'], {
+      'mode': 'fallback',
+      'strategy': 'latency',
+      'energy': 'performance',
+      'hedgeMs': 350,
+    });
+    expect(find.text('智能选路 · 故障转移'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('diagnostics display the live path, recent switch and DNS stats',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connected': true,
+      'activeNode': 'B → C',
+      'adaptive': {'mode': 'fixed'},
+      'routing': {
+        'active': ['B', 'C'],
+        'last': {
+          'checked': 2, 'total': 2, 'latencyMs': 80, 'jitterMs': 4,
+          'failures': 0, 'score': 86, 'nextSec': 60, 'exitVerified': true,
+        },
+        'events': [
+          {'trigger': 'unhealthy', 'fromNode': 'A → C', 'toNode': 'B → C'}
+        ],
+      },
+      'dnsStats': {
+        'enabled': true, 'queries': 5, 'hits': 6, 'failures': 1,
+        'refreshes': 1, 'hedges': 2, 'latencyMs': 120, 'upstreamMs': [500, 140],
+      },
+    });
+    await tap(tester, find.text('诊断与工具'));
+    expect(find.textContaining('当前路径  B → C'), findsOneWidget);
+    expect(find.textContaining('缓存命中 60.0%'), findsOneWidget);
+    expect(find.textContaining('Google 140 ms'), findsOneWidget);
+    expect(find.textContaining('连续异常  ·  A → C'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('WARP switches a saved endpoint and retests the same batch', (tester) async {
     final service = await _pumpHome(tester, {});
     final actions = <Map<String, dynamic>>[];

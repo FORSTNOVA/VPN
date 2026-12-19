@@ -53,6 +53,8 @@ extension _ChecksPage on _HomePageState {
           _sitesPanel(_diagnose!),
         ],
         const SizedBox(height: 24),
+        _routingPanel(),
+        const SizedBox(height: 24),
         _pathCheckSection(),
         const SizedBox(height: 24),
         _speedSection(),
@@ -339,8 +341,8 @@ extension _ChecksPage on _HomePageState {
             ]),
           ),
           const Text(
-            '按设定的间隔监控 Google 和 YouTube。勾选的其他目标在检测到应用访问时加入巡检；'
-            'Google 或 YouTube 异常时将自动在同地区健康节点间容灾切换。',
+            '按间隔检测已勾选的目标。内置通路异常会触发复测，连续失败后按选路策略切换。'
+            '如需限制出口地区，请先设置地区锁。自定义网址只记录结果。',
             style: Tokens.small,
           ),
           const SizedBox(height: 12),
