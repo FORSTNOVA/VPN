@@ -1,13 +1,15 @@
 param(
   [Parameter(Mandatory)][string]$Destination,
   [ValidateSet('windows','x86_64','arm64-v8a')][string]$Platform='windows',
-  [string]$Compiler
+  [string]$Compiler,
+  [switch]$Offline
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 $targetDir=Join-Path $root '.tools/distribution-cargo'
 $android=$Platform -ne 'windows'
 $options=@('--locked','--release','--config','source.crates-io.replace-with="ustc"','--config','source.ustc.registry="sparse+https://mirrors.ustc.edu.cn/crates.io-index/"')
+if ($Offline) { $options=@('--locked','--release','--offline') }
 $output=Join-Path $targetDir 'release'
 $save=@{}
 function ProcessEnv($name,$value) {

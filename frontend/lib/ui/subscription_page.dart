@@ -304,7 +304,8 @@ extension _SubscriptionPage on _HomePageState {
   /// One saved subscription card with enable checkbox, quota progress bar and operations.
   Widget _subscriptionRow(SavedSubscription entry) {
     final isPartInMerged = _isMergedSubscription && entry.enabled;
-    final active = entry.url == _savedSubscriptionUrl;
+    final needsLink = entry.url.isEmpty;
+    final active = !needsLink && entry.url == _savedSubscriptionUrl;
     final blocked = _busy || _kernelRunning;
     final uinfo = entry.userInfo;
     final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
@@ -356,6 +357,12 @@ extension _SubscriptionPage on _HomePageState {
                           color: Tokens.yellow,
                           tint: Tokens.yellowTint,
                         ),
+                      if (needsLink)
+                        const _Badge(
+                          label: '待补链接',
+                          color: Tokens.yellow,
+                          tint: Tokens.yellowTint,
+                        ),
                       if (active)
                         const _Badge(
                           label: '当前主源 (单用)',
@@ -385,7 +392,7 @@ extension _SubscriptionPage on _HomePageState {
             IconButton(
               tooltip: '分享订阅',
               icon: const Icon(Icons.share_outlined, size: 18),
-              onPressed: () => showDialog<void>(
+              onPressed: needsLink ? null : () => showDialog<void>(
                 context: context,
                 builder: (_) => ShareDialog(
                   title: '分享订阅 · ${entry.label}',
@@ -399,7 +406,7 @@ extension _SubscriptionPage on _HomePageState {
               IconButton(
                 tooltip: '单独拉取刷新',
                 icon: const Icon(Icons.refresh_rounded, size: 18),
-                onPressed: blocked
+                onPressed: blocked || needsLink
                     ? null
                     : () => unawaited(_refreshSingleSubscription(entry)),
               ),
@@ -412,7 +419,7 @@ extension _SubscriptionPage on _HomePageState {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.data_usage_rounded, size: 18),
-                onPressed: (_busy || _quotaRefreshingId != null)
+                onPressed: (_busy || needsLink || _quotaRefreshingId != null)
                     ? null
                     : () => unawaited(_refreshSubscriptionQuota(entry)),
               ),
@@ -426,7 +433,7 @@ extension _SubscriptionPage on _HomePageState {
               TextButton(
                 onPressed:
                     blocked ? null : () => unawaited(_editSubscription(entry)),
-                child: const Text('编辑'),
+                child: Text(needsLink ? '补链接' : '编辑'),
               ),
               TextButton(
                 onPressed: blocked
@@ -504,7 +511,7 @@ extension _SubscriptionPage on _HomePageState {
                   children: [
                     TextButton.icon(
                       style: compactStyle,
-                      onPressed: blocked
+                      onPressed: blocked || needsLink
                           ? null
                           : () => unawaited(_refreshSingleSubscription(entry)),
                       icon: const Icon(Icons.refresh_rounded, size: 14),
@@ -512,7 +519,7 @@ extension _SubscriptionPage on _HomePageState {
                     ),
                     TextButton.icon(
                       style: compactStyle,
-                      onPressed: (_busy || _quotaRefreshingId != null)
+                      onPressed: (_busy || needsLink || _quotaRefreshingId != null)
                           ? null
                           : () => unawaited(_refreshSubscriptionQuota(entry)),
                       icon: const Icon(Icons.data_usage_rounded, size: 14),
@@ -533,7 +540,7 @@ extension _SubscriptionPage on _HomePageState {
                           ? null
                           : () => unawaited(_editSubscription(entry)),
                       icon: const Icon(Icons.edit_outlined, size: 14),
-                      label: const Text('编辑'),
+                      label: Text(needsLink ? '补链接' : '编辑'),
                     ),
                     TextButton.icon(
                       style: compactStyle,

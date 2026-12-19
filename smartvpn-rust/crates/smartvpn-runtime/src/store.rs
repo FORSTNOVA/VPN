@@ -17,7 +17,7 @@ pub struct Store {
     pub direct: crate::direct::Direct,
     pub sample: Option<(Instant, u64, u64)>,
 }
-fn defaults() -> Value {
+pub(crate) fn defaults() -> Value {
     json!({"subscriptionUrl":"","connectionMode":if cfg!(target_os="android"){"vpn"}else{"system-proxy"},"allowLan":false,"domesticWeb":false,"webRTCProtection":false,"dnsProtection":false,"importPolicy":false,"siteRoutes":[],"appGroups":[],"socksPort":0,"mihomoPath":"","wintunPath":""})
 }
 pub(crate) fn existing_connection(dir: &Path, flags: rusqlite::OpenFlags) -> Result<Connection> {
@@ -46,7 +46,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS config_rollback(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY,name TEXT NOT NULL,url TEXT UNIQUE NOT NULL,enabled INTEGER NOT NULL,prefix TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS manual_nodes(name TEXT PRIMARY KEY,uri TEXT NOT NULL,config TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS selection(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL);
@@ -129,7 +130,7 @@ impl Store {
             chain_verified_until: std::cell::Cell::new(0),
         }
     }
-    fn values(&self, sql: &str) -> Result<Vec<Value>> {
+    pub(crate) fn values(&self, sql: &str) -> Result<Vec<Value>> {
         let mut q = self.db.prepare(sql)?;
         let rows = q.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
@@ -508,6 +509,55 @@ impl Store {
     }
     pub fn subscriptions(&self) -> Result<Vec<Value>> {
         self.values("SELECT json_object('id',id,'name',name,'label',name,'prefix',prefix,'url',url,'userInfo',json((SELECT doc FROM quotas WHERE quotas.id=subscriptions.id)),'quotaUpdatedAt',(SELECT updated FROM quotas WHERE quotas.id=subscriptions.id),'updatedAt',(SELECT updated FROM catalogs WHERE catalogs.id=subscriptions.id),'nodeCount',(SELECT json_array_length(doc,'$.proxies') FROM catalogs WHERE catalogs.id=subscriptions.id),'enabled',json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)) FROM subscriptions ORDER BY rowid")
+    }
+    pub(crate) fn update_sub(&mut self, patch: &Value) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Update {
+            id: String,
+            label: Option<String>,
+            prefix: Option<String>,
+            enabled: Option<bool>,
+            url: Option<String>,
+        }
+        let p: Update = serde_json::from_value(patch.clone())?;
+        ensure!(
+            p.label.is_some() || p.prefix.is_some() || p.enabled.is_some() || p.url.is_some(),
+            "请提供修改内容"
+        );
+        let name = p.label.as_deref().map(str::trim);
+        let prefix = p.prefix.as_deref().map(str::trim);
+        ensure!(
+            !name.is_some_and(str::is_empty)
+                && !prefix.is_some_and(|s| s.chars().any(char::is_control)),
+            "订阅名称或前缀无效"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old: String = tx
+            .query_row("SELECT url FROM subscriptions WHERE id=?", [&p.id], |r| {
+                r.get(0)
+            })
+            .context("订阅不存在")?;
+        let new_url = p.url.as_deref().map(str::trim).unwrap_or(&old);
+        if new_url != old {
+            crate::subscriptions::source_label(new_url)
+                .map_err(|_| anyhow::anyhow!("订阅链接格式无效"))?;
+            ensure!(
+                !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE url=?)",
+                    [new_url],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "订阅链接已存在"
+            );
+            tx.execute("UPDATE settings SET value=json_quote(?1) WHERE key='subscriptionUrl' AND json_extract(value,'$')=?2",params![new_url,old])?;
+            tx.execute("DELETE FROM quotas WHERE id=?", [&p.id])?;
+        }
+        tx.execute("UPDATE subscriptions SET name=coalesce(?1,name),prefix=coalesce(?2,prefix),enabled=coalesce(?3,enabled),url=?4 WHERE id=?5",params![name,prefix,p.enabled,new_url,p.id])?;
+        tx.commit()?;
+        Ok(json!({"ok":true}))
     }
     pub fn add_sub(&self, data: &Value) -> Result<Value> {
         #[derive(serde::Deserialize)]

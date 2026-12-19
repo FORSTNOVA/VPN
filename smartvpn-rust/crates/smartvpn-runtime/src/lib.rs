@@ -7,6 +7,9 @@ pub use config::install_chain_members;
 #[cfg(any(target_os = "android", test))]
 mod android_dns;
 mod checks;
+mod backup;
+#[path = "../../../../shared/config_backup.rs"]
+mod portable;
 #[path = "../../../../shared/node_ip.rs"]
 mod node_ip;
 pub use checks::{download_speed, node_ip_report};
@@ -1268,10 +1271,15 @@ fn route<P: TunnelDataPlane>(
     let mut plane = plane.lock().unwrap();
     let mut body = Vec::new();
     if method == "POST" || method == "PUT" {
+        let max = if path.starts_with("/api/backup/") {
+            portable::MAX_BODY
+        } else {
+            1 << 20
+        };
         req.as_reader()
-            .take(1024 * 1024 + 1)
+            .take(max as u64 + 1)
             .read_to_end(&mut body)?;
-        ensure!(body.len() <= 1024 * 1024, "request exceeds 1 MiB");
+        ensure!(body.len() <= max, "请求超出容量上限");
     }
     let target = url::Url::parse(&format!("http://localhost{}", req.url()))?;
     let query = |key: &str| {
@@ -1351,6 +1359,11 @@ fn route<P: TunnelDataPlane>(
                 200,
                 store.direct.state(&store.dir, plane.status()?.connected)?,
             )
+        }
+        ("POST", "/api/backup/export" | "/api/backup/preview" | "/api/backup/restore") => {
+            let action = path.rsplit('/').next().unwrap();
+            let result = store.backup_action(action, &data()?, plane.status()?.connected)?;
+            json_reply(200, result)
         }
         ("GET", "/api/settings") => json_reply(200, store.settings()?),
         ("POST" | "PUT", "/api/settings") => {
@@ -1779,23 +1792,7 @@ fn route<P: TunnelDataPlane>(
                 json!({"userAgent":"clash.meta","appliedFormat":doc.applied_format,"cache":{"format":"clash","selectableNodes":doc.proxies.len(),"rules":doc.rules.len()},"running":plane.status()?.connected}),
             )
         }
-        ("POST", "/api/subscriptions/update") => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Update {
-                id: String,
-                label: Option<String>,
-                prefix: Option<String>,
-                enabled: Option<bool>,
-            }
-            let patch: Update = serde_json::from_slice(&body)?;
-            ensure!(
-                patch.label.is_some() || patch.prefix.is_some() || patch.enabled.is_some(),
-                "empty subscription update"
-            );
-            ensure!(store.db.execute("UPDATE subscriptions SET name=coalesce(?1,name),prefix=coalesce(?2,prefix),enabled=coalesce(?3,enabled) WHERE id=?4",rusqlite::params![patch.label,patch.prefix,patch.enabled,patch.id])?==1,"unknown subscription");
-            json_reply(200, json!({"ok":true}))
-        }
+        ("POST", "/api/subscriptions/update") => json_reply(200, store.update_sub(&data()?)?),
         ("POST", "/api/subscriptions/add") => json_reply(200, store.add_sub(&data()?)?),
         ("PUT", "/api/subscriptions") => {
             #[derive(serde::Deserialize)]

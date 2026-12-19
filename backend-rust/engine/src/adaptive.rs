@@ -862,6 +862,57 @@ fn choose(
         .unwrap_or(active)
 }
 
+// Verify only paths that passed this round and satisfied the normal switch
+// criteria. A failed exit check should not consume an entire patrol interval.
+async fn verify_ranked<F, Fut>(
+    plan: &Plan,
+    stats: &mut [Stats],
+    active: usize,
+    tested: &[usize],
+    dwell: Duration,
+    slot: usize,
+    mut verify: F,
+) -> (usize, &'static str, usize)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(), &'static str>>,
+{
+    let limit = if plan.policy.mode == Mode::Fixed {
+        3
+    } else {
+        1
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut reason = "";
+    let mut attempts = 0;
+    let mut remaining = tested.to_vec();
+    while attempts < limit {
+        let i = choose(plan, stats, active, &remaining, dwell, slot);
+        if i == active || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        attempts += 1;
+        match tokio::time::timeout_at(deadline, verify(i)).await {
+            Ok(Ok(())) => {
+                return (
+                    i,
+                    if attempts > 1 {
+                        "首选备用未通过核验，已切到同轮通过核验的备用路径"
+                    } else {
+                        ""
+                    },
+                    attempts,
+                );
+            }
+            Ok(Err(note)) => reason = note,
+            Err(_) => reason = "备用路径核验总耗时超限，保留原路径",
+        }
+        stats[i].cool_down(plan);
+        remaining.retain(|&k| k != i);
+    }
+    (active, reason, attempts)
+}
+
 fn candidate_report(
     plan: &Plan,
     paths: &[Vec<String>],
@@ -1102,43 +1153,57 @@ async fn monitor(
                 break;
             }
         }
-        let mut next = choose(&plan, &stats, active, &tested, since.elapsed(), slot);
         if stats[active].consecutive == 0 {
             special = None;
         }
-        let mut reason = "";
-        if plan.policy.mode == Mode::Fixed && paths.len() > 1 {
-            if fixed.is_none() {
-                fixed = exit_ip(&current.dialer()).await;
-            }
-            if next != active && (fixed.is_none() || exit_ip(&nodes[&next].dialer()).await != fixed)
-            {
-                stats[next].cool_down(&plan);
-                reason = "备用路径出口 IP 不一致或无法核验，保留原路径";
-                next = active;
-            }
+        let require_same_ip = plan.policy.mode == Mode::Fixed && paths.len() > 1;
+        if require_same_ip && fixed.is_none() {
+            fixed = exit_ip(&current.dialer()).await;
         }
-        if next != active {
-            if let Some(country) = &plan.locked_country {
-                let observed = timeout(
-                    Duration::from_secs(5),
-                    get(&nodes[&next].dialer(), "ipinfo.io", "/country", 64),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok);
-                if observed
-                    .as_deref()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .map(str::trim)
-                    != Some(country.as_str())
-                {
-                    stats[next].cool_down(&plan);
-                    reason = "备用线路地区不匹配或验证失败，未切换";
-                    next = active;
-                }
-            }
-        }
+        let (next, mut reason, verification_attempts) = if require_same_ip && fixed.is_none() {
+            (active, "当前出口 IP 无法核验，保留原路径", 0)
+        } else {
+            verify_ranked(
+                &plan,
+                &mut stats,
+                active,
+                &tested,
+                since.elapsed(),
+                slot,
+                |i| {
+                    let candidate = &nodes[&i];
+                    let valid = plan.valid(&paths[i], chrono::Utc::now().timestamp());
+                    let expected_country = plan.locked_country.as_deref();
+                    async move {
+                        if !valid {
+                            return Err("备用线路地区验证过期，保留原路径");
+                        }
+                        if require_same_ip && exit_ip(&candidate.dialer()).await != fixed {
+                            return Err("备用路径出口 IP 不一致或无法核验，保留原路径");
+                        }
+                        if let Some(country) = expected_country {
+                            let observed = timeout(
+                                Duration::from_secs(5),
+                                get(&candidate.dialer(), "ipinfo.io", "/country", 64),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok);
+                            if observed
+                                .as_deref()
+                                .and_then(|b| std::str::from_utf8(b).ok())
+                                .map(str::trim)
+                                != Some(country)
+                            {
+                                return Err("备用线路地区不匹配或验证失败，保留原路径");
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        };
         if stats[active].consecutive == plan.param("failureThreshold", 2) && paths[active].len() > 1
         {
             last_hop = timeout(
@@ -1228,7 +1293,7 @@ async fn monitor(
             state.status = json!({"at":chrono::Utc::now().to_rfc3339(),"checked":tested.len(),"total":paths.len(),
                 "latencyMs":s.latency.round() as u64,"jitterMs":s.jitter.round() as u64,"speedKiBs":s.kbps,
                 "score":s.score(plan.policy.strategy,slot,budget).round() as u64,"failures":s.consecutive,"failedHop":last_hop,
-                "candidates":candidates,"nextSec":wait.as_secs(),"note":reason,"exitVerified":fixed.is_some()});
+                "candidates":candidates,"verificationAttempts":verification_attempts,"nextSec":wait.as_secs(),"note":reason,"exitVerified":fixed.is_some()});
         }
         changed();
         tokio::select! {
@@ -1261,6 +1326,58 @@ mod tests {
             locked_country: None,
         }
     }
+    #[tokio::test]
+    async fn fixed_exit_continues_but_never_accepts_unverified_paths() {
+        let p = plan(Mode::Fixed);
+        let cases = |ms: u64| {
+            let mut s = Stats::default();
+            for _ in 0..3 {
+                s.observe(Some(ms), None, 0);
+            }
+            s
+        };
+        let fixture = vec![cases(1200), cases(300), cases(400), cases(500), cases(600)];
+        let mut stats = fixture.clone();
+        let mut seen = vec![];
+        let (chosen, _, count) = verify_ranked(
+            &p,
+            &mut stats,
+            0,
+            &[0, 3, 2, 1, 4],
+            Duration::from_secs(100),
+            0,
+            |i| {
+                seen.push(i);
+                std::future::ready(if i == 1 { Err("wrong IP") } else { Ok(()) })
+            },
+        )
+        .await;
+        assert_eq!((chosen, count), (2, 2));
+        assert_eq!(seen, vec![1, 2]);
+        assert!(stats[1].blocked.is_some());
+        assert!(stats[2].blocked.is_none());
+        let mut stats = fixture.clone();
+        stats[0].consecutive = 2;
+        let (picked, reason, attempts) = verify_ranked(
+            &p,
+            &mut stats,
+            0,
+            &[0, 1, 2, 3, 4],
+            Duration::ZERO,
+            0,
+            |i| std::future::ready(if i == 4 { Ok(()) } else { Err("mismatch") }),
+        )
+        .await;
+        assert_eq!((picked, reason, attempts), (0, "mismatch", 3));
+        let mut stats = fixture;
+        let (picked, _, attempts) =
+            verify_ranked(&p, &mut stats, 0, &[0, 1, 2], Duration::ZERO, 0, |_| {
+                std::future::ready(Ok(()))
+            })
+            .await;
+        assert_eq!((picked, attempts), (0, 0));
+    }
+
     #[test]
     fn modes_are_strict_and_old_profiles_remain_manual() {
         assert_eq!(Policy::parse(json!({})).unwrap(), Policy::default());

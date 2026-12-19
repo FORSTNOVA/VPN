@@ -21,6 +21,9 @@ pub struct TunnelReport {
 }
 
 pub trait PlatformBridge: Send + Sync {
+    fn protect_state(&self) -> bool {
+        true
+    }
     fn seal(&self, plain: &str) -> Result<String, String>;
     fn open(&self, sealed: &str) -> Result<String, String>;
     fn drop_tunnel(&self);
@@ -33,6 +36,9 @@ pub trait PlatformBridge: Send + Sync {
 pub struct NoopBridge;
 
 impl PlatformBridge for NoopBridge {
+    fn protect_state(&self) -> bool {
+        false
+    }
     fn seal(&self, plain: &str) -> Result<String, String> {
         Ok(plain.to_owned())
     }
@@ -232,6 +238,8 @@ pub struct EventEntry {
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
     #[serde(default)]
+    pub(super) rollback_slot: u8,
+    #[serde(default)]
     pub subscription_url: String,
     #[serde(default)]
     pub sealed_subscription_url: String,
@@ -311,6 +319,7 @@ fn default_true() -> bool {
 impl Default for PersistedState {
     fn default() -> Self {
         Self {
+            rollback_slot: 0,
             subscription_url: String::new(),
             sealed_subscription_url: String::new(),
             import_policy: "default".to_owned(),
@@ -352,6 +361,7 @@ pub struct RuntimeState {
     pub home: PathBuf,
     pub bridge: Arc<dyn PlatformBridge>,
     pub persisted: PersistedState,
+    committed: PersistedState,
     pub connected: bool,
     pub tun_fd: Option<i32>,
     pub tun_handle: Option<i64>,
@@ -398,14 +408,44 @@ fn migrate_game_groups(home: &Path, persisted: &mut PersistedState) -> Result<()
     Ok(())
 }
 
+pub(super) fn atomic_replace(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = (|| -> std::io::Result<()> {
+        let mut out = fs::File::create(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(&tmp, dst)?;
+        if let Some(parent) = dst.parent() {
+            let _ = fs::File::open(parent).and_then(|f| f.sync_all());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|_| "配置写入失败，已保留原配置，请检查存储空间和权限".to_owned())
+}
+
 impl RuntimeState {
     pub fn load(home: &Path, bridge: Arc<dyn PlatformBridge>) -> Result<Self, String> {
         fs::create_dir_all(home).map_err(|e| e.to_string())?;
         let path = home.join("rust_host_state.json");
+        let mut upgrade_encryption = false;
+        let mut already_encrypted = false;
         let (mut persisted, import_allow_lan): (PersistedState, bool) = match fs::read(&path) {
             Ok(bytes) => {
-                let doc: Value = serde_json::from_slice(&bytes)
+                let mut doc: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| format!("invalid rust_host_state.json: {e}"))?;
+                if doc.get("sealedState").is_some() {
+                    doc = super::backup::open_state(&doc, &*bridge)?;
+                    already_encrypted = true;
+                } else {
+                    upgrade_encryption = bridge.protect_state();
+                }
                 let missing = doc.get("allowLan").is_none();
                 (serde_json::from_value(doc).map_err(|e| format!("invalid rust_host_state.json: {e}"))?, missing)
             }
@@ -433,7 +473,9 @@ impl RuntimeState {
                 }
             }
         }
-        if import_allow_lan || persisted.subscriptions.is_empty() {
+        // A restored empty subscription list must stay empty even when the
+        // original installation still has an older Go database alongside it.
+        if !already_encrypted && (import_allow_lan || persisted.subscriptions.is_empty()) {
             migrate_legacy_go_state(home, &*bridge, &mut persisted, import_allow_lan)?;
         }
         for (i, node) in persisted.merged_proxies.iter().enumerate() {
@@ -457,6 +499,7 @@ impl RuntimeState {
             china: super::china::China::load(home),
             home: home.to_path_buf(),
             bridge,
+            committed: persisted.clone(),
             persisted,
             connected: false,
             tun_fd: None,
@@ -493,42 +536,60 @@ impl RuntimeState {
             };
             state.persisted.selected_node.clear();
         }
-        if migrate || cleaned || import_allow_lan || migrate_group {
+        if migrate || cleaned || import_allow_lan || migrate_group || upgrade_encryption {
             state.save()?;
         }
         Ok(state)
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.home);
-        if !self.persisted.subscription_url.is_empty() {
-            if let Ok(sealed) = self.bridge.seal(&self.persisted.subscription_url) {
-                self.persisted.sealed_subscription_url = sealed;
+        match self.save_inner() {
+            Ok(()) => {
+                self.committed = self.persisted.clone();
+                Ok(())
+            }
+            Err(e) => {
+                self.persisted = self.committed.clone();
+                Err(e)
             }
         }
-        for sub in &mut self.persisted.subscriptions {
-            if !sub.url.is_empty() {
-                if let Ok(sealed) = self.bridge.seal(&sub.url) {
-                    sub.sealed_url = sealed;
+    }
+
+    fn save_inner(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.home).map_err(|_| "无法创建应用数据目录")?;
+        let mut disk = self.persisted.clone();
+        let bytes = if self.bridge.protect_state() {
+            // Encrypt manual nodes, raw provider catalogs and URLs together. Only
+            // the small, ASCII-encoded data key crosses the JNI string boundary.
+            if !disk.subscription_url.is_empty() {
+                disk.sealed_subscription_url.clear();
+            }
+            for sub in &mut disk.subscriptions {
+                if !sub.url.is_empty() {
+                    sub.sealed_url.clear();
                 }
             }
-        }
-        let mut disk = self.persisted.clone();
-        // Avoid storing plaintext subscription URLs if sealed copy exists.
-        if !disk.sealed_subscription_url.is_empty() {
-            disk.subscription_url.clear();
-        }
-        for sub in &mut disk.subscriptions {
-            if !sub.sealed_url.is_empty() {
-                sub.url.clear();
+            super::backup::seal_state(&disk, &*self.bridge)?
+        } else {
+            if !disk.subscription_url.is_empty() {
+                disk.sealed_subscription_url = self.bridge.seal(&disk.subscription_url)?;
+                if disk.sealed_subscription_url.is_empty() {
+                    return Err("订阅加密失败".into());
+                }
+                disk.subscription_url.clear();
             }
-        }
-        let bytes = serde_json::to_vec_pretty(&disk).map_err(|e| e.to_string())?;
-        let tmp = self.home.join("rust_host_state.json.tmp");
-        let dst = self.home.join("rust_host_state.json");
-        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
-        Ok(())
+            for sub in &mut disk.subscriptions {
+                if !sub.url.is_empty() {
+                    sub.sealed_url = self.bridge.seal(&sub.url)?;
+                    if sub.sealed_url.is_empty() {
+                        return Err("订阅加密失败".into());
+                    }
+                    sub.url.clear();
+                }
+            }
+            serde_json::to_vec_pretty(&disk).map_err(|_| "配置序列化失败")?
+        };
+        atomic_replace(&self.home.join("rust_host_state.json"), &bytes)
     }
 
     pub fn active_protect_hook(&self) -> Option<smartvpn_engine::dialer::SocketProtectHook> {

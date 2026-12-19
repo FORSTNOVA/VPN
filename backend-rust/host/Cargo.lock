@@ -2563,6 +2563,7 @@ dependencies = [
  "ipnet",
  "percent-encoding",
  "rand 0.9.5",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2575,6 +2576,7 @@ dependencies = [
  "url",
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

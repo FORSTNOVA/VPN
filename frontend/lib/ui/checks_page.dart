@@ -4,7 +4,42 @@ part of '../main.dart';
 /// Tests and proves connection health: exit IP, operator, DNS resolution path,
 /// UDP STUN parity, target site reachability, path monitors, and TUN path checks.
 extension _ChecksPage on _HomePageState {
+  Future<void> _openBackupCenter() async {
+    final result = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => BackupCenter(request: _request, connected: _connected),
+    );
+    if (!mounted || result == null) return;
+    var message = '加密备份已保存并校验';
+    if (result != 'export') {
+      try {
+        _probes.restore(const []);
+        await _loadState();
+        message = result == 'legacy'
+            ? '已迁移，旧版保持不变。请核对订阅、前置和固定出口。'
+            : '已恢复，可在备份与迁移中回滚';
+      } catch (_) {
+        message = '配置已恢复，界面重载失败。请重新打开客户端核对。';
+      }
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   Widget _checksPage() => _PageBody(children: [
+        _Panel(
+          child: ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.enhanced_encryption_outlined, color: Tokens.cyan),
+            trailing: const Icon(Icons.chevron_right),
+            title: const Text('备份与迁移'),
+            subtitle: const Text('加密导出、恢复预览和回滚'),
+            onTap: _busy ? null : _openBackupCenter,
+          ),
+        ),
+        const SizedBox(height: 12),
         _SectionHeader(
           title: '全面连接检测',
           subtitle: 'DIAGNOSTIC_SUITE',

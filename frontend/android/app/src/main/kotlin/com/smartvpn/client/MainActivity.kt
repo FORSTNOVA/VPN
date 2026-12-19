@@ -26,6 +26,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 class MainActivity : FlutterActivity() {
 
     /** The window's request that is waiting for the system's consent. */
+    private val backupFiles by lazy { BackupFiles(this) }
     private var pendingConnect: MethodChannel.Result? = null
     private var pendingScan: MethodChannel.Result? = null
 
@@ -34,6 +35,14 @@ class MainActivity : FlutterActivity() {
         MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "parallelBuild" -> result.success(packageName == BackupFiles.PARALLEL)
+                    "saveEncryptedBackup", "openEncryptedBackup", "readDev50" ->
+                        backupFiles.handle(call.method, call.arguments, result)
+                    "privateTransfer" -> {
+                        val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE
+                        if (call.arguments == true) window.addFlags(flag) else window.clearFlags(flag)
+                        result.success(null)
+                    }
                     "scanLink" -> {
                         if (pendingScan != null) {
                             result.error("scan_busy", "扫码正在进行", null)
@@ -154,6 +163,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == BackupFiles.REQUEST) {
+            backupFiles.onResult(resultCode, data)
+            return
+        }
         if (requestCode == REQUEST_SCAN) {
             val result = pendingScan
             pendingScan = null

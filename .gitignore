@@ -54,3 +54,12 @@ Thumbs.db
 .DS_Store
 *.swp
 *.log
+
+# Local signing material and encrypted user backups
+*.keystore
+*.jks
+*.p12
+*.pfx
+key.properties
+keystore.properties
+*.svpn
