@@ -1006,18 +1006,19 @@ void FlutterWindow::HandleLifecycleCall(
     return;
   }
 
-  if (method == "saveBackupPath" || method == "openBackupPath") {
-    const bool save = method == "saveBackupPath";
+  if (method == "saveBackupPath" || method == "openBackupPath" || method == "saveReplayPath") {
+    const bool report = method == "saveReplayPath";
+    const bool save = method == "saveBackupPath" || report;
     std::vector<wchar_t> path(32768);
     if (save) {
-      wcscpy_s(path.data(), path.size(), L"SmartVPN.svpn");
+      wcscpy_s(path.data(), path.size(), report ? L"SmartVPN-diagnostics.json" : L"SmartVPN.svpn");
     }
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = GetHandle();
-    dialog.lpstrFilter = L"SmartVPN 加密备份 (*.svpn)\0*.svpn\0";
-    dialog.lpstrTitle = save ? L"保存加密备份" : L"选择加密备份";
-    dialog.lpstrDefExt = L"svpn";
+    dialog.lpstrFilter = report ? L"SmartVPN 故障回放 (*.json)\0*.json\0" : L"SmartVPN 加密备份 (*.svpn)\0*.svpn\0";
+    dialog.lpstrTitle = report ? L"导出脱敏故障回放" : save ? L"保存加密备份" : L"选择加密备份";
+    dialog.lpstrDefExt = report ? L"json" : L"svpn";
     dialog.lpstrFile = path.data();
     dialog.nMaxFile = static_cast<DWORD>(path.size());
     dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
@@ -1032,8 +1033,8 @@ void FlutterWindow::HandleLifecycleCall(
       return;
     }
     const std::filesystem::path selected(path.data());
-    if (_wcsicmp(selected.extension().c_str(), L".svpn") != 0) {
-      result->Error("extension", "请选择 .svpn 加密备份文件");
+    if (_wcsicmp(selected.extension().c_str(), report ? L".json" : L".svpn") != 0) {
+      result->Error("extension", report ? "请使用 .json 扩展名" : "请选择 .svpn 加密备份文件");
     } else {
       result->Success(flutter::EncodableValue(selected.u8string()));
     }

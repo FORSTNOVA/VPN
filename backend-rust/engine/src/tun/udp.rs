@@ -115,6 +115,7 @@ pub(super) async fn run(
     let (action, target) = router
         .route(flow.src, &TargetAddr::Ip(flow.dst), None, None, true)
         .await?;
+    let mut route = action.clone();
     let session = match action {
         RuleAction::Reject => {
             return Err(io::Error::new(
@@ -146,12 +147,20 @@ pub(super) async fn run(
             Session::Direct(socket)
         }
         RuleAction::Proxy(tag) => {
-            let outbound = router.outbounds.get(tag).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("unknown UDP outbound {tag}"),
-                )
-            })?;
+            let ticket = router.adaptive.pin(tag)?;
+            if let Some(t) = &ticket {
+                route = RuleAction::Proxy(t.label());
+            }
+            let outbound = ticket
+                .as_ref()
+                .map(|t| &t.dialer)
+                .or_else(|| router.outbounds.get(tag))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unknown UDP outbound {tag}"),
+                    )
+                })?;
             let dialer = outbound.udp().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -162,7 +171,7 @@ pub(super) async fn run(
         }
     };
     let meter =
-        crate::traffic::Meter::open(router, flow.src, flow.dst, true, target.clone(), action)?;
+        crate::traffic::Meter::open(router, flow.src, flow.dst, true, target.clone(), &route)?;
     relay_session(flow, session, target, incoming, tx, meter).await
 }
 

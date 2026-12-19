@@ -140,6 +140,10 @@ extension _ConnectPage on _HomePageState {
         ]);
       }),
 
+      if (_connected && _routeMode=='fixed') ...[
+        const SizedBox(height:12),_Panel(child:_exitDetails()),
+      ],
+      ..._quotaWarnings(),
       // 3. Compact Real Telemetry Row (Shown when kernel is active or telemetry available)
       if (_connected && _traffic.available) ...[
         const SizedBox(height: 14),

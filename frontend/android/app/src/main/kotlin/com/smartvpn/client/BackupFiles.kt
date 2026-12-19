@@ -28,10 +28,15 @@ internal class BackupFiles(private val activity: Activity) {
             runAsync { readLegacy() }
             return
         }
-        val writing = method == "saveEncryptedBackup"
+        val replay = method == "saveReplay"
+        val writing = method == "saveEncryptedBackup" || replay
         if (writing) {
             export = value as? String
-            if (export?.startsWith(HEADER) != true) {
+            if (replay && (export?.startsWith("{") != true || export.orEmpty().length > 1024 * 1024)) {
+                finish(null, "故障报告格式无效")
+                return
+            }
+            if (!replay && export?.startsWith(HEADER) != true) {
                 finish(null, "未收到加密备份")
                 return
             }
@@ -39,8 +44,9 @@ internal class BackupFiles(private val activity: Activity) {
         try {
             val intent = Intent(if (writing) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(if (writing) "application/octet-stream" else "*/*")
-            if (writing) intent.putExtra(Intent.EXTRA_TITLE, "SmartVPN-${System.currentTimeMillis()}.svpn")
+                .setType(if (replay) "application/json" else if (writing) "application/octet-stream" else "*/*")
+            if (replay) intent.putExtra(Intent.EXTRA_TITLE, "SmartVPN-diagnostics.json")
+            else if (writing) intent.putExtra(Intent.EXTRA_TITLE, "SmartVPN-${System.currentTimeMillis()}.svpn")
             activity.startActivityForResult(intent, REQUEST)
         } catch (_: Exception) {
             finish(null, "无法打开系统文件选择器")
@@ -62,14 +68,14 @@ internal class BackupFiles(private val activity: Activity) {
         runAsync {
             val resolver = activity.contentResolver
             if (text != null) {
-                val bytes = text.toByteArray(Charsets.US_ASCII)
+                val bytes = text.toByteArray(Charsets.UTF_8)
                 checkNotNull(resolver.openOutputStream(uri, "wt")).use {
                     it.write(bytes)
                     it.flush()
                 }
                 // Do not report success until the selected document can be read back.
                 val verified = checkNotNull(resolver.openInputStream(uri)).use { it.bounded(MAX_FILE) }
-                if (!verified.contentEquals(bytes)) error("备份写入后校验失败，请更换保存位置")
+                if (!verified.contentEquals(bytes)) error("文件写入后校验失败，请更换保存位置")
                 true
             } else {
                 val encoded = checkNotNull(resolver.openInputStream(uri)).use { it.bounded(MAX_FILE) }
@@ -170,6 +176,6 @@ internal class BackupFiles(private val activity: Activity) {
         private val messages = setOf(ROOT_UNAVAILABLE, "仅并行版可读取 dev.50", "未找到当前用户安装的 SmartVPN dev.50",
             "旧版版本或证书不匹配，未申请 Root", "旧应用数据目录无效", "Root 授权超时，请重试",
             "未获 Root 授权或旧配置不可读，旧版未改动", "旧版没有可读取的配置",
-            "备份写入后校验失败，请更换保存位置", "请选择 SmartVPN 加密备份文件", "文件超过容量上限")
+            "文件写入后校验失败，请更换保存位置", "请选择 SmartVPN 加密备份文件", "文件超过容量上限")
     }
 }

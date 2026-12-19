@@ -38,7 +38,45 @@ impl Drop for Watch {
     }
 }
 
+// Only keep transport type, never adapter names, SSIDs or addresses.
+fn uplink_type() -> &'static str {
+    use windows_sys::Win32::NetworkManagement::IpHelper::*;
+    unsafe {
+        let mut table = ptr::null_mut();
+        if GetIpForwardTable2(0, &mut table) != 0 || table.is_null() {
+            return "unknown";
+        }
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let result = rows
+            .iter()
+            .filter(|r| r.DestinationPrefix.PrefixLength == 0)
+            .filter_map(|r| {
+                let ty = match (r.InterfaceLuid.Value >> 48) as u32 {
+                    IF_TYPE_IEEE80211 => "wifi",
+                    IF_TYPE_ETHERNET_CSMACD => "ethernet",
+                    IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => "cellular",
+                    _ => return None,
+                };
+                let mut iface = MIB_IPINTERFACE_ROW::default();
+                iface.Family = r.DestinationPrefix.Prefix.si_family;
+                iface.InterfaceLuid = r.InterfaceLuid;
+                let metric = if GetIpInterfaceEntry(&mut iface) == 0 {
+                    iface.Metric
+                } else {
+                    0
+                };
+                Some((r.Metric.saturating_add(metric), ty))
+            })
+            .min()
+            .map(|(_, s)| s)
+            .unwrap_or("unknown");
+        FreeMibTable(table.cast());
+        result
+    }
+}
 pub(super) fn watch(rt: &Runtime, router: &Arc<Router>) {
+    router.uplink_changed(uplink_type());
     let mut a = ptr::null_mut();
     let mut b = ptr::null_mut();
     let status = unsafe {
@@ -65,7 +103,7 @@ pub(super) fn watch(rt: &Runtime, router: &Arc<Router>) {
             let Some(router) = router.upgrade() else {
                 break;
             };
-            router.network_changed();
+            router.uplink_changed(uplink_type());
         }
     });
 }

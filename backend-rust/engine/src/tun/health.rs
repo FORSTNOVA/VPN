@@ -11,12 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "replay.rs"]
+mod replay;
 const HISTORY: usize = 24;
 const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Incident {
+    RouteFailure,
+    ExitChanged,
     ServiceStarted,
     ServiceFailed,
     TunnelStarted,
@@ -47,6 +51,7 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    replay: replay::Replay,
     path: Option<PathBuf>,
     version: String,
     events: VecDeque<Entry>,
@@ -66,6 +71,7 @@ impl TunnelHealth {
     pub fn persistent(dir: &Path, version: &str) -> Self {
         let path = dir.join("tunnel-diagnostics.jsonl");
         let mut state = State {
+            replay: replay::Replay::load(dir),
             path: Some(path.clone()),
             version: version.to_string(),
             ..Default::default()
@@ -176,6 +182,7 @@ impl TunnelHealth {
         if s.events.len() >= HISTORY {
             s.events.pop_front();
         }
+        s.replay.event(code, os, event.at);
         s.events.push_back(event);
         if let Some(path) = s.path.as_ref() {
             s.write_failed = append(path, &s.events).is_err();
@@ -249,6 +256,10 @@ mod tests {
         assert_eq!(restarted.report()["events"][1]["code"], "recovered");
         assert_eq!(restarted.report()["events"][2]["os"], 27);
         assert!(fs::metadata(&file).unwrap().len() < MAX_BYTES);
+        let replay = restarted.replay();
+        assert!(!replay.to_string().contains("secret"));
+        assert!(replay["captures"].as_array().unwrap().len() >= 2);
+        fs::remove_file(dir.join("outage-replay.json")).unwrap();
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
     }

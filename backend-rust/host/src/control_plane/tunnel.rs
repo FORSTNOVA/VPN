@@ -289,6 +289,7 @@ pub(super) fn configure_router(
         .configure(
             smartvpn_engine::adaptive::Plan {
                 policy: settings.adaptive,
+                tuning: settings.tuning.clone(),
                 history_dir: Some(state.home.clone()),
                 health: json!(settings.health_params),
                 catalog,
@@ -378,12 +379,23 @@ pub async fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     let protect = state.bridge.protect_hook();
     let resolve = state.bridge.resolve_hook();
     let handle = unsafe {
-        smartvpn_engine::ffi::start_tun_with_health(fd, &yaml, protect, resolve, state.tunnel_health.clone())
+        smartvpn_engine::ffi::start_managed_tun(
+            fd,
+            &yaml,
+            protect,
+            resolve,
+            state.tunnel_health.clone(),
+            profile.tuning.strict_exit
+                && profile.adaptive.mode == smartvpn_engine::adaptive::Mode::Fixed,
+        )
     }
         .map_err(|err| format!("pure-Rust TUN engine start failed: {err}"))?;
     state.tun_handle = Some(handle);
     let mixed = async {
         let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
+        if let Some(report) = &state.tunnel_report {
+            router.uplink_changed(&report.uplink_type);
+        }
         configure_router(state, &router, false)?;
         let (port, task) =
             start_mixed(router.clone(), profile.allow_lan, profile.socks_port, state.tunnel_health.clone()).await?;
@@ -401,6 +413,12 @@ pub async fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     state.probe_nodes = proxies;
     state.probe_chain = state.active_chain().cloned();
     state.traffic.attach(router.traffic.clone());
+    tokio::spawn(
+        state
+            .tunnel_health
+            .clone()
+            .sample_until_drop(Arc::downgrade(&router)),
+    );
     state.china.active = !ranges.is_empty();
     state.connected = true;
     smartvpn_engine::adaptive::changed();
@@ -486,7 +504,7 @@ pub async fn apply_tunnel_report(
             .tun_handle
             .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
         {
-            router.network_changed();
+            router.uplink_changed(&report.uplink_type);
         }
     }
     state.tun_fd = Some(fd);

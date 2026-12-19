@@ -251,6 +251,16 @@ public class SmartVpnService extends VpnService {
                 }
             }
             report.put("uplinkGeneration", uplinkGeneration);
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            Network network = cm == null ? null : cm.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
+            String uplink = "unknown";
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) uplink = "wifi";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) uplink = "cellular";
+                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) uplink = "ethernet";
+            }
+            report.put("uplinkType", uplink);
             report.put("routes", routes);
             report.put("dns", dns);
             android.util.Log.w("SmartVPN", "tunnel network: interface " + report.optString("interface")

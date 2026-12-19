@@ -18,6 +18,10 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Notify, time::timeout};
 pub type RuntimeHandle = Handle;
+#[path = "route_quality.rs"]
+mod quality;
+pub use quality::Tuning;
+use quality::{verified_ip, Dials, ExitGuard};
 
 // A revision is deliberately content-free. Only authenticated local clients can
 // wait for it; the normal state endpoint remains the single source of truth.
@@ -50,6 +54,7 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Strategy {
+    Economy,
     Latency,
     Speed,
     #[default]
@@ -106,6 +111,7 @@ impl Policy {
 /// Each locked exit has its own verification deadline. An empty locked pool is fail-closed.
 pub struct Plan {
     pub policy: Policy,
+    pub tuning: Tuning,
     pub health: Value,
     pub catalog: Vec<Value>,
     pub hops: Vec<String>,
@@ -232,6 +238,8 @@ impl Plan {
 
 #[derive(Default, Clone)]
 struct Stats {
+    rate: f64,
+    dials: Dials,
     good: u64,
     bad: u64,
     misses: u16, // one bit per recent observation, newest in bit 0
@@ -254,12 +262,17 @@ struct History {
     saved: Option<Instant>,
 }
 impl History {
-    fn load(plan: &Plan, paths: &[Vec<String>], stats: &mut [Stats]) -> Self {
+    fn load(plan: &Plan, paths: &[Vec<String>], stats: &mut [Stats], network: &str) -> Self {
         use sha2::{Digest, Sha256};
         let Some(dir) = &plan.history_dir else {
             return Self::default();
         };
-        let file = dir.join("adaptive-history.json");
+        let file = dir.join(match network {
+            "wifi" => "adaptive-history-wifi.json",
+            "cellular" => "adaptive-history-cellular.json",
+            "ethernet" => "adaptive-history-ethernet.json",
+            _ => "adaptive-history-unknown.json",
+        });
         let rows: HashMap<String, Periods> = std::fs::metadata(&file)
             .ok()
             .filter(|m| {
@@ -411,14 +424,14 @@ impl Stats {
             };
             (delay, risk)
         };
-        latency + self.jitter + budget as f64 * loss
+        latency + self.jitter + budget as f64 * loss + self.dials.penalty(budget)
     }
 
     fn score(&self, strategy: Strategy, slot: usize, budget: u64) -> f64 {
         let weights = match strategy {
             Strategy::Latency => [25., 50., 5., 15., 5.],
             Strategy::Speed => [25., 15., 45., 5., 10.],
-            Strategy::Stability => {
+            Strategy::Stability | Strategy::Economy => {
                 return 100.0 / (1.0 + self.stability_cost(slot, budget) / 1000.0)
             }
         };
@@ -430,7 +443,13 @@ impl Stats {
             60. / (60. + self.jitter),
             (wins as f64 + 1.) / (total as f64 + 1.) * (0.7 + 0.3 * 200. / (200. + mean as f64)),
         ];
-        weights.into_iter().zip(metrics).map(|(w, m)| w * m).sum()
+        (weights
+            .into_iter()
+            .zip(metrics)
+            .map(|(w, m)| w * m)
+            .sum::<f64>()
+            - self.dials.penalty(budget) / 50.)
+            .max(0.)
     }
 }
 
@@ -447,6 +466,10 @@ impl Circuit {
 
 #[derive(Default)]
 struct State {
+    network: &'static str,
+    base: Option<Dialer>,
+    dials: HashMap<Vec<String>, Dials>,
+    exit: ExitGuard,
     policy: Policy,
     generation: u64,
     active: Option<Circuit>,
@@ -461,6 +484,7 @@ struct State {
     wake: Arc<Notify>,
     failed_target: Option<String>,
     network_epoch: u64,
+    switch_count: u64,
 }
 #[derive(Default)]
 pub struct Optimizer(Mutex<State>);
@@ -479,12 +503,7 @@ struct Live {
 impl Live {
     fn current(&self) -> io::Result<Dialer> {
         let state = self.optimizer.0.lock().unwrap();
-        if state
-            .until
-            .is_some_and(|t| t <= chrono::Utc::now().timestamp())
-        {
-            return Err(io::Error::other("地区验证已过期，请重新验证"));
-        }
+        state.permit()?;
         Ok(state
             .active
             .as_ref()
@@ -511,7 +530,74 @@ impl OutboundUdpDialer for Live {
         })
     }
 }
+impl State {
+    fn permit(&self) -> io::Result<()> {
+        if self
+            .until
+            .is_some_and(|t| t <= chrono::Utc::now().timestamp())
+        {
+            return Err(io::Error::other("地区验证已过期，请重新验证"));
+        }
+        if self.exit.blocked() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "固定出口尚未通过双源核验，已暂停新的代理连接",
+            ));
+        }
+        Ok(())
+    }
+}
+pub(crate) struct Ticket {
+    pub dialer: Dialer,
+    generation: u64,
+    epoch: u64,
+    path: Vec<String>,
+}
+impl Ticket {
+    pub fn label(&self) -> String {
+        self.path.join(" → ")
+    }
+}
 impl Optimizer {
+    /// Freeze the outbound and the accounting path under the same lock.
+    pub(crate) fn pin(&self, tag: &str) -> io::Result<Option<Ticket>> {
+        if tag != "SmartVPN" {
+            return Ok(None);
+        }
+        let s = self.0.lock().unwrap();
+        s.permit()?;
+        let path = if s.path.is_empty() {
+            &s.configured
+        } else {
+            &s.path
+        };
+        let dialer = s
+            .active
+            .as_ref()
+            .map(Circuit::dialer)
+            .or_else(|| s.base.clone());
+        Ok(dialer.filter(|_| !path.is_empty()).map(|dialer| Ticket {
+            dialer,
+            generation: s.generation,
+            epoch: s.network_epoch,
+            path: path.clone(),
+        }))
+    }
+    pub(crate) fn outcome(&self, ticket: &Ticket, ok: bool) {
+        let mut s = self.0.lock().unwrap();
+        if s.running && ticket.generation == s.generation && ticket.epoch == s.network_epoch {
+            s.dials.entry(ticket.path.clone()).or_default().note(ok);
+        }
+    }
+    /// The TUN worker may receive traffic before the control plane has loaded
+    /// the first plan. A strict profile must be closed even during that gap.
+    pub fn guard_startup(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.generation == 0 {
+            s.exit.strict = true;
+            s.exit.enabled = true;
+        }
+    }
     pub fn energy(&self) -> Energy {
         self.0.lock().unwrap().policy.energy
     }
@@ -534,7 +620,20 @@ impl Optimizer {
         }
     }
     pub fn wake(&self) {
+        self.uplink(None)
+    }
+    fn uplink(&self, kind: Option<&str>) {
         let mut state = self.0.lock().unwrap();
+        if let Some(kind) = kind {
+            state.network = match kind {
+                "wifi" => "wifi",
+                "cellular" => "cellular",
+                "ethernet" => "ethernet",
+                _ => "unknown",
+            };
+        }
+        state.exit.reset();
+        state.dials.clear();
         state.network_epoch = state.network_epoch.wrapping_add(1);
         state.wake.notify_one();
     }
@@ -566,15 +665,33 @@ impl Optimizer {
         let state = self.0.lock().unwrap();
         (!state.path.is_empty()).then(|| state.path.join(" → "))
     }
+    pub(crate) fn telemetry(
+        &self,
+    ) -> (u64, u64, Option<u64>, bool, Option<u64>, usize, bool, bool) {
+        let s = self.0.lock().unwrap();
+        let last = &s.status;
+        let failed = last["failures"].as_u64().unwrap_or(0) > 0;
+        (
+            s.network_epoch,
+            s.switch_count,
+            last["latencyMs"].as_u64().filter(|ms| *ms > 0 && !failed),
+            failed,
+            last["failedHop"].as_u64(),
+            s.path.len(),
+            s.exit.drift(),
+            last["fallbackTarget"] == true,
+        )
+    }
     pub fn report(&self) -> Value {
         let state = self.0.lock().unwrap();
-        json!({"generation":state.generation,"active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches})
+        json!({"exit":state.exit.report(),"network":state.network,"generation":state.generation,"active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches})
     }
 }
 
 impl Router {
     pub fn install_optimizer(&mut self) {
         if let Some(base) = self.outbounds.get("SmartVPN").cloned() {
+            self.adaptive.0.lock().unwrap().base = Some(base.clone());
             let live: Dialer = Arc::new(Live {
                 base,
                 optimizer: self.adaptive.clone(),
@@ -584,6 +701,11 @@ impl Router {
                 self.classification_proxy = Some(live);
             }
         }
+    }
+    pub fn uplink_changed(&self, kind: &str) {
+        self.reset_dns();
+        self.adaptive.uplink(Some(kind));
+        changed();
     }
     pub fn network_changed(&self) {
         self.reset_dns();
@@ -633,7 +755,14 @@ impl Router {
         }
         let generation = s.generation.wrapping_add(1);
         let mut next = State {
+            exit: s
+                .exit
+                .configured(s.configured.last() == plan.hops.last(), &plan),
+            base: s.base.clone(),
+            network: s.network,
             generation,
+            switch_count: s.switch_count
+                + u64::from(!s.configured.is_empty() && s.configured != plan.hops),
             switches: std::mem::take(&mut s.switches),
             configured: plan.hops.clone(),
             policy: plan.policy,
@@ -810,7 +939,10 @@ fn hold_reason(
     if current.consecutive > 0 {
         return Some("等待确认当前线路故障");
     }
-    if plan.policy.strategy == Strategy::Stability {
+    if matches!(
+        plan.policy.strategy,
+        Strategy::Stability | Strategy::Economy
+    ) {
         if candidate.recent_failures() >= 2 && candidate.loss() > current.loss() {
             return Some("近期多次失败");
         }
@@ -829,12 +961,28 @@ fn hold_reason(
 
 fn improves(plan: &Plan, current: &Stats, candidate: &Stats, slot: usize) -> bool {
     let budget = plan.timeout_ms();
-    if plan.policy.strategy == Strategy::Stability {
+    if matches!(
+        plan.policy.strategy,
+        Strategy::Stability | Strategy::Economy
+    ) {
         let from = current.stability_cost(slot, budget);
-        return from - candidate.stability_cost(slot, budget) >= (from * 0.10).max(30.);
+        let to = candidate.stability_cost(slot, budget);
+        if plan.policy.strategy == Strategy::Economy
+            && comparable(candidate, current, slot, budget)
+            && candidate.rate < current.rate
+            && candidate.rate <= current.rate * 0.90
+        {
+            return true;
+        }
+        from - to >= (from * 0.10).max(30.)
+    } else {
+        let score = |s: &Stats| s.score(plan.policy.strategy, slot, budget);
+        score(candidate) > score(current) + 4.
     }
-    let score = |s: &Stats| s.score(plan.policy.strategy, slot, budget);
-    score(candidate) > score(current) + 4.
+}
+fn comparable(a: &Stats, b: &Stats, slot: usize, budget: u64) -> bool {
+    let best = b.stability_cost(slot, budget);
+    a.loss() <= b.loss() && a.stability_cost(slot, budget) <= best + (best * 0.10).clamp(15., 60.)
 }
 
 fn choose(
@@ -855,7 +1003,27 @@ fn choose(
     let best = if plan.policy.mode == Mode::Fallback {
         candidates.min()
     } else {
-        candidates.max_by(|&a, &b| score(a).total_cmp(&score(b)).then_with(|| b.cmp(&a)))
+        let best = candidates
+            .clone()
+            .max_by(|&a, &b| score(a).total_cmp(&score(b)).then_with(|| b.cmp(&a)));
+        if plan.policy.strategy == Strategy::Economy {
+            best.and_then(|fast| {
+                candidates
+                    .filter(|&i| {
+                        comparable(&stats[i], &stats[fast], slot, plan.timeout_ms())
+                            && (current.consecutive > 0 || improves(plan, current, &stats[i], slot))
+                    })
+                    .min_by(|&a, &b| {
+                        stats[a]
+                            .rate
+                            .total_cmp(&stats[b].rate)
+                            .then_with(|| score(b).total_cmp(&score(a)))
+                    })
+            })
+            .or(best)
+        } else {
+            best
+        }
     };
     let broken = current.consecutive >= plan.param("failureThreshold", 2);
     best.filter(|&i| broken || improves(plan, current, &stats[i], slot))
@@ -941,7 +1109,7 @@ fn candidate_report(
         };
         json!({
             "path": paths[i].join(" → "), "active": i == active,
-            "reason":reason, "successes":s.recent_count()-s.recent_failures(), "samples":s.recent_count(),
+            "rate":s.rate,"dialSuccesses":s.dials.summary().0,"dialSamples":s.dials.summary().1,"reason":reason, "successes":s.recent_count()-s.recent_failures(), "samples":s.recent_count(),
             "latencyMs":(s.good>0).then(||s.latency.round() as u64),
             "jitterMs":(s.good>0).then(||s.jitter.round() as u64),
             "costMs":(s.consecutive==0 && s.good>0).then(||s.stability_cost(slot,plan.timeout_ms()).round() as u64)
@@ -978,7 +1146,7 @@ async fn monitor(
     let mut since = Instant::now();
     let mut cursor = 1;
     let mut stable = 0;
-    let mut fixed = None;
+    let require_same_ip = plan.policy.mode == Mode::Fixed;
     let mut speed_window = Instant::now();
     let mut speed_budget = 4;
     let limit = match plan.policy.energy {
@@ -990,7 +1158,13 @@ async fn monitor(
     let mut last_hop = None;
     let mut special = None;
     let mut network_epoch = 0;
-    let mut history = History::load(&plan, &paths, &mut stats);
+    let Some(mut network) = router
+        .upgrade()
+        .map(|r| r.adaptive.0.lock().unwrap().network)
+    else {
+        return;
+    };
+    let mut history = History::load(&plan, &paths, &mut stats, network);
     let mut last_slot = None;
     loop {
         let now = chrono::Utc::now().timestamp();
@@ -1017,13 +1191,41 @@ async fn monitor(
             }
             stable = 0;
             last_slot = None;
-            for stats in &mut stats {
-                *stats = Stats {
-                    periods: stats.periods,
-                    ..Default::default()
-                };
-            }
+            stats.fill(Stats::default());
+            let Some(kind) = router
+                .upgrade()
+                .map(|r| r.adaptive.0.lock().unwrap().network)
+            else {
+                return;
+            };
+            network = kind;
+            history = History::load(&plan, &paths, &mut stats, network);
         }
+        let Some(mut exit) = router.upgrade().map(|r| {
+            let s = r.adaptive.0.lock().unwrap();
+            for (i, path) in paths.iter().enumerate() {
+                stats[i].dials = s.dials.get(path).cloned().unwrap_or_default();
+                stats[i].rate = plan.tuning.rate(&path[0]);
+            }
+            s.exit.clone()
+        }) else {
+            return;
+        };
+        if exit.due() {
+            let result = verified_ip(&current.dialer()).await;
+            let Some(r) = router.upgrade() else { return };
+            let mut s = r.adaptive.0.lock().unwrap();
+            if s.generation != generation {
+                return;
+            }
+            if s.network_epoch != network_epoch {
+                continue;
+            }
+            exit.record(result);
+            s.exit = exit.clone();
+            changed();
+        }
+        let fixed = exit.baseline;
         if let Some(target) = router
             .upgrade()
             .and_then(|r| r.adaptive.0.lock().unwrap().failed_target.take())
@@ -1077,6 +1279,10 @@ async fn monitor(
             stats[active].kbps = Some(kbps);
             stats[active].last_speed = Some(Instant::now());
         }
+        let round_url = special
+            .as_deref()
+            .unwrap_or_else(|| target(&plan, &paths[active]))
+            .to_owned();
         for i in batch {
             let circuit = if i == active {
                 current.clone()
@@ -1097,8 +1303,7 @@ async fn monitor(
                 busy_keys.extend(keys.iter().copied());
             }
             let dialer = circuit.dialer();
-            let url = target(&plan, &paths[i]);
-            let url = special.as_deref().unwrap_or(url).to_owned();
+            let url = round_url.clone();
             let speed = plan.policy.strategy == Strategy::Speed
                 && plan.policy.energy != Energy::Saver
                 && speed_budget > 0
@@ -1126,8 +1331,61 @@ async fn monitor(
         }
         let mut tested = Vec::new();
         let mut nodes = HashMap::new();
-        let mut results = stream::iter(jobs).buffer_unordered(4);
-        while let Some((i, circuit, ms, kbps)) = results.next().await {
+        let mut round = stream::iter(jobs)
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+        // A target outage is not a dead line. Re-test the entire batch on the
+        // same backup URL; never rank delays from two endpoints against each other.
+        let backup = match round_url.as_str() {
+            crate::DEFAULT_LATENCY_URL => Some(crate::CDN_LATENCY_URL),
+            crate::CDN_LATENCY_URL
+            | "https://www.youtube.com/generate_204"
+            | "https://www.google.com/generate_204" => Some(crate::DEFAULT_LATENCY_URL),
+            _ => None,
+        };
+        let mut fallback = false;
+        let mut incomparable = Vec::new();
+        if let Some(url) = backup.filter(|_| round.iter().any(|v| v.2.is_none())) {
+            let checks = round
+                .iter()
+                .filter(|(i, _, _, _)| plan.valid(&paths[*i], now))
+                .map(|(i, circuit, _, _)| {
+                    let d = circuit.dialer();
+                    let i = *i;
+                    async move { (i, crate::probe_delay(&d, url, budget.min(4500)).await.ok()) }
+                })
+                .collect::<Vec<_>>();
+            let retries = stream::iter(checks)
+                .buffer_unordered(4)
+                .collect::<HashMap<_, _>>()
+                .await;
+            let new_ok = |i: &usize| retries.get(i).copied().flatten();
+            fallback = round
+                .iter()
+                .any(|(i, _, ms, _)| ms.is_none() && new_ok(i).is_some())
+                && (round
+                    .iter()
+                    .all(|(i, _, ms, _)| ms.is_none() || new_ok(i).is_some())
+                    || round
+                        .iter()
+                        .any(|(i, _, ms, _)| *i == active && ms.is_none() && new_ok(i).is_some()));
+            for (i, _, ms, _) in &mut round {
+                let second = new_ok(i);
+                if (fallback && second.is_none() && ms.is_some())
+                    || (!fallback && ms.is_none() && second.is_some())
+                {
+                    incomparable.push(*i);
+                }
+                if fallback {
+                    *ms = second;
+                }
+            }
+        }
+        for (i, circuit, ms, kbps) in round {
+            if incomparable.contains(&i) {
+                continue;
+            }
             stats[i].observe(ms, kbps, slot);
             tested.push(i);
             nodes.insert(i, circuit);
@@ -1141,9 +1399,11 @@ async fn monitor(
                 let Ok(candidate) = plan.circuit(&paths[i]) else {
                     continue;
                 };
-                let url = special
-                    .as_deref()
-                    .unwrap_or_else(|| target(&plan, &paths[i]));
+                let url = if fallback {
+                    backup.unwrap()
+                } else {
+                    &round_url
+                };
                 let ms = crate::probe_delay(&candidate.dialer(), url, budget)
                     .await
                     .ok();
@@ -1156,9 +1416,11 @@ async fn monitor(
         if stats[active].consecutive == 0 {
             special = None;
         }
-        let require_same_ip = plan.policy.mode == Mode::Fixed && paths.len() > 1;
-        if require_same_ip && fixed.is_none() {
-            fixed = exit_ip(&current.dialer()).await;
+        if exit.drift() {
+            // Try a verified replacement without treating the new IP as a baseline.
+            stats[active].consecutive = stats[active]
+                .consecutive
+                .max(plan.param("failureThreshold", 2));
         }
         let (next, mut reason, verification_attempts) = if require_same_ip && fixed.is_none() {
             (active, "当前出口 IP 无法核验，保留原路径", 0)
@@ -1178,7 +1440,7 @@ async fn monitor(
                         if !valid {
                             return Err("备用线路地区验证过期，保留原路径");
                         }
-                        if require_same_ip && exit_ip(&candidate.dialer()).await != fixed {
+                        if require_same_ip && verified_ip(&candidate.dialer()).await.ok() != fixed {
                             return Err("备用路径出口 IP 不一致或无法核验，保留原路径");
                         }
                         if let Some(country) = expected_country {
@@ -1230,6 +1492,15 @@ async fn monitor(
         if preselect && paths.len() > 1 && !failed && stable == 1 {
             wait = wait.min(Duration::from_secs(plan.param("minDwellSec", 30)));
         }
+        if exit.enabled {
+            wait = wait.min(Duration::from_secs(exit.remaining()));
+        }
+        if router
+            .upgrade()
+            .is_none_or(|r| r.adaptive.0.lock().unwrap().network_epoch != network_epoch)
+        {
+            continue;
+        }
         history.save(&stats, active != next);
         {
             let Some(router) = router.upgrade() else {
@@ -1253,14 +1524,36 @@ async fn monitor(
                 reason = "暂无通过复测的备用路径，正在重试";
             }
             if next != active && plan.valid(&paths[next], chrono::Utc::now().timestamp()) {
-                let trigger = if failed { "unhealthy" } else { "score" };
+                let trigger = if exit.drift() {
+                    "exitDrift"
+                } else if failed {
+                    "unhealthy"
+                } else if plan.policy.strategy == Strategy::Economy
+                    && stats[next].rate < stats[active].rate
+                {
+                    "economy"
+                } else {
+                    "score"
+                };
+                if require_same_ip {
+                    if let Some(confirmed) = fixed {
+                        exit.record(Ok(confirmed));
+                        state.exit = exit.clone();
+                    }
+                }
                 let mut event = json!({"at":chrono::Utc::now().to_rfc3339(),"fromNode":paths[active].join(" → "),"toNode":paths[next].join(" → "),"trigger":trigger,"failedHop":last_hop});
-                if !failed && plan.policy.strategy == Strategy::Stability {
+                if !failed
+                    && matches!(
+                        plan.policy.strategy,
+                        Strategy::Stability | Strategy::Economy
+                    )
+                {
                     event["fromCostMs"] =
                         json!(stats[active].stability_cost(slot, budget).round() as u64);
                     event["toCostMs"] =
                         json!(stats[next].stability_cost(slot, budget).round() as u64);
                 }
+                state.switch_count = state.switch_count.wrapping_add(1);
                 state.switches.insert(0, event);
                 state.switches.truncate(32);
                 stats[active].cool_down(&plan);
@@ -1276,7 +1569,11 @@ async fn monitor(
                     .and_then(|v| v.get(state.path.last()?).copied());
                 router.reset_dns();
             }
-            let candidates = if preselect && plan.policy.strategy == Strategy::Stability {
+            let candidates = if preselect
+                && matches!(
+                    plan.policy.strategy,
+                    Strategy::Stability | Strategy::Economy
+                ) {
                 candidate_report(
                     &plan,
                     &paths,
@@ -1293,7 +1590,9 @@ async fn monitor(
             state.status = json!({"at":chrono::Utc::now().to_rfc3339(),"checked":tested.len(),"total":paths.len(),
                 "latencyMs":s.latency.round() as u64,"jitterMs":s.jitter.round() as u64,"speedKiBs":s.kbps,
                 "score":s.score(plan.policy.strategy,slot,budget).round() as u64,"failures":s.consecutive,"failedHop":last_hop,
-                "candidates":candidates,"verificationAttempts":verification_attempts,"nextSec":wait.as_secs(),"note":reason,"exitVerified":fixed.is_some()});
+                "dialSuccesses":s.dials.summary().0,"dialSamples":s.dials.summary().1,"rate":s.rate,
+                "fallbackTarget":fallback,"unpaired":incomparable.len(),
+                "candidates":candidates,"verificationAttempts":verification_attempts,"nextSec":wait.as_secs(),"note":reason,"exitVerified":exit.verified()});
         }
         changed();
         tokio::select! {
@@ -1315,6 +1614,7 @@ mod tests {
                 ..Default::default()
             },
             health: json!({}),
+            tuning: Default::default(),
             catalog: vec![],
             hops: vec!["A".into()],
             backups: BTreeMap::new(),
@@ -1674,6 +1974,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn strict_startup_blocks_new_main_connections_before_the_first_patrol() {
+        let opt = Optimizer::default();
+        opt.guard_startup();
+        assert!(opt.pin("SmartVPN").is_err());
+        assert!(opt.pin("separate-policy").unwrap().is_none());
+        opt.wake();
+        assert!(opt.pin("SmartVPN").is_err());
+    }
+    #[test]
+    fn economy_respects_stability_and_near_ties() {
+        let mut plan = plan(Mode::Fixed);
+        let sample = |ms, rate| {
+            let mut s = Stats {
+                rate,
+                ..Default::default()
+            };
+            for _ in 0..4 {
+                s.observe(Some(ms), None, 0);
+            }
+            s
+        };
+        let mut stats = [sample(220, 2.), sample(231, 0.8), sample(500, 0.1)];
+        let dwell = Duration::from_secs(150);
+        assert_eq!(choose(&plan, &stats, 0, &[0, 1, 2], dwell, 0), 0);
+        plan.policy.strategy = Strategy::Economy;
+        assert_eq!(choose(&plan, &stats, 0, &[0, 1, 2], dwell, 0), 1);
+        assert_eq!(choose(&plan, &stats, 0, &[0, 1, 2], Duration::ZERO, 0), 0);
+        stats[1].observe(None, None, 0);
+        assert_eq!(choose(&plan, &stats, 0, &[0, 1, 2], dwell, 0), 0);
+        stats[0].observe(None, None, 0);
+        stats[0].observe(None, None, 0);
+        assert_eq!(choose(&plan, &stats, 0, &[0, 1, 2], dwell, 0), 2);
+    }
+
     #[tokio::test]
     async fn live_failure_switches_new_tcp_only_and_retains_old_stream() {
         let failed = Arc::new(AtomicBool::new(false));
@@ -1707,7 +2042,9 @@ mod tests {
         wait(0).await;
         let outbound = &r.outbounds["SmartVPN"];
         let target = TargetAddr::domain("echo.test", 80);
-        let mut original = outbound.dial_tcp(&target).await.unwrap();
+        let original_ticket = r.adaptive.pin("SmartVPN").unwrap().unwrap();
+        assert_eq!(original_ticket.label(), "A");
+        let mut original = original_ticket.dialer.dial_tcp(&target).await.unwrap();
         original.write_u8(1).await.unwrap();
         assert_eq!(original.read_u8().await.unwrap(), b'A');
         failed.store(true, Ordering::Relaxed);
@@ -1718,6 +2055,8 @@ mod tests {
         wait(0).await;
         assert_eq!(status()["active"], json!(["B"]));
         assert_eq!(status()["events"][0]["trigger"], "unhealthy");
+        assert_eq!(original_ticket.label(), "A");
+        assert_eq!(r.adaptive.pin("SmartVPN").unwrap().unwrap().label(), "B");
         let mut new = outbound.dial_tcp(&target).await.unwrap();
         new.write_u8(1).await.unwrap();
         assert_eq!(new.read_u8().await.unwrap(), b'B');

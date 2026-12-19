@@ -1689,6 +1689,8 @@ class TrafficHistoryResponse {
     required this.limit,
     required this.hasMore,
     required this.rows,
+    this.archived=false,
+    this.cached=false,
     this.samplingError,
   });
 
@@ -1704,6 +1706,7 @@ class TrafficHistoryResponse {
   final int limit;
   final bool hasMore;
   final List<TrafficHistoryRow> rows;
+  final bool archived,cached;
   final String? samplingError;
 
   int get totalBytes => uploadTotal + downloadTotal;
@@ -1727,6 +1730,7 @@ class TrafficHistoryResponse {
           .whereType<Map<String, dynamic>>()
           .map(TrafficHistoryRow.fromJson)
           .toList(growable: false),
+      archived:json['archived']==true,cached:json['cached']==true,
       samplingError: json['samplingError'] as String?,
     );
   }

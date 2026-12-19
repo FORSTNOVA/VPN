@@ -10,6 +10,7 @@ const _strategies = {
   'stability': '稳定优先',
   'latency': '低延迟优先',
   'speed': '速度优先',
+  'economy':'经济优先',
 };
 const _energyModes = {
   'saver': '省电',
@@ -99,6 +100,8 @@ extension _AdaptiveRouting on _HomePageState {
                     const Text(
                         '优先选择稳定且延迟低的路径。正常切换前需连续测通，综合耗时至少降低 10% 且节省 30 ms。故障时优先恢复连接。',
                         style: Tokens.small),
+                  if (strategy=='economy')
+                    const Text('遵守稳定性和驻留限制。整链表现接近且近期失败率不更高时，优先选低倍率前置。',style:Tokens.small),
                   if (strategy == 'speed')
                     Text(
                         energy == 'saver'
@@ -166,6 +169,8 @@ extension _AdaptiveRouting on _HomePageState {
             '${path["reason"]}  ·  成功 ${path["successes"]}/${path["samples"]}',
             style: Tokens.small,
           ),
+          if (path['rate'] is num)
+            Text('前置 ×${path["rate"]}  ·  业务建连 ${path["dialSuccesses"]}/${path["dialSamples"]}',style:Tokens.small),
           if (path['costMs'] is num)
             Text(
               '综合 ${path["costMs"]} ms  ·  延迟 ${path["latencyMs"]} ms  ·  抖动 ${path["jitterMs"]} ms',
@@ -208,6 +213,11 @@ extension _AdaptiveRouting on _HomePageState {
         Text('当前路径  ${_displayPath(_activeNode)}')
       else
         const Text('连接后显示本次选路和 DNS 统计。'),
+      if (_routeMode=='fixed') ...[
+        const Divider(),_exitDetails(settings:true),
+      ],
+      if (last['fallbackTarget']==true) const Text('首选站异常，本轮按备用站结果比较。',style:Tokens.hint),
+      if (last['unpaired'] is num && last['unpaired']>0) Text('有 ${last["unpaired"]} 条路径没有同站结果，本轮不参与排名。',style:Tokens.small),
       if (last.isNotEmpty) ...[
         Text(
             '本轮检测 ${last["checked"]}/${last["total"]}  ·  评分 ${last["score"]}  ·  下轮约 ${last["nextSec"]} 秒后',
@@ -244,7 +254,7 @@ extension _AdaptiveRouting on _HomePageState {
         const Text('近期切换', style: Tokens.hint),
         for (final event in events.whereType<Map>().take(5)) ...[
           Text(
-              '${event["trigger"] == "score" ? "评分更优" : "连续异常"}  ·  ${_displayPath(event["fromNode"])}  →  ${_displayPath(event["toNode"])}',
+              '${const {"score":"评分更优","economy":"降低倍率","exitDrift":"出口变化"}[event["trigger"]] ?? "连续异常"}  ·  ${_displayPath(event["fromNode"])}  →  ${_displayPath(event["toNode"])}',
               style: Tokens.small),
           if (event['fromCostMs'] is num && event['toCostMs'] is num)
             Text('综合耗时 ${event["fromCostMs"]} → ${event["toCostMs"]} ms',

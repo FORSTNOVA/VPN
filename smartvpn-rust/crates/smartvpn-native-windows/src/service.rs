@@ -491,6 +491,9 @@ impl TunnelDataPlane for Windows {
         });
         r.outbounds.insert("SmartVPN".into(), selection.clone());
         r.install_optimizer();
+        if req.strict_start {
+            r.adaptive.guard_startup();
+        }
         r.traffic.enable();
         let rt = runtime()?;
         let mixed = req.config.mixed_port.get();
@@ -555,6 +558,11 @@ impl TunnelDataPlane for Windows {
         };
         smartvpn_engine::dialer::set_windows_egress(egress);
         uplink::watch(&rt, &router);
+        rt.spawn(
+            self.health
+                .clone()
+                .sample_until_drop(Arc::downgrade(&router)),
+        );
         let traffic_router = router.clone();
         let health = self.health.clone();
         let worker = if let Some(dev) = device {

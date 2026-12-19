@@ -33,11 +33,16 @@ def inspect_archive(archive):
     require(archive.testzip() is None, "corrupt archive")
 
 
-def backup_endpoints(archive, members):
+def required_endpoints(archive, members):
     for member in members:
         binary = archive.read(member)
-        for action in (b"export", b"preview", b"restore"):
-            require(b"/api/backup/" + action in binary, f"backup API missing from {member}")
+        for endpoint in (
+            b"backup/export", b"backup/preview", b"backup/restore",
+            b"tasks", b"tasks/cancel", b"tuning", b"diagnostics/transfer",
+            b"diagnostics/replay", b"traffic/storage", b"traffic/usage",
+            b"nodes/chain/stage", b"nodes/chain/probe",
+        ):
+            require(b"/api/" + endpoint in binary, f"{endpoint!r} missing from {member}")
 
 
 def android_metadata(apk, tools, signer):
@@ -80,7 +85,7 @@ def main():
                 "Windows runner version mismatch")
         require(version.encode() in win.read("smartvpn-service-current.exe"),
                 "Windows backend version mismatch")
-        backup_endpoints(win, ("data/app.so", "smartvpn-service-current.exe"))
+        required_endpoints(win, ("data/app.so", "smartvpn-service-current.exe"))
     for apk, package in zip(files[1:], (STANDARD, STANDARD + ".parallel")):
         require(android_metadata(apk, args.build_tools, signer) == (package, int(count), version),
                 f"incorrect application ID or version: {apk.name}")
@@ -89,7 +94,7 @@ def main():
                         "-c", "-P", "16", "4", str(apk)], check=True)
         with zipfile.ZipFile(apk) as android:
             inspect_archive(android)
-            backup_endpoints(android, ("lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libsmartvpn_host.so"))
+            required_endpoints(android, ("lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libsmartvpn_host.so"))
     manifest = "".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in files)
     (args.dist / (base + "SHA256SUMS.txt")).write_bytes(manifest.encode("ascii"))
     print(manifest, end="")

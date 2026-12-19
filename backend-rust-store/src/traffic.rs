@@ -75,6 +75,18 @@ impl Store {
         bucket: &str,
         now: i64,
     ) -> Result<()> {
+        self.record_traffic_snapshot(session, samples, bucket, now, &[])
+    }
+    /// Retire the cumulative baselines of completed flows in the same commit.
+    /// The meter must acknowledge these flows only after this succeeds.
+    pub fn record_traffic_snapshot(
+        &self,
+        session: &str,
+        samples: &[TrafficSample],
+        bucket: &str,
+        now: i64,
+        completed: &[String],
+    ) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM traffic_checkpoints WHERE session <> ?", [session])?;
@@ -88,6 +100,10 @@ impl Store {
                 tx.execute("INSERT INTO traffic_hours VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(bucket,connection_key) DO UPDATE SET upload=traffic_hours.upload+excluded.upload,download=traffic_hours.download+excluded.download,last_seen=MAX(traffic_hours.last_seen,excluded.last_seen),app_key=excluded.app_key,app=excluded.app,target=excluded.target,chain=excluded.chain",
                     params![bucket,sample.connection_key,sample.app_key,sample.app,sample.target,sample.network,sample.chain,up,down,now,now])?;
                 tx.execute("INSERT INTO traffic_checkpoints VALUES(?,?,?,?) ON CONFLICT(connection_key) DO UPDATE SET upload=excluded.upload,download=excluded.download",params![sample.connection_key,session,sample.upload.max(0),sample.download.max(0)])?;
+            }
+            if !completed.is_empty() {
+                let mut remove=tx.prepare("DELETE FROM traffic_checkpoints WHERE connection_key=?1 AND session=?2")?;
+                for id in completed {remove.execute(params![id,session])?;}
             }
             tx.commit()?; Ok(())
         })
@@ -103,8 +119,11 @@ impl Store {
         let result = self.with(|c| {
             let tx=c.transaction()?;
             let group=if report.group=="connection" {"connection_key"} else {"app_key"};
-            let condition=" WHERE bucket LIKE ?1 AND (?2 = '' OR app_key = ?2)";
-            let date=format!("{}%",report.date);
+            let (condition,date)=if report.date.bytes().all(|b|b.is_ascii_digit()||b==b'-'||b==b'T') {
+                (" WHERE bucket>=?1 AND bucket<(?1 || '~') AND (?2 = '' OR app_key = ?2)",report.date.clone())
+            }else{
+                (" WHERE bucket LIKE ?1 AND (?2 = '' OR app_key = ?2)",format!("{}%",report.date))
+            };
             tx.query_row(
                 &format!("SELECT COALESCE(SUM(upload),0),COALESCE(SUM(download),0),COUNT(DISTINCT connection_key),COUNT(DISTINCT {group}) FROM traffic_hours{condition}"),
                 params![date,app_key], |r| {report.upload_total=r.get(0)?;report.download_total=r.get(1)?;report.connection_count=r.get(2)?;report.row_count=r.get(3)?;Ok(())})?;

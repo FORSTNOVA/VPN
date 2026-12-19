@@ -88,6 +88,8 @@ fn deserialize_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<AppG
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Connect {
     pub directory: PathBuf,
+    #[serde(default)]
+    pub strict_start: bool,
     pub config: Profile,
     #[cfg(windows)]
     pub wintun_path: Option<PathBuf>,

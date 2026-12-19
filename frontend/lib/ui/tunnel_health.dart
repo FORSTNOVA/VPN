@@ -2,6 +2,8 @@ part of '../main.dart';
 
 /// Show only the typed fields produced by the local tunnel journal.
 String _incidentLabel(String code) => switch (code) {
+      'route_failure'=>'线路巡检未通过',
+      'exit_changed'=>'双源确认出口变化',
       'service_started' => '本地服务已启动',
       'service_failed' => '本地服务异常退出',
       'tunnel_started' => '代理内核已启动',

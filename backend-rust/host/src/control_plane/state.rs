@@ -13,6 +13,8 @@ pub struct TunnelReport {
     #[serde(default)]
     pub uplink_generation: u64,
     #[serde(default)]
+    pub uplink_type: String,
+    #[serde(default)]
     pub interface: String,
     #[serde(default)]
     pub routes: Vec<String>,
@@ -298,6 +300,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub adaptive: smartvpn_engine::adaptive::Policy,
     #[serde(default)]
+    pub tuning: smartvpn_engine::adaptive::Tuning,
+    #[serde(default)]
     pub health_params: HealthParams,
     #[serde(default)]
     pub path_checks: PathChecksConfig,
@@ -349,6 +353,7 @@ impl Default for PersistedState {
             chains: Vec::new(),
             active_chain_id: String::new(),
             adaptive: Default::default(),
+            tuning: Default::default(),
             health_params: HealthParams::default(),
             path_checks: PathChecksConfig::default(),
             events: Vec::new(),

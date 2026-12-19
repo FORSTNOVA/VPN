@@ -112,13 +112,28 @@ pub unsafe fn start_tun_with_health(
     resolve_cb: Option<OwnerCallback>,
     health: crate::tun::TunnelHealth,
 ) -> Result<i64, String> {
+    start_managed_tun(tun_fd, yaml, protect_cb, resolve_cb, health, false)
+}
+
+/// Install a guard before packets can enter an opt-in strict profile.
+/// # Safety
+/// The fd and callback requirements of [start_tun_v1] apply.
+pub unsafe fn start_managed_tun(
+    tun_fd: i32,
+    yaml: &str,
+    protect_cb: Option<crate::dialer::SocketProtectHook>,
+    resolve_cb: Option<OwnerCallback>,
+    health: crate::tun::TunnelHealth,
+    strict: bool,
+) -> Result<i64, String> {
     #[cfg(unix)]
     {
-        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, Some(health)).map_err(|e| e.to_string())
+        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, Some(health), strict)
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(unix))]
     {
-        let _ = (tun_fd, yaml, protect_cb, resolve_cb, health);
+        let _ = (tun_fd, yaml, protect_cb, resolve_cb, health, strict);
         Err("TUN stack is only supported on Unix".to_owned())
     }
 }
@@ -145,7 +160,7 @@ pub unsafe extern "C" fn smartvpn_engine_tun_start_v1(
         let Ok(yaml) = CStr::from_ptr(yaml).to_str() else {
             return -1;
         };
-        match tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, None) {
+        match tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, None, false) {
             Ok(handle) => handle,
             Err(err) => {
                 eprintln!("TUN start: {err}");
@@ -240,6 +255,7 @@ mod tun_runtime {
         protect: Option<SocketProtectHook>,
         resolve: Option<OwnerCallback>,
         health: Option<crate::tun::TunnelHealth>,
+        strict: bool,
     ) -> io::Result<i64> {
         let resolver = resolve
             .map(|cb| Arc::new(CallbackProcessResolver::new(cb)) as Arc<dyn ProcessResolver>);
@@ -247,6 +263,9 @@ mod tun_runtime {
         Arc::get_mut(&mut bundle.router)
             .ok_or_else(|| io::Error::other("router shared before startup"))?
             .install_optimizer();
+        if strict {
+            bundle.router.adaptive.guard_startup();
+        }
         let mut registry = REGISTRY.lock().unwrap();
         if !registry.instances.is_empty()
             && registry.protect.map(|cb| cb as usize) != protect.map(|cb| cb as usize)

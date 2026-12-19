@@ -288,6 +288,117 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Download with no write transaction held. Revalidate source identities
+    /// before publishing so an edit, delete, or cancellation wins the race.
+    pub(crate) fn refresh_job(
+        &mut self,
+        path: &str,
+        id: &str,
+        port: Option<u16>,
+        progress: &crate::tasks::Progress,
+    ) -> Result<Value> {
+        let sources = self.subscriptions()?;
+        let selection = self.settings()?["subscriptionUrl"].clone();
+        let merge = path.ends_with("/merge") || id == "__merged__";
+        let mut downloads = Vec::new();
+        let mut warnings = Vec::new();
+        let selected = sources
+            .iter()
+            .filter(|s| {
+                if merge {
+                    s["enabled"] == true
+                } else {
+                    s["id"] == id
+                }
+            })
+            .collect::<Vec<_>>();
+        progress.begin("刷新订阅", selected.len() as u64);
+        for source in selected {
+            progress.check()?;
+            let key = source["id"].as_str().context("missing id")?;
+            let url = source["url"].as_str().context("missing subscription")?;
+            if path.ends_with("/quota") {
+                ensure!(is_web_source(url), "inline node has no subscription quota");
+                let resp = http::subscription_get(&http::subscription_agent(url, port)?, url)?;
+                let quota = userinfo(resp.header("Subscription-Userinfo"))
+                    .context("missing or invalid quota header")?;
+                progress.check()?;
+                let tx = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                ensure!(
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND url=?)",
+                        params![key, url],
+                        |r| r.get::<_, bool>(0)
+                    )?,
+                    "订阅已更改"
+                );
+                tx.execute(
+                    "INSERT OR REPLACE INTO quotas VALUES(?,?,unixepoch())",
+                    params![key, quota.to_string()],
+                )?;
+                tx.commit()?;
+                return Ok(json!({"id":key,"userInfo":quota}));
+            }
+            match download(url, port) {
+                Ok((doc, quota)) => downloads.push((key, doc, quota)),
+                Err(error) => {
+                    if !merge && self.cached(key)?.is_none() {
+                        return Err(error);
+                    }
+                    warnings.push(json!({"id":key,"error":http::redact(&error.to_string())}));
+                }
+            }
+            progress.add(1);
+        }
+        progress.check()?;
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        ensure!(
+            self.subscriptions()? == sources && self.settings()?["subscriptionUrl"] == selection,
+            "订阅已更改，请重新刷新"
+        );
+        progress.check()?;
+        for (key, doc, quota) in downloads {
+            self.save_download(key, &doc, quota)?;
+        }
+        let mut result = if merge {
+            let mut result = self.merge_sources(false, None)?;
+            if let Some(list) = result["warnings"].as_array_mut() {
+                list.extend(warnings);
+            }
+            result
+        } else {
+            let mut doc = self.cached(id)?.context("no subscription cache")?;
+            if warnings.is_empty() {
+                self.set_pref("mergeAt", &json!(chrono::Utc::now().timestamp()))?;
+            }
+            let url = self.sub_url(id)?;
+            if !path.ends_with("/refresh")
+                || path.starts_with("/api/nodes/")
+                || selection == url
+                || selection == ""
+            {
+                self.publish(&url, &mut doc)?;
+            } else if selection == "__merged__" {
+                self.merge_sources(false, None)?;
+            }
+            let mut result = json!({"nodes":doc.proxies.len(),"skipped":doc.skipped,"fromCache":!warnings.is_empty(),"warning":warnings.first().map(|w|&w["error"]),"appliedFormat":doc.applied_format});
+            if path == "/api/subscriptions/refresh" {
+                result["subscription"] = self
+                    .subscriptions()?
+                    .into_iter()
+                    .find(|s| s["id"] == id)
+                    .context("missing subscription")?;
+            }
+            result
+        };
+        if path.starts_with("/api/nodes/") {
+            result["nodes"] = self.nodes()?["nodes"].take();
+        }
+        self.db.execute_batch("COMMIT")?;
+        Ok(result)
+    }
     fn fetch_one(&mut self, id: &str, port: Option<u16>) -> Result<(Catalog, Option<String>)> {
         let fresh = download(&self.sub_url(id)?, port);
         match fresh {

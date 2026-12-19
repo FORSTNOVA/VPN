@@ -19,6 +19,27 @@ class _Service {
       {Map<String, dynamic>? body}) async {
     return switch ((method, route)) {
       ('GET', '/api/state') => state,
+      ('GET', '/api/diagnostics/replay') => {
+        'captures': [
+          {'at': 1773811200000, 'incident': 'remote_refused', 'cause': 'target',
+           'confidence': 'low', 'complete': true, 'os': 10061,
+           'samples': [
+             {'at':1773811197000,'up':2300,'down':710,'connections':12},
+             {'at':1773811203000,'up':990,'down':88,'connections':18,'switched':true},
+           ]}
+        ]
+      },
+      ('GET', '/api/traffic/storage') => {'days':0, 'bytes':209715200, 'rows':800000},
+      ('GET', final url) when url.startsWith('/api/traffic/usage?') => {
+        'rows': [
+          {'chain':'JP x0.8 → RN2','upload':2000000,'download':3000000},
+          {'chain':'SmartVPN','upload':512},
+        ]
+      },
+      ('GET', final url) when url.startsWith('/api/traffic/history?') => {
+        'rows':[], 'group':'app', 'archived':true,
+      },
+      ('PUT', '/api/tuning') => save({'tuning':body!}),
       ('GET', '/api/nodes') => {
           'nodes': [
             {'name': 'A', 'type': 'vless'}
@@ -85,6 +106,60 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  testWidgets('fixed exit warning, browser test settings and outage replay at 360 px', (tester) async {
+    await _pumpHome(tester, {
+      'connected':true,'activeNode':'JP → RN2','mixedPort':17890,
+      'connectionMode':'tun','tunActive':true,'tunnelHealth':{'refusedConnections':1},
+      'adaptive':{'mode':'fixed','strategy':'economy'},
+      'tuning':{'strictExit':true},
+      'routing':{'active':['JP','RN2'],'network':'wifi',
+        'exit':{'blocked':true,'state':'drift','lastVerified':'2026-03-08T09:10:11Z'}}
+    });
+    expect(find.textContaining('偏离本次连接'), findsOneWidget);
+    expect(find.textContaining('严格模式已暂停'), findsOneWidget);
+    await tap(tester, find.text('诊断与工具'));
+    await tap(tester, find.text('大文件传输稳定性'));
+    await tap(tester, find.text('双向并发'));
+    await tap(tester, find.descendant(of: find.byType(AlertDialog), matching: find.text('100 MB')));
+    expect(find.textContaining('预计载荷 200 MB'), findsOneWidget);
+    await tap(tester, find.text('关闭'));
+    await tap(tester, find.text('故障回放与脱敏导出'));
+    expect(find.textContaining('目标服务   ·   置信度 低'), findsOneWidget);
+    await tap(tester, find.text('逐点记录'));
+    expect(find.textContaining('切换路径'), findsOneWidget);
+    await tap(tester, find.text('完成'));
+    expect(tester.takeException(),isNull);
+  });
+
+  testWidgets('storage keeps detail by default, usage excludes legacy and supports editing', (tester) async {
+    final service=await _pumpHome(tester, {});
+    await tap(tester, nav('流量'));
+    await tap(tester, find.text('历史存储与整理'));
+    expect(find.text('当前保留全部明细'),findsOneWidget);
+    await tap(tester,find.text('仅整理一次'));
+    expect(find.textContaining('永久删除'),findsOneWidget);
+    await tap(tester,find.text('取消'));
+    await tap(tester,find.text('完成'));
+    expect(service.patches,isEmpty);
+    await tap(tester,find.text('前置用量与额度'));
+    expect(find.text('未区分前置'),findsOneWidget);
+    await tap(tester,find.text('倍率 ×0.8 · 编辑'));
+    await tester.enterText(find.byType(TextFormField), '0.4');
+    await tap(tester,find.text('保存'));
+    expect(service.patches.single['tuning']['rates']['JP x0.8'],0.4);
+    expect(tester.takeException(),isNull);
+  });
+
+  testWidgets('economic selection does not change the configured fixed exit', (tester) async {
+    final service=await _pumpHome(tester, {'adaptive':{'mode':'fixed','strategy':'stability','hedgeMs':500}});
+    await tap(tester,nav('线路'));
+    await tap(tester,find.text('智能选路 · 固定出口'));
+    await tap(tester,find.text('经济优先'));
+    await tap(tester,find.text('应用策略'));
+    expect(service.patches.single['adaptive'],{'mode':'fixed','strategy':'economy','hedgeMs':500,'energy':'balanced'});
+    expect(tester.takeException(),isNull);
+  });
+
   testWidgets('adaptive controls persist fixed exit, budget and DNS delay on a phone', (tester) async {
     final service = await _pumpHome(tester, {'adaptive': {'hedgeMs': 650}});
     await tap(tester, nav('线路'));

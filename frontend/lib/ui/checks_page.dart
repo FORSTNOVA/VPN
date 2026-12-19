@@ -29,8 +29,11 @@ extension _ChecksPage on _HomePageState {
   }
 
   Widget _checksPage() => _PageBody(children: [
+        _stabilityEntry(),
+        const SizedBox(height:12),
         if (_tunnelHealth.isNotEmpty) ...[
           TunnelHealthCard(report: _tunnelHealth),
+          TextButton.icon(onPressed:()=>_openReplay(),icon:const Icon(Icons.timeline),label:const Text('故障回放与脱敏导出')),
           const SizedBox(height: 12),
         ],
         _Panel(
