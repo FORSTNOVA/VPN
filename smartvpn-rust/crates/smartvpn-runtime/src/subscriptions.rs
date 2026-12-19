@@ -25,7 +25,25 @@ pub(crate) fn validate_node(n: Value) -> Result<Value> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Catalog> {
-    let mut catalog = catalog::parse(text, false, validate_node)?;
+    parse_with(text, validate_node)
+}
+
+fn parse_subscription(text: &str) -> Result<Catalog> {
+    let names = std::cell::RefCell::new(HashSet::new());
+    parse_with(text, |node| {
+        let mut node = validate_source_node(node)?;
+        let raw_name = node["name"].as_str().unwrap();
+        let mut seen = names.borrow_mut();
+        // The parser indexes originals by name, before a subscription prefix or label is known.
+        if !seen.insert(raw_name.to_owned()) {
+            node["name"] = Value::String(unique_node_name(&mut seen, raw_name, ""));
+        }
+        Ok(node)
+    })
+}
+
+fn parse_with(text: &str, validate: impl Fn(Value) -> Result<Value>) -> Result<Catalog> {
+    let mut catalog = catalog::parse(text, false, validate)?;
     catalog.rules = catalog.rules.into_iter().filter_map(|raw| {
         crate::config::import_rule(&raw, |name| catalog.rule_providers.get_key_value(name).map(|(k, _)| k.clone())).map(|rule| rule.line)
     }).collect();
@@ -38,7 +56,7 @@ fn read_catalog(raw: &str) -> Result<Catalog> {
     c.proxies = c
         .proxies
         .into_iter()
-        .filter_map(|n| validate_node(n).ok())
+        .filter_map(|n| validate_source_node(n).ok())
         .collect();
     ensure!(
         count == 0 || !c.proxies.is_empty(),
@@ -72,7 +90,7 @@ pub(crate) fn source_label(source: &str) -> Result<String> {
     if is_web_source(source) {
         return Ok(crate::store::web_url(source)?.host_str().unwrap().into());
     }
-    let catalog = parse(source)?;
+    let catalog = parse_subscription(source)?;
     Ok(catalog.proxies[0]["name"].as_str().unwrap().into())
 }
 fn is_web_source(source: &str) -> bool {
@@ -82,14 +100,14 @@ fn is_web_source(source: &str) -> bool {
 }
 fn download(url: &str, port: Option<u16>) -> Result<(Catalog, Option<Value>)> {
     if !is_web_source(url) {
-        return Ok((parse(url)?, None));
+        return Ok((parse_subscription(url)?, None));
     }
     let agent = http::subscription_agent(url, port)?;
     let resp = http::subscription_get(&agent, url)?;
     let quota = userinfo(resp.header("Subscription-Userinfo"));
     let bytes = http::body(resp)?;
     let text = std::str::from_utf8(&bytes)?;
-    let primary = parse(text);
+    let primary = parse_subscription(text);
     if primary.as_ref().is_err_and(|e| e.is::<Announcement>()) {
         let mut alternate = crate::store::web_url(url)?;
         if !alternate.query_pairs().any(|(k, v)| k == "cla" && v == "1") {
@@ -105,7 +123,7 @@ fn download(url: &str, port: Option<u16>) -> Result<(Catalog, Option<Value>)> {
                 .append_pair("cla", "1");
             let retry = http::subscription_get(&agent, alternate.as_str())?;
             let quota = userinfo(retry.header("Subscription-Userinfo"));
-            let mut doc = parse(std::str::from_utf8(&http::body(retry)?)?)?;
+            let mut doc = parse_subscription(std::str::from_utf8(&http::body(retry)?)?)?;
             doc.applied_format = "cla=1".into();
             return Ok((doc, quota));
         }
@@ -152,6 +170,63 @@ pub(crate) fn start_refresh(dir: std::path::PathBuf, port: Option<u16>) -> std::
 }
 pub(crate) fn due(hours: i64, last: i64, now: i64) -> bool {
     hours > 0 && now.saturating_sub(last) >= hours * 3600
+}
+
+fn reserved_node_name(name: &str) -> bool {
+    matches!(name, "" | "DIRECT" | "REJECT" | "SmartVPN" | "GLOBAL")
+}
+
+fn validate_source_node(mut node: Value) -> Result<Value> {
+    let name = node["name"].as_str().context("missing subscription node name")?;
+    if !reserved_node_name(name.trim()) {
+        return validate_node(node);
+    }
+    // Validate the endpoint under its standalone name. Keep the provider's name until
+    // publishing, when the merge prefix, source label and other nodes are known.
+    let standalone = unique_node_name(&mut HashSet::new(), name, "");
+    let raw_name = std::mem::replace(&mut node["name"], Value::String(standalone));
+    let mut node = validate_node(node)?;
+    node["name"] = raw_name;
+    Ok(node)
+}
+
+fn unique_node_name(seen: &mut HashSet<String>, name: &str, label: &str) -> String {
+    let name = name.trim();
+    if !reserved_node_name(name) && seen.insert(name.to_owned()) {
+        return name.to_owned();
+    }
+    let label = label.trim();
+    let base = if label.is_empty() {
+        name.to_owned()
+    } else {
+        let labeled = format!("{name} ({label})").trim_start().to_owned();
+        if seen.insert(labeled.clone()) {
+            return labeled;
+        }
+        labeled
+    };
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base} ({n})").trim_start().to_owned();
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn disambiguate_catalog(doc: &mut Catalog) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut originals = std::mem::take(&mut doc.originals);
+    for proxy in &mut doc.proxies {
+        let raw_name = proxy["name"].as_str().context("missing subscription node name")?;
+        let unique = unique_node_name(&mut seen, raw_name, "");
+        if let Some(original) = originals.remove(raw_name) {
+            doc.originals.insert(unique.clone(), original);
+        }
+        proxy["name"] = Value::String(unique);
+    }
+    Ok(())
 }
 
 impl Store {
@@ -232,11 +307,16 @@ impl Store {
             .query_row("SELECT doc FROM active_catalog", [], |r| r.get(0))
             .optional()?;
         match raw {
-            Some(s) => read_catalog(&s),
+            Some(s) => {
+                let mut doc = read_catalog(&s)?;
+                disambiguate_catalog(&mut doc)?;
+                Ok(doc)
+            }
             None => Ok(Catalog::default()),
         }
     }
     fn publish(&mut self, url: &str, doc: &mut Catalog) -> Result<()> {
+        disambiguate_catalog(doc)?;
         let raw = serde_json::to_string(doc)?;
         let providers = self.dir.join("providers");
         fs::create_dir_all(&providers)?;
@@ -312,13 +392,12 @@ impl Store {
                     sub["prefix"].as_str().unwrap(),
                     original_name
                 );
-                if names.insert(name.clone()) {
-                    if let Some(original) = cached.originals.remove(original_name) {
-                        doc.originals.insert(name.clone(), original);
-                    }
-                    n["name"] = json!(name);
-                    doc.proxies.push(n)
+                let unique = unique_node_name(&mut names, &name, sub["label"].as_str().unwrap());
+                if let Some(original) = cached.originals.remove(original_name) {
+                    doc.originals.insert(unique.clone(), original);
                 }
+                n["name"] = Value::String(unique);
+                doc.proxies.push(n);
             }
             let mut renamed = BTreeMap::new();
             for (name, provider) in cached.rule_providers {
@@ -358,6 +437,111 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_published_names(store: &Store, expected: &[&str]) -> Catalog {
+        let raw: String = store.db.query_row("SELECT doc FROM active_catalog", [], |r| r.get(0)).unwrap();
+        assert_eq!(fs::read_to_string(store.dir.join("providers/subscription.yaml")).unwrap(), raw);
+        let doc: Catalog = serde_json::from_str(&raw).unwrap();
+        let names: Vec<_> = doc.proxies.iter().map(|n| n["name"].as_str().unwrap()).collect();
+        assert_eq!(names, expected);
+        let profile: crate::config::Profile = serde_json::from_value(json!({
+            "mixedPort":18080, "controllerPort":18081, "choices":names, "storedNodeNames":names,
+            "proxies":[], "proxyProviders":{}, "ruleProviders":{}, "domesticDirect":false,
+            "preventDnsLeaks":false
+        })).unwrap();
+        let mut config = profile.generate_for("test", false).unwrap();
+        config["proxies"] = json!(doc.proxies);
+        #[cfg(feature = "clash-kernel")]
+        clash_lib::Config::Str(config.to_string()).try_parse_strict().unwrap();
+        #[cfg(feature = "smartvpn-engine")]
+        smartvpn_engine_core::config_bridge::build_router_from_clash_yaml(&config.to_string(), None).unwrap();
+        doc
+    }
+
+    #[test]
+    fn publish_disambiguates_reserved_and_duplicate_names_without_overwriting_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut doc = Catalog::default();
+        for (index, name) in [" DIRECT ", "DIRECT (2)", "REJECT", "SmartVPN", "GLOBAL", " ", "exit", "exit"]
+            .into_iter().enumerate()
+        {
+            let proxy = json!({"name":name,"type":"socks5","server":"localhost","port":1080 + index});
+            doc.originals.entry(name.into()).or_insert_with(|| OriginalNode::Clash(proxy.clone()));
+            doc.proxies.push(proxy);
+        }
+        store.save_download("__merged__", &doc, None).unwrap();
+        store.fetch("__merged__", true, None).unwrap();
+        let names = ["DIRECT (2)", "DIRECT (2) (2)", "REJECT (2)", "SmartVPN (2)", "GLOBAL (2)", "(2)", "exit", "exit (2)"];
+        let saved = assert_published_names(&store, &names);
+        for (index, name) in names[..7].iter().enumerate() {
+            let OriginalNode::Clash(original) = &saved.originals[*name] else { panic!("expected Clash node") };
+            assert_eq!(original["port"], 1080 + index);
+        }
+        // A legacy catalog keyed by raw name only has provenance for the first duplicate.
+        assert!(!saved.originals.contains_key("exit (2)"));
+        store.add_node(&json!({"uri":"socks5://localhost:9000#manual"})).unwrap();
+        doc.proxies[0]["name"] = json!(" manual ");
+        assert_eq!(store.publish("conflicting", &mut doc).unwrap_err().to_string(),
+            "subscription name conflicts with manual node");
+        assert_published_names(&store, &names);
+    }
+
+    #[test]
+    fn subscription_fetch_and_merge_preserve_each_clash_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let names = ["DIRECT", "REJECT", "SmartVPN", "GLOBAL", "", "exit", "exit"];
+        let single = ["DIRECT (2)", "REJECT (2)", "SmartVPN (2)", "GLOBAL (2)", "(2)", "exit", "exit (2)"];
+        for (label, port) in [("first", 1080), ("second", 2080)] {
+            let proxies: Vec<_> = names.iter().enumerate().map(|(i, name)| {
+                json!({"type":"socks5","name":name,"server":"localhost","port":port+i})
+            }).collect();
+            let sub = store.add_sub(&json!({
+                "label":label, "url":json!({"proxies":proxies}).to_string()
+            })).unwrap();
+            let result = store.fetch(sub["id"].as_str().unwrap(), true, None).unwrap();
+            assert_eq!(result["skipped"], 0);
+            let doc = assert_published_names(&store, &single);
+            for (i, name) in single.iter().enumerate() {
+                let OriginalNode::ClashJson(original) = &doc.originals[*name] else { panic!("expected Clash JSON") };
+                assert_eq!(original, &proxies[i]);
+            }
+        }
+        let expected = ["DIRECT (first)", "REJECT (first)", "SmartVPN (first)", "GLOBAL (first)",
+            "(first)", "exit", "exit (2)", "DIRECT (second)", "REJECT (second)", "SmartVPN (second)",
+            "GLOBAL (second)", "(second)", "exit (second)", "exit (2) (second)"];
+        store.merge_sources(false, None).unwrap();
+        let doc = assert_published_names(&store, &expected);
+        for proxy in &doc.proxies {
+            let OriginalNode::ClashJson(original) = &doc.originals[proxy["name"].as_str().unwrap()]
+                else { panic!("expected Clash JSON") };
+            assert_eq!(original["port"], proxy["port"]);
+        }
+    }
+
+    #[test]
+    fn merge_disambiguates_identical_prefixes_and_labels_on_refresh_and_cache_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        for port in 1080..1083 {
+            store.add_sub(&json!({
+                "label":" provider ", "prefix":"D",
+                "url":format!("socks5://localhost:{port}#IRECT\nsocks5://localhost:{port}#up")
+            })).unwrap();
+        }
+        let names = ["DIRECT (provider)", "Dup", "DIRECT (provider) (2)", "Dup (provider)",
+            "DIRECT (provider) (3)", "Dup (provider) (2)"];
+        for download in [true, false] {
+            assert_eq!(store.merge_sources(download, None).unwrap()["nodes"], 6);
+            let doc = assert_published_names(&store, &names);
+            for (i, name) in names.iter().enumerate() {
+                let OriginalNode::Link(link) = &doc.originals[*name] else { panic!("expected URI") };
+                assert_eq!(node::parse(link, None).unwrap()["port"], 1080 + i / 2);
+            }
+        }
+    }
+
     #[test]
     fn malformed_notice_endpoints_trigger_format_negotiation() {
         use base64::Engine;

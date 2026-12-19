@@ -350,6 +350,35 @@ pub fn merge_enabled_subscriptions(subs: &[SavedSubscription]) -> Vec<Value> {
     }).collect()
 }
 
+pub(super) fn unique_node_name(
+    seen: &mut std::collections::HashSet<String>,
+    name: &str,
+    label: &str,
+) -> String {
+    let name = name.trim();
+    if !matches!(name, "" | "DIRECT" | "REJECT" | "SmartVPN" | "GLOBAL") && seen.insert(name.to_owned()) {
+        return name.to_owned();
+    }
+    let label = label.trim();
+    let base = if label.is_empty() {
+        name.to_owned()
+    } else {
+        let labeled = format!("{name} ({label})").trim_start().to_owned();
+        if seen.insert(labeled.clone()) {
+            return labeled;
+        }
+        labeled
+    };
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base} ({n})").trim_start().to_owned();
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 pub(super) fn merged_subscription_nodes(
     subs: &[SavedSubscription],
 ) -> impl Iterator<Item = (String, &SavedSubscription, &Value)> {
@@ -358,12 +387,7 @@ pub(super) fn merged_subscription_nodes(
         .flat_map(|sub| sub.raw_proxies.iter().map(move |proxy| (sub, proxy)))
         .filter_map(move |(sub, proxy)| {
             let name = proxy["name"].as_str()?;
-            let unique = if seen.insert(name.to_owned()) {
-                name.to_owned()
-            } else {
-                format!("{name} ({})", sub.label)
-            };
-            seen.insert(unique.clone());
+            let unique = unique_node_name(&mut seen, name, &sub.label);
             Some((unique, sub, proxy))
         })
 }

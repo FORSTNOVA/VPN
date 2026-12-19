@@ -80,8 +80,10 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "disconnect" -> {
-                        SmartVpnService.stop(this)
-                        result.success(null)
+                        SmartVpnService.stop(this) { result.success(null) }.exceptionally { error ->
+                            result.error("disconnect", error.message, null)
+                            null
+                        }
                     }
                     else -> result.notImplemented()
                 }

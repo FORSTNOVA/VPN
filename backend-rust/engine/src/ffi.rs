@@ -87,6 +87,28 @@ pub unsafe extern "C" fn smartvpn_engine_tun_validate_yaml_v1(yaml: *const c_cha
 pub type OwnerCallback =
     extern "C" fn(u8, *const c_char, u16, *const c_char, u16, *mut c_char, usize) -> i32;
 
+/// Start the TUN stack and return its startup error to Rust callers.
+///
+/// # Safety
+/// Keep the borrowed descriptor valid until this call returns. Callbacks must
+/// satisfy the lifetime and threading requirements of [`smartvpn_engine_tun_start_v1`].
+pub unsafe fn start_tun_v1(
+    tun_fd: i32,
+    yaml: &str,
+    protect_cb: Option<crate::dialer::SocketProtectHook>,
+    resolve_cb: Option<OwnerCallback>,
+) -> Result<i64, String> {
+    #[cfg(unix)]
+    {
+        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb).map_err(|e| e.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (tun_fd, yaml, protect_cb, resolve_cb);
+        Err("TUN stack is only supported on Unix".to_owned())
+    }
+}
+
 /// Start a Unix TUN stack. The caller retains its fd and can close it after return.
 /// Returns a positive handle, or a negative value on startup failure.
 /// # Safety
@@ -206,7 +228,10 @@ mod tun_runtime {
     ) -> io::Result<i64> {
         let resolver = resolve
             .map(|cb| Arc::new(CallbackProcessResolver::new(cb)) as Arc<dyn ProcessResolver>);
-        let bundle = build_router_from_clash_yaml(yaml, resolver)?;
+        let mut bundle = build_router_from_clash_yaml(yaml, resolver)?;
+        Arc::get_mut(&mut bundle.router)
+            .ok_or_else(|| io::Error::other("router shared before startup"))?
+            .install_optimizer();
         let mut registry = REGISTRY.lock().unwrap();
         if !registry.instances.is_empty()
             && registry.protect.map(|cb| cb as usize) != protect.map(|cb| cb as usize)

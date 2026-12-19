@@ -19,7 +19,8 @@ import android.os.ParcelFileDescriptor;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.util.List;
+import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * The tunnel, and the foreground service that keeps it.
@@ -66,6 +67,9 @@ public class SmartVpnService extends VpnService {
     }
 
     private static Listener pending;
+    // Service lifecycle and method-channel requests both run on the main thread.
+    private static SmartVpnService running;
+    private CompletableFuture<Void> pendingStop;
     volatile boolean systemStarted;
 
     static void setListener(Listener listener) {
@@ -76,11 +80,20 @@ public class SmartVpnService extends VpnService {
     /** Descriptor reported to the native backend for this VPN session. */
     private int tunnelFd;
     private ConnectivityManager.NetworkCallback vpnCallback;
+    private ConnectivityManager.NetworkCallback adaptiveNetworkCallback;
+    private final android.os.Handler networkHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private long uplinkGeneration;
+    private final Runnable uplinkChanged = () -> {
+        if (tunnel == null || adaptiveNetworkCallback == null) return;
+        uplinkGeneration++;
+        reportTunnel();
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         CoreBridge.attachService(this);
+        running = this;
         createChannel();
     }
 
@@ -88,9 +101,9 @@ public class SmartVpnService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            closeTunnel();
-            answer(false, "已断开");
-            stopSelf();
+            IOException failure = closeTunnel();
+            stopSelfResult(startId);
+            answerStop(failure);
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) systemStarted = true;
@@ -237,6 +250,7 @@ public class SmartVpnService extends VpnService {
                     dns.put(server.getHostAddress());
                 }
             }
+            report.put("uplinkGeneration", uplinkGeneration);
             report.put("routes", routes);
             report.put("dns", dns);
             android.util.Log.w("SmartVPN", "tunnel network: interface " + report.optString("interface")
@@ -286,14 +300,6 @@ public class SmartVpnService extends VpnService {
     }
 
     /**
-     * watchNetworks tells the system which physical network the tunnel rides on,
-     * and keeps telling it as that changes.
-     *
-     * <p>Switching between Wi-Fi and mobile data is the case this exists for: a
-     * tunnel that does not say what it is riding on is torn down or left without
-     * an upstream at the moment of the switch.
-     */
-    /**
      * watchNetworks watches the tunnel's own network, so that what the system
      * made of it can be reported as it becomes known.
      *
@@ -307,6 +313,14 @@ public class SmartVpnService extends VpnService {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
         if (manager == null) {
             return;
+        }
+        if (BuildConfig.SMARTVPN_RUST_CORE_ENABLED) {
+            try {
+                watchPhysicalDefault(manager);
+            } catch (RuntimeException error) {
+                adaptiveNetworkCallback = null;
+                android.util.Log.w("SmartVPN", "could not observe the default network", error);
+            }
         }
         NetworkRequest tunnelRequest = new NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
@@ -330,8 +344,44 @@ public class SmartVpnService extends VpnService {
         }
     }
 
+    private void watchPhysicalDefault(ConnectivityManager manager) {
+        // This app is excluded from its own VPN. Observe the validated physical default
+        // without pinning protected sockets or forcing the cellular radio to stay awake.
+        Network initial = manager.getActiveNetwork();
+        NetworkCapabilities initialCaps = initial == null ? null : manager.getNetworkCapabilities(initial);
+        adaptiveNetworkCallback = new ConnectivityManager.NetworkCallback() {
+            private Network current = initialCaps != null
+                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ? initial : null;
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (adaptiveNetworkCallback != this || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        || network.equals(current)) return;
+                current = network;
+                networkHandler.removeCallbacks(uplinkChanged);
+                networkHandler.postDelayed(uplinkChanged, 750);
+            }
+            @Override public void onLost(Network network) {
+                if (network.equals(current)) {
+                    current = null;
+                    networkHandler.removeCallbacks(uplinkChanged);
+                }
+            }
+        };
+        manager.registerDefaultNetworkCallback(adaptiveNetworkCallback, networkHandler);
+    }
+
     private void unwatchNetworks() {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        networkHandler.removeCallbacks(uplinkChanged);
+        if (manager != null && adaptiveNetworkCallback != null) {
+            try {
+                manager.unregisterNetworkCallback(adaptiveNetworkCallback);
+            } catch (RuntimeException error) {
+                android.util.Log.w("SmartVPN", "could not unregister uplink callback", error);
+            }
+        }
+        adaptiveNetworkCallback = null;
         if (manager == null || vpnCallback == null) {
             return;
         }
@@ -359,24 +409,39 @@ public class SmartVpnService extends VpnService {
 
     @Override
     public void onDestroy() {
-        closeTunnel();
+        if (running == this) running = null;
+        IOException failure = closeTunnel();
         CoreBridge.detachService(this);
-        answer(false, "已断开");
         super.onDestroy();
+        answerStop(failure);
     }
 
-    private void closeTunnel() {
+    private IOException closeTunnel() {
         unwatchNetworks();
+        IOException failure = null;
         if (tunnel != null) {
             android.util.Log.i("SmartVPN", "closing tunnel, descriptor " + tunnelFd);
-            CoreBridge.setTunnel(false, 0, "{}");
-            try {
-                tunnel.close();
-            } catch (Exception error) {
-                android.util.Log.w("SmartVPN", "could not close the tunnel: " + error);
+            try (ParcelFileDescriptor descriptor = tunnel) {
+                String refusal = CoreBridge.setTunnel(false, 0, "{}");
+                if (refusal != null && !refusal.isEmpty()) {
+                    throw new IOException(readError(refusal));
+                }
+            } catch (IOException error) {
+                failure = error;
+                android.util.Log.e("SmartVPN", "could not close the tunnel", error);
             }
             tunnel = null;
             tunnelFd = 0;
+        }
+        return failure;
+    }
+
+    private void answerStop(IOException failure) {
+        CompletableFuture<Void> stopped = pendingStop;
+        pendingStop = null;
+        if (stopped != null) {
+            if (failure == null) stopped.complete(null);
+            else stopped.completeExceptionally(failure);
         }
     }
 
@@ -452,7 +517,16 @@ public class SmartVpnService extends VpnService {
         }
     }
 
-    static void stop(Context context) {
-        context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
+    static CompletableFuture<Void> stop(Context context, Runnable onStopped) {
+        SmartVpnService current = running;
+        if (current == null || current.tunnel == null) {
+            onStopped.run();
+            return CompletableFuture.completedFuture(null);
+        }
+        if (current.pendingStop == null) {
+            context.startService(new Intent(context, SmartVpnService.class).setAction(ACTION_STOP));
+            current.pendingStop = new CompletableFuture<>();
+        }
+        return current.pendingStop.thenRun(onStopped);
     }
 }

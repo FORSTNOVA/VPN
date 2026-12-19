@@ -7,8 +7,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use std::{io, net::IpAddr};
-use tokio::sync::Mutex;
+use std::{io, net::IpAddr, sync::Mutex, time::Duration};
+use tokio::time::timeout;
 
 pub fn prefix(line: &str) -> io::Result<(IpAddr, u8)> {
     let invalid = || {
@@ -93,6 +93,8 @@ fn domestic_dns(name: &str) -> bool {
 }
 
 type Sender = SendRequest<Empty<Bytes>>;
+const REUSED_DOH_TIMEOUT: Duration = Duration::from_secs(2);
+const NEW_DOH_TIMEOUT: Duration = Duration::from_millis(2500);
 
 struct DohEndpoint<'a> {
     address: &'a str,
@@ -104,6 +106,8 @@ struct DohEndpoint<'a> {
 pub(crate) struct DohClient {
     domestic: DohEndpoint<'static>,
     overseas: DohEndpoint<'static>,
+    backup: DohEndpoint<'static>,
+    ranking: Mutex<Ranking>,
     tls: TlsConfig,
 }
 
@@ -115,13 +119,128 @@ impl Default for DohClient {
     fn default() -> Self {
         Self {
             domestic: alidns(),
+            backup: DohEndpoint::new("8.8.8.8:443", "dns.google", "/resolve"),
+            ranking: Mutex::default(),
             overseas: DohEndpoint::new("1.1.1.1:443", "cloudflare-dns.com", "/dns-query"),
             tls: TlsConfig::default(),
         }
     }
 }
 
+#[derive(Default)]
+struct Ranking {
+    cost: [u64; 2],
+    queries: u64,
+    failures: u64,
+    hedges: u64,
+    elapsed_ms: u64,
+}
+
+impl Ranking {
+    fn first(&self) -> usize {
+        // Occasionally re-sample a recovered upstream. A cold client starts on Cloudflare.
+        let preferred = usize::from(self.cost[1] != 0 && self.cost[1] < self.cost[0]);
+        if self.queries > 0 && self.queries % 32 == 0 {
+            1 - preferred
+        } else {
+            preferred
+        }
+    }
+    fn observe(&mut self, index: usize, ms: u64) {
+        let old = self.cost[index];
+        self.cost[index] = if old == 0 {
+            ms.max(1)
+        } else {
+            (old * 3 + ms.max(1)) / 4
+        };
+    }
+}
+
+async fn race<T>(
+    first: impl std::future::Future<Output = io::Result<T>>,
+    other: impl std::future::Future<Output = io::Result<T>>,
+    delay: Duration,
+    hedged: impl FnOnce(),
+) -> io::Result<T> {
+    tokio::pin!(first, other);
+    tokio::select! {
+        biased;
+        result = &mut first => match result {
+            Ok(value) => return Ok(value),
+            Err(original) => {
+                hedged();
+                return other.await.map_err(|_| original);
+            }
+        },
+        _ = tokio::time::sleep(delay) => {}
+    }
+    hedged();
+    tokio::select! {
+        result = &mut first => match result { Ok(v) => Ok(v), Err(_) => other.await },
+        result = &mut other => match result { Ok(v) => Ok(v), Err(_) => first.await },
+    }
+}
+
 impl DohClient {
+    pub(crate) fn report(&self) -> serde_json::Value {
+        let r = self.ranking.lock().unwrap();
+        serde_json::json!({"queries":r.queries,"failures":r.failures,"hedges":r.hedges,
+            "latencyMs":r.elapsed_ms.checked_div(r.queries).unwrap_or(0),"upstreamMs":r.cost})
+    }
+
+    pub(crate) async fn adaptive_address(
+        &self,
+        dialer: &dyn OutboundDialer,
+        name: &str,
+        delay: Duration,
+    ) -> io::Result<(IpAddr, u32)> {
+        self.resolve(dialer, name, delay, true).await
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        dialer: &dyn OutboundDialer,
+        name: &str,
+        delay: Duration,
+        allow_domestic: bool,
+    ) -> io::Result<(IpAddr, u32)> {
+        let start = std::time::Instant::now();
+        let result = if allow_domestic && domestic_dns(name) {
+            self.encrypted_address(dialer, name).await
+        } else {
+            let primary = self.ranking.lock().unwrap().first();
+            let query = |index: usize| async move {
+                let at = std::time::Instant::now();
+                let upstream = if index == 0 {
+                    &self.overseas
+                } else {
+                    &self.backup
+                };
+                let answer = upstream.lookup(dialer, name, &self.tls).await;
+                let cost = if answer.is_ok() {
+                    at.elapsed().as_millis() as u64
+                } else {
+                    5000
+                };
+                self.ranking.lock().unwrap().observe(index, cost);
+                answer
+            };
+            race(query(primary), query(1 - primary), delay, || {
+                let mut rank = self.ranking.lock().unwrap();
+                rank.hedges += 1;
+                if start.elapsed() >= delay {
+                    rank.observe(primary, delay.as_millis() as u64);
+                }
+            })
+            .await
+        };
+        let mut rank = self.ranking.lock().unwrap();
+        rank.queries += 1;
+        rank.failures += u64::from(result.is_err());
+        rank.elapsed_ms += start.elapsed().as_millis() as u64;
+        result
+    }
+
     pub(crate) async fn encrypted_address(
         &self,
         dialer: &dyn OutboundDialer,
@@ -138,18 +257,6 @@ impl DohClient {
 pub(crate) async fn bootstrap_address(name: &str) -> io::Result<(IpAddr, u32)> {
     alidns()
         .lookup(&DirectDialer, name, &TlsConfig::default())
-        .await
-}
-
-pub(crate) async fn doh_address(
-    resolver: &dyn OutboundDialer,
-    name: &str,
-    address: &str,
-    server_name: &str,
-    path: &str,
-) -> io::Result<(IpAddr, u32)> {
-    DohEndpoint::new(address, server_name, path)
-        .lookup(resolver, name, &TlsConfig::default())
         .await
 }
 
@@ -194,31 +301,55 @@ impl<'a> DohEndpoint<'a> {
         tls: &TlsConfig,
         req: http::Request<Empty<Bytes>>,
     ) -> io::Result<Bytes> {
-        let mut slot = self.sender.lock().await;
-        // Taking the sender also discards a half-read exchange if the caller is cancelled.
-        if let Some(mut tx) = slot.take() {
-            if tx.ready().await.is_ok() {
-                match exchange(&mut tx, req.clone()).await {
-                    Ok(bytes) => {
-                        *slot = Some(tx);
-                        return Ok(bytes);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => {}
-                    Err(e) => return Err(e),
+        // End the lock's scope before awaiting. Cancellation drops only this request's sender.
+        let idle = self.sender.lock().expect("DoH sender poisoned").take();
+        if let Some(mut tx) = idle {
+            let reused = timeout(REUSED_DOH_TIMEOUT, async {
+                tx.ready().await.map_err(io::Error::other)?;
+                exchange(&mut tx, req.clone()).await
+            })
+            .await;
+            match reused {
+                Ok(Ok(bytes)) => {
+                    self.cache_sender(tx);
+                    return Ok(bytes);
                 }
+                Ok(Err(err)) => eprintln!(
+                    "DoH {}: retrying failed idle connection: {err}",
+                    self.server_name
+                ),
+                Err(_) => eprintln!(
+                    "DoH {}: idle connection timed out, reconnecting",
+                    self.server_name
+                ),
             }
         }
-        // An idle connection may have closed. Only the reused connection is retried.
         let target = TargetAddr::Ip(self.address.parse().map_err(io::Error::other)?);
-        let raw = resolver.dial_tcp(&target).await?;
-        let stream = connect_tls(raw, self.server_name, tls).await?;
-        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(io::Error::other)?;
-        tokio::spawn(conn);
-        let bytes = exchange(&mut tx, req).await?;
-        *slot = Some(tx);
-        Ok(bytes)
+        timeout(NEW_DOH_TIMEOUT, async {
+            let raw = resolver.dial_tcp(&target).await?;
+            let stream = connect_tls(raw, self.server_name, tls).await?;
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(io::Error::other)?;
+            tokio::spawn(conn);
+            let bytes = exchange(&mut tx, req).await?;
+            self.cache_sender(tx);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("DoH {}: new connection timed out", self.server_name),
+            )
+        })?
+    }
+
+    fn cache_sender(&self, tx: Sender) {
+        self.sender
+            .lock()
+            .expect("DoH sender poisoned")
+            .get_or_insert(tx);
     }
 
     async fn lookup(
@@ -322,7 +453,10 @@ pub(crate) mod tests {
             target: &'a TargetAddr,
         ) -> BoxFuture<'a, io::Result<BoxedStream>> {
             Box::pin(async move {
-                assert_eq!(*target, TargetAddr::Ip("1.1.1.1:443".parse().unwrap()));
+                assert!(
+                    *target == TargetAddr::Ip("1.1.1.1:443".parse().unwrap())
+                        || *target == TargetAddr::Ip("8.8.8.8:443".parse().unwrap())
+                );
                 self.dials.fetch_add(1, Ordering::Relaxed);
                 Ok(Box::new(TcpStream::connect(self.listener.local_addr()?).await?) as BoxedStream)
             })
@@ -370,6 +504,91 @@ pub(crate) mod tests {
             assert_eq!(self.dials.load(Ordering::Relaxed), count);
             assert_eq!(self.accepts.load(Ordering::Relaxed), count);
         }
+    }
+
+    #[tokio::test]
+    async fn slow_primary_hedges_through_same_proxy_and_promotes_fast_backup() {
+        let (server, client) = MockDoh::new().await;
+        let upstream = async {
+            let mut first = server.accept().await;
+            expect_query(&mut first, "hedge.test", 1).await;
+            let mut second = server.accept().await;
+            for name in ["hedge.test", "second.test"] {
+                let mut line = String::new();
+                second.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    line,
+                    format!("GET /resolve?name={name}&type=1 HTTP/1.1\r\n")
+                );
+                loop {
+                    line.clear();
+                    assert_ne!(second.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body=serde_json::json!({"Status":0,"Answer":[{"name":name,"type":1,"TTL":45,"data":"192.0.2.99"}]}).to_string();
+                second
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                second.get_mut().flush().await.unwrap();
+            }
+        };
+        let downstream = async {
+            for name in ["hedge.test", "second.test"] {
+                let (ip, ttl) = client
+                    .adaptive_address(server.as_ref(), name, Duration::from_millis(200))
+                    .await
+                    .unwrap();
+                assert_eq!(ip.to_string(), "192.0.2.99");
+                assert_eq!(ttl, 45);
+            }
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(upstream, downstream);
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.report()["hedges"], 1);
+        assert_eq!(client.report()["failures"], 0);
+        server.assert_connections(2);
+    }
+
+    #[tokio::test]
+    async fn fast_success_never_polls_the_backup_and_fast_failure_does_not_wait() {
+        let unused = async { panic!("backup should remain cold") };
+        assert_eq!(
+            race(
+                async { Ok(7) },
+                unused,
+                Duration::from_secs(10),
+                || panic!()
+            )
+            .await
+            .unwrap(),
+            7
+        );
+        let immediate = race(
+            async { Err(io::Error::other("offline")) },
+            async { Ok(42) },
+            Duration::from_secs(10),
+            || {},
+        );
+        assert_eq!(
+            timeout(Duration::from_millis(100), immediate)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
     }
 
     async fn answer_query(
@@ -436,6 +655,61 @@ pub(crate) mod tests {
         .await
         .unwrap();
         server.assert_connections(1);
+    }
+
+    #[tokio::test]
+    async fn stalled_doh_reuse_and_reconnect_allow_other_lookups() {
+        let (server, client) = MockDoh::new().await;
+        let stalled = tokio::sync::Notify::new();
+        let retry_stalled = tokio::sync::Notify::new();
+        let upstream = async {
+            let mut first = server.accept().await;
+            answer_query(&mut first, "warm.test", 1, Some("192.0.2.1")).await;
+            expect_query(&mut first, "slow.test", 1).await;
+            stalled.notify_one();
+
+            let mut fast = server.accept().await;
+            answer_query(&mut fast, "fast.test", 1, Some("192.0.2.2")).await;
+            let mut retry = server.accept().await;
+            expect_query(&mut retry, "slow.test", 1).await;
+            retry_stalled.notify_one();
+            answer_query(&mut fast, "during-retry.test", 1, Some("192.0.2.2")).await;
+            // Keep both slow sockets open until the client's own deadlines expire.
+            answer_query(&mut fast, "after.test", 1, Some("192.0.2.2")).await;
+        };
+        let lookup = |name| client.encrypted_address(server.as_ref(), name);
+        let slow = async {
+            lookup("warm.test").await.unwrap();
+            // Allow scheduling overhead on top of the 2 s reuse and 2.5 s retry.
+            let error = timeout(Duration::from_millis(5500), lookup("slow.test"))
+                .await
+                .expect("DoH reuse and retry exceeded their combined deadline")
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            lookup("after.test").await.unwrap();
+        };
+        let fast = async {
+            for (gate, name) in [
+                (&stalled, "fast.test"),
+                (&retry_stalled, "during-retry.test"),
+            ] {
+                gate.notified().await;
+                let (ip, _) = timeout(Duration::from_secs(2), lookup(name))
+                    .await
+                    .expect("unrelated DoH lookup blocked")
+                    .unwrap();
+                assert_eq!(ip, "192.0.2.2".parse::<IpAddr>().unwrap());
+            }
+        };
+        timeout(
+            REUSED_DOH_TIMEOUT + NEW_DOH_TIMEOUT + Duration::from_secs(4),
+            async {
+                tokio::join!(upstream, slow, fast);
+            },
+        )
+        .await
+        .expect("stalled DoH request did not time out");
+        server.assert_connections(3);
     }
 
     #[tokio::test]

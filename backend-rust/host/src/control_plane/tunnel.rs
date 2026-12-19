@@ -3,7 +3,10 @@ mod chain_plan;
 pub(super) use chain_plan::ProbePath;
 use super::state::{PersistedState, RuntimeState, TunnelReport};
 use serde_json::{json, Value};
-use std::ffi::CString;
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub fn build_engine_yaml(persisted: &PersistedState, proxies: &[Value]) -> Result<String, String> {
     engine_yaml(persisted, proxies, &[])
@@ -32,6 +35,14 @@ fn engine_yaml(
 ) -> Result<String, String> {
     let mut active_proxies: Vec<Value> = proxies.to_vec();
     let mut main_target = persisted.selected_node.clone();
+    let known: HashSet<_> = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
+    let require_node = |name: &str| {
+        if known.contains(name) {
+            Ok(())
+        } else {
+            Err(format!("指定的节点「{name}」不存在，请在更新订阅后重新选择"))
+        }
+    };
 
     let mut policy_groups = Vec::new();
     let mut chain_exits = std::collections::HashMap::new();
@@ -47,6 +58,9 @@ fn engine_yaml(
             .ok_or_else(|| format!("找不到代理链 {id}"))?;
         if !(2..=8).contains(&chain.hops.len()) {
             return Err(format!("代理链「{}」需要 2 至 8 跳", chain.name));
+        }
+        for node in chain.hops.iter().chain(chain.backups.values().flatten()) {
+            require_node(node).map_err(|e| format!("代理链「{}」{e}", chain.name))?;
         }
         let mut catalog = proxies.to_vec();
         chain_plan::apply_sessions(&mut catalog, &chain.sessions, true).map_err(|e| e.to_string())?;
@@ -78,9 +92,11 @@ fn engine_yaml(
             .to_owned();
     }
 
-    let known = proxies.iter().filter_map(|p| p["name"].as_str()).collect();
     let mut route_groups = Vec::new();
     for (i, site) in persisted.site_routes.iter().enumerate().filter(|(_, s)| !s.target_nodes.is_empty()) {
+        for node in &site.target_nodes {
+            require_node(node).map_err(|e| format!("网站规则「{}」{e}", site.clash_rule(i)))?;
+        }
         route_groups.push(super::site_routes::policy_group(&site.target(i), &site.target_nodes, &known, true)?);
     }
     let mut rules: Vec<String> = persisted.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)).collect();
@@ -88,8 +104,14 @@ fn engine_yaml(
         let target = match g.target_type.as_str() {
             "direct" => "DIRECT".to_owned(),
             "reject" => "REJECT".to_owned(),
-            "node" if !g.target_node.trim().is_empty() => g.target_node.clone(),
+            "node" => {
+                require_node(&g.target_node).map_err(|e| format!("应用分组「{}」{e}", g.name))?;
+                g.target_node.clone()
+            }
             "policy" => {
+                for node in &g.target_nodes {
+                    require_node(node).map_err(|e| format!("应用分组「{}」{e}", g.name))?;
+                }
                 let name = format!("SmartVPN-AppPolicy-{}", route_groups.len());
                 route_groups.push(super::site_routes::policy_group(&name, &g.target_nodes, &known, true)?);
                 name
@@ -154,7 +176,163 @@ fn engine_yaml(
     serde_yaml_ng::to_string(&doc).map_err(|e| format!("YAML serialize failed: {e}"))
 }
 
-pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
+pub(super) fn mixed_bind_addr(allow_lan: bool, port: u16) -> SocketAddr {
+    let ip = if allow_lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
+    SocketAddr::from((ip, port))
+}
+
+pub(super) async fn start_mixed(
+    router: Arc<smartvpn_engine::router::Router>,
+    allow_lan: bool,
+    port: u16,
+) -> Result<(u16, JoinHandle<()>), String> {
+    let addr = mixed_bind_addr(allow_lan, port);
+    let server = smartvpn_engine::inbound::MixedServer::bind(addr, router).await
+        .map_err(|e| format!("bind HTTP/SOCKS5 proxy at {addr}: {e}"))?;
+    let port = server.local_addr().map_err(|e| format!("read HTTP/SOCKS5 proxy address: {e}"))?.port();
+    let task = tokio::spawn(async move {
+        if let Err(e) = server.serve().await {
+            eprintln!("HTTP/SOCKS5 proxy stopped: {e}");
+        }
+    });
+    Ok((port, task))
+}
+
+pub(super) fn configure_router(
+    state: &RuntimeState,
+    router: &Arc<smartvpn_engine::router::Router>,
+    live: bool,
+) -> Result<(), String> {
+    let settings = &state.persisted;
+    let catalog = state.all_proxy_values();
+    let chain = state.active_chain();
+    let hops = if let Some(chain) = chain {
+        chain.hops.clone()
+    } else {
+        let name = if settings.selected_node.is_empty() {
+            catalog
+                .first()
+                .and_then(|n| n["name"].as_str())
+                .ok_or("没有可用节点")?
+        } else {
+            &settings.selected_node
+        };
+        if !catalog.iter().any(|p| p["name"] == name) {
+            return Err("选择的节点已失效".into());
+        }
+        vec![name.to_owned()]
+    };
+    let verified = if settings.locked_region.is_empty() {
+        if settings.adaptive.mode == smartvpn_engine::adaptive::Mode::Manual
+            && settings.path_checks.enabled
+        {
+            let origin = hops.last().ok_or("缺少主线路")?;
+            let mut pool = std::collections::HashMap::new();
+            if let Some(country) = settings
+                .regions
+                .get(origin)
+                .and_then(|r| r["country"].as_str())
+            {
+                let verified = super::regions::pool(state, country);
+                if verified.contains(origin) {
+                    for name in verified {
+                        pool.insert(
+                            name.clone(),
+                            settings.regions[&name]["expires"]
+                                .as_i64()
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            pool.insert(origin.clone(), i64::MAX);
+            Some(pool)
+        } else {
+            None
+        }
+    } else {
+        let pool = super::regions::pool(state, &settings.locked_region);
+        let exit = hops.last().ok_or("未设置出口")?;
+        if !pool.contains(exit)
+            || chain
+                .and_then(|c| c.backups.get(exit))
+                .is_some_and(|b| b.iter().any(|name| !pool.contains(name)))
+        {
+            return Err("出口未通过锁定地区验证".into());
+        }
+        Some(
+            pool.into_iter()
+                .map(|name| {
+                    let expiry = settings.regions[&name]["expires"]
+                        .as_i64()
+                        .unwrap_or_default();
+                    (name, expiry)
+                })
+                .collect(),
+        )
+    };
+    let manual_override = if live && settings.adaptive.mode == smartvpn_engine::adaptive::Mode::Manual
+        && !settings.path_checks.enabled
+    {
+        let yaml = engine_yaml(settings, &catalog, &[])?;
+        let bundle = smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None)
+            .map_err(|e| e.to_string())?;
+        if !bundle.router.outbounds.contains_key("SmartVPN") {
+            return Err("主出站不可用".into());
+        }
+        Some(bundle.router)
+    } else {
+        None
+    };
+    router
+        .configure(
+            smartvpn_engine::adaptive::Plan {
+                policy: settings.adaptive,
+                history_dir: Some(state.home.clone()),
+                health: json!(settings.health_params),
+                catalog,
+                hops,
+                backups: chain.map(|c| c.backups.clone()).unwrap_or_default(),
+                sessions: chain
+                    .map(|c| c.sessions.clone().into_iter().collect())
+                    .unwrap_or_default(),
+                path_checks: settings.path_checks.enabled,
+                verified,
+                manual_override,
+                locked_country: (!settings.locked_region.is_empty())
+                    .then(|| settings.locked_region.clone()),
+            },
+            &tokio::runtime::Handle::current(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn commit_routing(
+    state: &mut RuntimeState,
+    previous: PersistedState,
+) -> Result<(), String> {
+    if let Err(e) = state.save() {
+        state.persisted = previous;
+        return Err(e);
+    }
+    if let Some(handle) = state.tun_handle {
+        let result = smartvpn_engine::ffi::tun_router(handle)
+            .map_err(|e| e.to_string())
+            .and_then(|router| configure_router(state, &router, true));
+        if let Err(e) = result {
+            state.persisted = previous;
+            state
+                .save()
+                .map_err(|err| format!("{e}；恢复设置失败：{err}"))?;
+            return Err(e);
+        }
+        state.probe_nodes = state.all_proxy_values();
+        state.probe_chain = state.active_chain().cloned();
+    }
+    Ok(())
+}
+
+pub async fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     let Some(fd) = state.tun_fd else {
         return Err("VPN tunnel is not authorized yet".to_owned());
     };
@@ -187,22 +365,36 @@ pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
         }
     }
     let yaml = engine_yaml(&profile, &proxies, ranges)?;
-    let c_yaml = CString::new(yaml).map_err(|_| "invalid YAML NUL byte".to_owned())?;
+    if yaml.as_bytes().contains(&0) {
+        return Err("invalid YAML NUL byte".to_owned());
+    }
     let protect = state.bridge.protect_hook();
     let resolve = state.bridge.resolve_hook();
-    let handle = unsafe {
-        smartvpn_engine::ffi::smartvpn_engine_tun_start_v1(fd, c_yaml.as_ptr(), protect, resolve)
+    let handle = unsafe { smartvpn_engine::ffi::start_tun_v1(fd, &yaml, protect, resolve) }
+        .map_err(|err| format!("pure-Rust TUN engine start failed: {err}"))?;
+    state.tun_handle = Some(handle);
+    let mixed = async {
+        let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
+        configure_router(state, &router, false)?;
+        let (port, task) =
+            start_mixed(router.clone(), profile.allow_lan, profile.socks_port).await?;
+        Ok::<_, String>((router, port, task))
+    }.await;
+    let (router, port, task) = match mixed {
+        Ok(started) => started,
+        Err(error) => {
+            stop_tun(state).await.map_err(|e| format!("{error}; rollback failed: {e}"))?;
+            return Err(error);
+        }
     };
-    if handle <= 0 {
-        return Err(format!("pure-Rust TUN engine start failed (code {handle})"));
-    }
+    state.mixed_port = port;
+    state.mixed_task = Some(task);
     state.probe_nodes = proxies;
     state.probe_chain = state.active_chain().cloned();
-    state.tun_handle = Some(handle);
-    let router = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
     state.traffic.attach(router.traffic.clone());
     state.china.active = !ranges.is_empty();
     state.connected = true;
+    smartvpn_engine::adaptive::changed();
     state.push_event(
         "tunnel",
         "纯 Rust TUN 已启动",
@@ -212,7 +404,17 @@ pub fn start_tun(state: &mut RuntimeState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
+pub async fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
+    state.mixed_port = 0;
+    let mut mixed_result = Ok(());
+    if let Some(task) = state.mixed_task.take() {
+        task.abort();
+        if let Err(e) = task.await {
+            if !e.is_cancelled() {
+                mixed_result = Err(format!("stop HTTP/SOCKS5 proxy: {e}"));
+            }
+        }
+    }
     state.probe_nodes.clear();
     state.probe_chain = None;
     state.china.active = false;
@@ -224,14 +426,15 @@ pub fn stop_tun(state: &mut RuntimeState) -> Result<(), String> {
     }
     if state.connected {
         state.connected = false;
+        smartvpn_engine::adaptive::changed();
         state.push_event("tunnel", "代理已断开", "纯 Rust TUN 已停止", true);
     }
     state.traffic.finish()?;
     state.traffic_snapshot = json!({"available":false,"reason":"未连接"});
-    Ok(())
+    mixed_result
 }
 
-pub fn apply_tunnel_report(
+pub async fn apply_tunnel_report(
     state: &mut RuntimeState,
     authorized: bool,
     fd: i32,
@@ -240,13 +443,27 @@ pub fn apply_tunnel_report(
     if !authorized || fd < 0 {
         state.tun_fd = None;
         state.tunnel_report = None;
-        return stop_tun(state);
+        return stop_tun(state).await;
     }
     let report: TunnelReport = serde_json::from_str(info_json).unwrap_or_default();
+    if state.tun_fd == Some(fd)
+        && report.uplink_generation > 0
+        && state
+            .tunnel_report
+            .as_ref()
+            .is_some_and(|last| report.uplink_generation != last.uplink_generation)
+    {
+        if let Some(router) = state
+            .tun_handle
+            .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
+        {
+            router.network_changed();
+        }
+    }
     state.tun_fd = Some(fd);
     state.tunnel_report = Some(report);
     if state.connected && state.tun_handle.is_none() {
-        start_tun(state)?;
+        start_tun(state).await?;
     }
     Ok(())
 }
@@ -268,6 +485,261 @@ pub fn tun_status_json(state: &RuntimeState) -> Value {
 mod tests {
     use super::*;
     use crate::control_plane::state::ProxyChain;
+
+    fn socks_node(name: &str) -> Value {
+        json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080})
+    }
+
+    #[tokio::test]
+    async fn live_adaptive_chain_respects_verification_and_persists_on_android() {
+        use crate::control_plane::state::NoopBridge;
+        use smartvpn_engine::adaptive::{Energy, Mode};
+        let dir = std::env::temp_dir().join(format!("smartvpn-adaptive-{}", rand::random::<u64>()));
+        {
+            let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+            st.persisted.merged_proxies = vec![socks_node("A"), socks_node("B"), socks_node("C")];
+            st.persisted.chains = vec![ProxyChain {
+                id: "1".into(),
+                name: "live".into(),
+                hops: vec!["A".into(), "C".into()],
+                backups: std::collections::BTreeMap::from([("A".into(), vec!["B".into()])]),
+                ..Default::default()
+            }];
+            st.persisted.active_chain_id = "1".into();
+            st.persisted.adaptive.mode = Mode::Fixed;
+            st.persisted.adaptive.energy = Energy::Saver;
+            let yaml = engine_yaml(&st.persisted, &st.all_proxy_values(), &[]).unwrap();
+            let mut router =
+                smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None)
+                    .unwrap()
+                    .router;
+            Arc::get_mut(&mut router).unwrap().install_optimizer();
+            configure_router(&st, &router, false).unwrap();
+            assert_eq!(router.adaptive.report()["active"], json!(["A", "C"]));
+            let generation = router.adaptive.report()["generation"].clone();
+            st.persisted.locked_region = "JP".into();
+            assert!(configure_router(&st, &router, true).is_err());
+            assert_eq!(router.adaptive.report()["generation"], generation);
+            st.persisted.regions.insert("C".into(),json!({
+                "country":"JP", "expires":chrono::Utc::now().timestamp()+3600,
+                "status":"verified", "fingerprint":crate::control_plane::regions::fingerprint(&socks_node("C"))
+            }));
+            configure_router(&st, &router, true).unwrap();
+            assert_eq!(router.adaptive.active_label().as_deref(), Some("A → C"));
+            st.save().unwrap();
+        }
+        {
+            let mut reload = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+            assert_eq!(reload.persisted.adaptive.mode, Mode::Fixed);
+            assert_eq!(reload.persisted.adaptive.energy, Energy::Saver);
+            assert_eq!(reload.active_chain().unwrap().hops, ["A", "C"]);
+            reload.persisted.active_chain_id.clear();
+            reload.persisted.selected_node = "SmartVPNAuto".into();
+            reload.save().unwrap();
+        }
+        {
+            let migrated = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+            assert!(migrated.persisted.selected_node.is_empty());
+            assert_eq!(migrated.persisted.adaptive.mode, Mode::Auto);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_proxy_binds_serves_and_releases_the_reported_port() {
+        use crate::control_plane::state::NoopBridge;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let dir = std::env::temp_dir().join(format!("smartvpn-mixed-{}", rand::random::<u64>()));
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        let router = smartvpn_engine::config_bridge::build_router_from_clash_yaml(
+            "mixed-port: 0\nrules: ['MATCH,DIRECT']", None,
+        ).unwrap().router;
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = upstream.local_addr().unwrap();
+        for (allow_lan, ip) in [(false, Ipv4Addr::LOCALHOST), (true, Ipv4Addr::UNSPECIFIED)] {
+            assert_eq!(mixed_bind_addr(allow_lan, 1080), SocketAddr::from((ip, 1080)));
+            let (port, task) = start_mixed(router.clone(), allow_lan, 0).await.unwrap();
+            assert_ne!(port, 0);
+            st.mixed_port = port;
+            st.mixed_task = Some(task);
+            assert_eq!(st.state_json()["mixedPort"], port);
+            assert!(start_mixed(router.clone(), allow_lan, port).await.is_err());
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut greeting = [0; 2];
+            client.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 0]);
+            let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            request.extend(target.port().to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..2], &[5, 0]);
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            peer.write_all(b"S").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'S');
+            drop(peer);
+            drop(client);
+
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+            client.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await.unwrap();
+            let expected = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+            let mut reply = vec![0; expected.len()];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, expected);
+            let (mut peer, _) = upstream.accept().await.unwrap();
+            peer.write_all(b"H").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'H');
+            drop(peer);
+            drop(client);
+
+            stop_tun(&mut st).await.unwrap();
+            assert_eq!(st.state_json()["mixedPort"], 0);
+            assert!(st.mixed_task.is_none());
+            let (fixed, task) = start_mixed(router.clone(), allow_lan, port).await.unwrap();
+            assert_eq!(fixed, port);
+            st.mixed_task = Some(task);
+            stop_tun(&mut st).await.unwrap();
+        }
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_mixed_port_rolls_back_tun_and_allows_retry() {
+        use crate::control_plane::state::NoopBridge;
+        use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
+        let dir = std::env::temp_dir().join(format!("smartvpn-tun-rollback-{}", rand::random::<u64>()));
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        let (tun, _peer) = UnixDatagram::pair().unwrap();
+        let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        st.tun_fd = Some(tun.as_raw_fd());
+        st.persisted.socks_port = occupied.local_addr().unwrap().port();
+        st.persisted.merged_proxies.push(socks_node("fixture"));
+        assert!(start_tun(&mut st).await.unwrap_err().contains("bind HTTP/SOCKS5 proxy"));
+        assert!(!st.connected && st.tun_handle.is_none() && st.mixed_task.is_none());
+        assert_eq!(st.mixed_port, 0);
+        drop(occupied);
+        start_tun(&mut st).await.unwrap();
+        assert_eq!(st.mixed_port, st.persisted.socks_port);
+        stop_tun(&mut st).await.unwrap();
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn subscription_and_saved_node_names_build_a_valid_router() {
+        use crate::control_plane::{state::{ManualNode, NoopBridge, SavedSubscription}, subs};
+        let subscription = |label: &str, names: &[&str]| SavedSubscription {
+            label: label.into(),
+            enabled: true,
+            raw_proxies: names.iter().map(|name| socks_node(name)).collect(),
+            ..Default::default()
+        };
+        let merged = subs::merge_enabled_subscriptions(&[
+            subscription("feed", &["A", "A (feed) (2)", "DIRECT"]),
+            subscription("feed", &["A"]),
+            subscription("feed", &["A", "REJECT", "SmartVPN"]),
+            subscription("", &["A"]),
+            subscription("  ", &["A", "", " ", "GLOBAL"]),
+        ]);
+        let names = |nodes: &[Value]| nodes.iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(names(&merged), ["A", "A (feed) (2)", "DIRECT (feed)", "A (feed)",
+            "A (feed) (3)", "REJECT (feed)", "SmartVPN (feed)", "A (2)", "A (3)", "(2)", "(3)", "GLOBAL (2)"]);
+        let dir = std::env::temp_dir().join(format!("smartvpn-node-names-{}", rand::random::<u64>()));
+        let mut state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        state.persisted.merged_proxies = merged.clone();
+        assert_eq!(state.all_proxy_values(), merged);
+        let yaml = build_engine_yaml(&state.persisted, &merged).unwrap();
+        smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
+
+        state.persisted.merged_proxies = ["A", "A", "DIRECT", "REJECT", "SmartVPN", ""]
+            .iter().map(|name| socks_node(name)).collect();
+        state.persisted.manual_nodes = ["A", "DIRECT"].iter().map(|&name| ManualNode {
+            name: name.into(), proxy: socks_node(name), ..Default::default()
+        }).collect();
+        state.save().unwrap();
+        drop(state);
+        let state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        let nodes = state.all_proxy_values();
+        assert_eq!(names(&nodes), ["A", "A (2)", "DIRECT (2)", "REJECT (2)", "SmartVPN (2)",
+            "(2)", "A (3)", "DIRECT (3)"]);
+        let yaml = build_engine_yaml(&state.persisted, &nodes).unwrap();
+        smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_app_and_site_targets_fail_before_yaml_is_emitted() {
+        let proxies = [socks_node("A"), socks_node("B")];
+        let mut state = PersistedState::default();
+        state.chains = serde_json::from_value(json!([{
+            "id":"c","name":"主链","hops":["A","B"],"backups":{"B":["已删除"]}
+        }])).unwrap();
+        for kind in ["node", "policy", "chain"] {
+            state.app_groups = serde_json::from_value(json!([{
+                "id":"g","name":"游戏","apps":["com.example.game"],"enabled":true,
+                "targetType":kind,"targetNode":"已删除","targetNodes":["A","已删除"],"targetChainId":"c"
+            }])).unwrap();
+            let err = build_engine_yaml(&state, &proxies).unwrap_err();
+            assert!(err.contains("应用分组「游戏」") && err.contains("节点「已删除」不存在"), "{err}");
+            state.app_groups[0].enabled = false;
+            assert!(build_engine_yaml(&state, &proxies).is_ok());
+        }
+        state.site_routes = serde_json::from_value(json!([{
+            "host":"example.org","action":"policy","includeSubdomains":false,"targetNodes":["A","已删除"]
+        }])).unwrap();
+        let err = build_engine_yaml(&state, &proxies).unwrap_err();
+        assert!(err.contains("example.org") && err.contains("节点「已删除」不存在"), "{err}");
+    }
+
+    #[test]
+    fn rust_tun_start_reports_the_cause() {
+        let invalid = "mixed-port: 0\nproxy-groups: [{name: DIRECT, type: select, proxies: [DIRECT]}]\nrules: []";
+        assert!(matches!(smartvpn_engine::config_bridge::build_router_from_clash_yaml(invalid, None),
+            Err(e) if e.to_string() == "invalid or duplicate outbound name DIRECT"));
+        #[cfg(unix)]
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        #[cfg(unix)]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        #[cfg(not(unix))]
+        let fd = -1;
+        let error = unsafe { smartvpn_engine::ffi::start_tun_v1(fd, invalid, None, None) }.unwrap_err();
+        #[cfg(unix)]
+        assert_eq!(error, "invalid or duplicate outbound name DIRECT");
+        #[cfg(not(unix))]
+        assert_eq!(error, "TUN stack is only supported on Unix");
+    }
+
+    #[tokio::test]
+    async fn host_preserves_native_tun_start_failure() {
+        use crate::control_plane::state::NoopBridge;
+        let dir = std::env::temp_dir().join(format!("smartvpn-start-error-{}", rand::random::<u64>()));
+        let mut state = RuntimeState::load(&dir, std::sync::Arc::new(NoopBridge)).unwrap();
+        let mut node = socks_node("fixture");
+        node["smartvpn-session"] = json!("invalid-mode");
+        state.persisted.merged_proxies.push(node);
+        #[cfg(unix)]
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        #[cfg(unix)]
+        { state.tun_fd = Some(std::os::fd::AsRawFd::as_raw_fd(&file)); }
+        #[cfg(not(unix))]
+        { state.tun_fd = Some(0); }
+        let cause = if cfg!(unix) {
+            "unsupported session mode invalid-mode for fixture"
+        } else {
+            "TUN stack is only supported on Unix"
+        };
+        assert_eq!(start_tun(&mut state).await.unwrap_err(), format!("pure-Rust TUN engine start failed: {cause}"));
+        assert!(!state.connected && state.tun_handle.is_none());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn platform_probe_does_not_bypass_failed_entry() -> anyhow::Result<()> {

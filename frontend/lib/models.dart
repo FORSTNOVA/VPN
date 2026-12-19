@@ -18,6 +18,11 @@ String warpCountryLabel(String code) {
   return name == null ? code : '$name $code';
 }
 
+String? warpSelectedEndpoint(Map<String, dynamic> ranking) {
+  final entries = ranking['entries'] as List;
+  return ranking['selected'] as String? ?? (entries.isEmpty ? null : entries.first['endpoint'] as String?);
+}
+
 class ProxyNode {
   const ProxyNode({
     required this.name,
@@ -48,20 +53,23 @@ class ProxyNode {
   final String exitCountry;
 
   String get displayName {
+    if (type.toLowerCase() == 'warp' && warpRankings.isNotEmpty) {
+      final regions = <String>{};
+      for (final ranking in warpRankings.values) {
+        final selected = warpSelectedEndpoint(ranking as Map<String, dynamic>);
+        final entry = (ranking['entries'] as List).where((e) => e['endpoint'] == selected).firstOrNull;
+        if (entry != null && entry['exitCountry'] is String) {
+          regions.add(warpCountryLabel(entry['exitCountry'] as String));
+        }
+      }
+      final label = regions.isEmpty ? '地区待测' : (regions.toList()..sort()).join(' / ');
+      return '【$label】$name';
+    }
     if (exitCountry.isNotEmpty) {
       final prefix = '【$exitCountry】';
       return name.startsWith(prefix) ? name : '$prefix$name';
     }
-    if (type.toLowerCase() != 'warp') return name;
-    final regions = <String>{};
-    for (final ranking in warpRankings.values) {
-      final entries = ranking['entries'] as List;
-      if (entries.isNotEmpty && entries.first['exitCountry'] is String) {
-        regions.add(warpCountryLabel(entries.first['exitCountry'] as String));
-      }
-    }
-    final label = regions.isEmpty ? '地区待测' : (regions.toList()..sort()).join(' / ');
-    return '【$label】$name';
+    return type.toLowerCase() == 'warp' ? '【地区待测】$name' : name;
   }
 
   factory ProxyNode.fromJson(Map<String, dynamic> json) => ProxyNode(

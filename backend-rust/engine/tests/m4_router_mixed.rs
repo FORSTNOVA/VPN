@@ -196,7 +196,7 @@ async fn fake_ip_and_process_rule_routes_to_app_group() {
     let echo = spawn_echo_target().await;
     let pool = Arc::new(FakeIpPool::new(2));
     let ip = pool.allocate("localhost");
-    assert_eq!(ip.octets(), [198, 18, 0, 2]);
+    assert_eq!(ip.octets(), [198, 18, 0, 3]);
     let dst = SocketAddr::new(IpAddr::V4(ip), echo.port());
     let (any, group) = counted(spawn_anytls_server("any").await).await;
     let (trojan, default) = trojan().await;

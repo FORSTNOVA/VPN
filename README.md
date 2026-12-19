@@ -2,17 +2,21 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可以导入多个订阅，为网站或应用分组指定直连、单个节点或 2–8 跳代理链。Windows 支持系统代理和 TUN，Android 通过系统 VPN 接管流量。
 
-## 下载 v0.5.4-dev.43（预发布）
+## 下载 v0.5.4-dev.51（预发布）
 
 | 平台 | 安装包 | 使用方式 |
 |---|---|---|
-| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.43-windows-x64.zip) | 解压后运行 `smartvpn_windows.exe` |
-| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.43/SmartVPN-0.5.4-dev.43-release-arm64-v8a.apk) | 安装后，首次连接时允许系统 VPN 权限请求 |
+| Windows x64 | [下载便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.51/SmartVPN-0.5.4-dev.51-windows-x64.zip) | 解压至独立目录，运行 `smartvpn_windows.exe`。升级前备份 `SmartVPN-data` |
+| Android ARM64 | [下载 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.51/SmartVPN-0.5.4-dev.51-android-arm64.apk) | 版本码 110，首次连接时允许系统 VPN 权限请求 |
 
-校验下载文件时，请使用对应安装包的 SHA-256。[dev.43 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.43) · [该版本完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.43/CHANGELOG.md)
+**升级提示**　此 APK 的签名证书与 dev.50 不同，无法直接覆盖安装。请先备份配置，未确认备份可用前保留旧版。此版本基于公开源码开发，未包含 dev.50 仅在安装包中提供的全部进程分流和 UDP 诊断改动。
+
+[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.51/SmartVPN-0.5.4-dev.51-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.51) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.51/CHANGELOG.md)
 
 ### 近期更新
 
+- **智能选路（dev.51）**　在「线路 → 智能选路」选择自动、故障转移或固定出口。为代理链的前置跳添加候选后，固定出口模式会先比较整条路径的表现，再核对出口 IP。无法确认出口一致时保留原路径。
+- **DNS 和省电（dev.51）**　开启国内加速与 DNS 防泄露后，境外分流查询会经代理选择 Cloudflare 或 Google。在「工具」查看切换记录与缓存命中率。省电、均衡和高性能三档可分别控制流量更新与线路巡检频率。
 - **WARP 手动换入口（dev.43）**　优选会保存本批全部入口，列出测通入口的出口 IP 和地区。在线路页打开「WARP IP 优选」可选用其他入口，下次连接时生效。「复测本批 IP」保留当前选择和地址列表。
 - **TUN 持续下载（dev.43）**　修复持续下载时 TCP 确认包排队导致的停顿。
 - **热点与局域网共享（dev.42）**　Windows 和 Android 均可开启「允许局域网」，设置固定端口并复制代理地址，供同一网络的设备配置 HTTP 或 SOCKS5 代理。开关默认关闭。Windows TUN 同时修复了与系统移动热点共享的路由冲突。
@@ -82,12 +86,12 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可�
 
 ## 构建与测试
 
-要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.43 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.43)。在仓库根目录的 PowerShell 中执行：
+要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.51 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.51)。在仓库根目录的 PowerShell 中执行：
 
 ```powershell
 # Rust 单元测试
 . .\smartvpn-rust\build-env.ps1
-cargo test --manifest-path smartvpn-rust/Cargo.toml
+cargo test --locked --manifest-path smartvpn-rust/Cargo.toml -p smartvpn-native-windows -p smartvpn-runtime --no-default-features --features smartvpn-runtime/smartvpn-engine
 cargo test --manifest-path backend-rust/engine/Cargo.toml
 cargo test --manifest-path backend-rust/host/Cargo.toml
 

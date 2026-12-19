@@ -68,13 +68,30 @@ pub enum NodeReport {
     Platforms,
 }
 
+#[cfg(feature = "smartvpn-engine")]
+mod adaptive;
+
 pub trait TunnelDataPlane: Send {
+    #[cfg(feature = "smartvpn-engine")]
+    fn adaptive_router(
+        &self,
+    ) -> Option<(
+        &Arc<smartvpn_engine_core::router::Router>,
+        &smartvpn_engine_core::adaptive::RuntimeHandle,
+    )> {
+        None
+    }
     #[cfg(feature = "smartvpn-engine")]
     fn warp_path(&self, _existing: Option<&Value>) -> Result<smartvpn_engine_core::warp::LivePath> {
         anyhow::bail!("当前内核无法提供代理出站")
     }
     fn status(&mut self) -> Result<PlaneStatus>;
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()>;
+    /// Hot-swap the active SmartVPN outbound without tearing down the tunnel or listeners.
+    /// Returns false when the backend requires a full restart.
+    fn swap_main_outbound(&mut self, _active: &str, _nodes: &[Value]) -> Result<bool> {
+        Ok(false)
+    }
     fn disconnect(&mut self) -> Result<()>;
     fn controller(&self) -> Result<&Controller>;
     fn connections(&self) -> Result<Value> {
@@ -222,11 +239,22 @@ impl Runtime {
             let last_error = sampling_error.clone();
             let sampler = sampler.map(|mut db| {
                 thread::spawn(move || -> Result<()> {
+                    #[cfg(feature = "smartvpn-engine")]
+                    let mut interval = Duration::from_secs(5);
+                    #[cfg(not(feature = "smartvpn-engine"))]
+                    let interval = Duration::from_secs(1);
                     while matches!(
-                        stopped.recv_timeout(Duration::from_secs(1)),
+                        stopped.recv_timeout(interval),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                     ) {
                         let mut plane = sampling_plane.lock().unwrap();
+                        #[cfg(feature = "smartvpn-engine")]
+                        {
+                            interval = plane
+                                .adaptive_router()
+                                .map(|(router, _)| router.adaptive.energy().history_interval())
+                                .unwrap_or(Duration::from_secs(5));
+                        }
                         let result = (|| -> Result<()> {
                             if plane.status()?.connected {
                                 plane.sample_connections(&mut |doc| history::record(&mut db, doc))?;
@@ -262,6 +290,8 @@ impl Runtime {
                     .collect::<Vec<_>>();
                 (tx, workers, completed)
             };
+            #[cfg(feature = "smartvpn-engine")]
+            let mut watching: Vec<(Request, u64, std::time::Instant)> = Vec::new();
             let mut last_attempt = None;
             let mut refresh: Option<thread::JoinHandle<Result<()>>> = None;
             let mut maintenance = std::time::Instant::now();
@@ -297,8 +327,11 @@ impl Runtime {
                         let status = plane.lock().unwrap().status()?;
                         refresh = Some(subscriptions::start_refresh(store.dir.clone(), status.connected.then_some(status.mixed_port)));
                     }
+                    if store.scan.is_some() {
+                        store.finish_scan(&*plane.lock().unwrap())?;
+                    }
                     let paths = store.pref("paths")?;
-                    if paths["enabled"] == true {
+                    if paths["enabled"] == true && store.scan.is_none() {
                         let mut kernel = plane.lock().unwrap();
                         let status = kernel.status()?;
                         let last = store.pref("pathStatus")?;
@@ -319,6 +352,19 @@ impl Runtime {
                         }
                     }
                 }
+                #[cfg(feature = "smartvpn-engine")]
+                if !watching.is_empty() {
+                    // Windows can share the same service between multiple windows. A new
+                    // watcher must not cause an earlier one to reconnect in a tight loop.
+                    let revision = smartvpn_engine_core::adaptive::revision();
+                    for index in (0..watching.len()).rev() {
+                        let (_, previous, at) = &watching[index];
+                        if *previous != revision || at.elapsed() >= Duration::from_secs(60) {
+                            let (req, _, _) = watching.swap_remove(index);
+                            respond(req, 200, json!({"revision":revision}).to_string().into_bytes());
+                        }
+                    }
+                }
                 let Some(mut req) = worker_server.recv_timeout(Duration::from_secs(1))? else {
                     if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -326,6 +372,26 @@ impl Runtime {
                     continue;
                 };
 
+                #[cfg(feature = "smartvpn-engine")]
+                if req.method().as_str() == "GET"
+                    && req.url().split('?').next() == Some("/api/state/watch")
+                    && req
+                        .headers()
+                        .iter()
+                        .any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth)
+                {
+                    let since = req
+                        .url()
+                        .split_once("?since=")
+                        .and_then(|(_, v)| v.parse().ok())
+                        .unwrap_or(0);
+                    if watching.len() >= 16 {
+                        respond(req, 429, br#"{"error":"too many state watchers"}"#.to_vec());
+                    } else {
+                        watching.push((req, since, std::time::Instant::now()));
+                    }
+                    continue;
+                }
                 if req.method().as_str() == "POST"
                     && matches!(
                         req.url().split('?').next(),
@@ -362,6 +428,9 @@ impl Runtime {
                 }
                 let shutdown = req.method().as_str() == "POST"
                     && req.url().split('?').next() == Some("/api/shutdown");
+                #[cfg(feature = "smartvpn-engine")]
+                let notify = req.method().as_str() == "POST"
+                    && matches!(req.url(), "/api/connect" | "/api/disconnect");
                 let reply = route(
                     &mut req,
                     &auth,
@@ -373,6 +442,10 @@ impl Runtime {
                 let (code, body) = http_reply(reply);
                 *http_responses.entry(code).or_default() += 1;
                 respond(req, code, body);
+                #[cfg(feature = "smartvpn-engine")]
+                if notify && code == 200 {
+                    smartvpn_engine_core::adaptive::changed();
+                }
                 if shutdown && code == 200 {
                     break;
                 }
@@ -399,7 +472,9 @@ impl Runtime {
                 s.join()
                     .map_err(|_| anyhow!("traffic sampler panicked"))??
             }
-            plane.lock().unwrap().disconnect()
+            let mut active = plane.lock().unwrap();
+            checkpoint_before_stop(&mut *active, &mut store);
+            active.disconnect()
         });
         Ok(Self {
             bootstrap,
@@ -493,13 +568,13 @@ fn prepare_probe<P: TunnelDataPlane>(
             let path = if request.via_current() {
                 Some(plane.warp_path(existing.as_ref())?)
             } else {
-                ensure!(existing.is_none() || !plane.status()?.connected, "直连重新优选前请先断开连接");
+                ensure!(matches!(request, smartvpn_engine_core::warp::Request::Choose { .. }) || existing.is_none() || !plane.status()?.connected, "直连重新优选前请先断开连接");
                 None
             };
             let dir = store.dir.clone();
             return Ok(Box::new(move || {
                 let mut store = Store::background(&dir)?;
-                let summary = smartvpn_engine_core::warp::provision_blocking(existing, path, |prior, node| {
+                let summary = smartvpn_engine_core::warp::provision_blocking(request, existing, path, |prior, node| {
                     store.save_generated(prior, node).map_err(std::io::Error::other)
                 })?;
                 Ok(serde_json::to_vec(&summary)?)
@@ -634,6 +709,17 @@ fn prepare_probe<P: TunnelDataPlane>(
         Ok(serde_json::to_vec(&row)?)
     }))
 }
+fn checkpoint_before_stop(plane: &mut impl TunnelDataPlane, store: &mut Store) {
+    #[cfg(feature = "smartvpn-engine")]
+    if plane.adaptive_router().is_some() {
+        if let Err(e) = plane.sample_connections(&mut |doc| history::record(&mut store.db, doc)) {
+            eprintln!("traffic checkpoint: {}", http::redact(&e.to_string()));
+        }
+    }
+    #[cfg(not(feature = "smartvpn-engine"))]
+    let _ = (plane, store);
+}
+
 fn check_chain_region(
     plane: &impl TunnelDataPlane,
     store: &Store,
@@ -658,6 +744,10 @@ fn check_chain_region(
             "chain exit outside locked region"
         );
     }
+    #[cfg(feature = "smartvpn-engine")]
+    store
+        .chain_verified_until
+        .set(chrono::Utc::now().timestamp() + 86400);
     Ok(())
 }
 
@@ -668,6 +758,12 @@ fn active_node_label(
 ) -> Result<Option<String>> {
     if !connected {
         return Ok(None);
+    }
+    #[cfg(feature = "smartvpn-engine")]
+    if let Some((router, _)) = plane.adaptive_router() {
+        if let Some(label) = router.adaptive.active_label() {
+            return Ok(Some(label));
+        }
     }
     if store.chain()?["enabled"] == true {
         return Ok(Some("SmartVPNChain".into()));
@@ -746,12 +842,17 @@ fn wintun_status(custom: &str, bundled: &Path, data_dir: &Path) -> Result<Value>
 }
 
 #[cfg(windows)]
-fn windows_tun(settings: &Value, dir: &Path, connected: bool) -> Result<Value> {
+pub fn windows_is_elevated() -> bool {
     #[link(name = "shell32")]
     extern "system" {
         fn IsUserAnAdmin() -> i32;
     }
-    let elevated = unsafe { IsUserAnAdmin() != 0 };
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+#[cfg(windows)]
+fn windows_tun(settings: &Value, dir: &Path, connected: bool) -> Result<Value> {
+    let elevated = windows_is_elevated();
     let bundled = std::env::current_exe()?.with_file_name("wintun.dll");
     let wintun = wintun_status(settings["wintunPath"].as_str().unwrap(), &bundled, dir)?;
     let installed = wintun["installed"] == true;
@@ -784,6 +885,73 @@ fn connect_wintun(store: &Store) -> Result<Option<Value>> {
         Ok(Some(tun["wintun"]["path"].clone()))
     } else {
         Ok(None)
+    }
+}
+
+fn policy_node_names(settings: &Value) -> std::collections::HashSet<&str> {
+    settings["appGroups"].as_array().unwrap().iter()
+        .filter(|g| g["enabled"] == true && g["targetType"] == "policy")
+        .chain(settings["siteRoutes"].as_array().unwrap().iter().filter(|g| g["action"] == "policy"))
+        .flat_map(|g| g["targetNodes"].as_array().unwrap()).map(|name| name.as_str().unwrap()).collect()
+}
+
+fn main_chain_nodes(
+    plane: &impl TunnelDataPlane,
+    store: &Store,
+    chain: &Value,
+    mut catalog: Vec<Value>,
+    policy_aliases: bool,
+) -> Result<Vec<Value>> {
+    let hops: Vec<String> = serde_json::from_value(chain["hops"].clone())?;
+    let profile = chain["name"].as_str().unwrap_or("");
+    let backups = store.profile_backups(profile)?;
+    let sessions = store.profile_sessions(profile)?;
+    config::apply_sessions(&mut catalog, &sessions)?;
+    let nodes = if policy_aliases || !backups.is_empty() || !sessions.is_empty() {
+        // The shared compiler permits missing candidates for probes. A saved live path must be complete.
+        for name in hops.iter().chain(backups.values().flatten()) {
+            ensure!(catalog.iter().any(|node| node["name"] == *name), "unknown chain node: {name}");
+        }
+        config::compile_chain(&store.dir, &catalog, &hops, &backups, config::ROUTE_PREFIX)?
+    } else {
+        config::chain_nodes(catalog, &hops)?
+    };
+    let lock = store.pref("lockedRegion")?;
+    if lock != "" {
+        check_chain_region(plane, store, chain, lock.as_str().unwrap())?;
+    }
+    Ok(nodes)
+}
+
+fn single_outbound(store: &Store, selected: Option<&str>) -> Result<(String, Vec<Value>)> {
+    let mut nodes = store.configs()?;
+    let lock = store.pref("lockedRegion")?;
+    if lock != "" {
+        let pool: std::collections::HashSet<_> = store.region_pool(lock.as_str().unwrap())?.into_iter().collect();
+        nodes.retain(|n| pool.contains(n["name"].as_str().unwrap()));
+        ensure!(!nodes.is_empty() && selected.is_none_or(|name| pool.contains(name)), "outside locked region");
+    }
+    let active = match selected {
+        Some(name) => {
+            ensure!(nodes.iter().any(|n| n["name"] == name), "unknown node in active profile");
+            name.to_owned()
+        }
+        None => nodes.first().context("empty single-node catalog")?["name"].as_str().unwrap().to_owned(),
+    };
+    for node in &mut nodes {
+        node.as_object_mut().unwrap().remove("smartvpn-source");
+    }
+    Ok((active, nodes))
+}
+
+fn compile_main_outbound(plane: &impl TunnelDataPlane, store: &Store) -> Result<(String, Vec<Value>)> {
+    let chain = store.chain()?;
+    if chain["enabled"] == true {
+        let policy_aliases = !policy_node_names(&store.settings()?).is_empty();
+        let nodes = main_chain_nodes(plane, store, &chain, store.configs()?, policy_aliases)?;
+        Ok((nodes.last().unwrap()["name"].as_str().unwrap().to_owned(), nodes))
+    } else {
+        single_outbound(store, store.selected()?.as_deref())
     }
 }
 
@@ -842,32 +1010,16 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
         .map(|n| n["name"].as_str().unwrap().to_owned())
         .collect();
     if chain["enabled"] == true {
-        let hops: Vec<String> = serde_json::from_value(chain["hops"].clone())?;
-        let policy_nodes: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
-            .filter(|g| g["enabled"] == true && g["targetType"] == "policy")
-            .chain(settings["siteRoutes"].as_array().unwrap().iter().filter(|g| g["action"] == "policy"))
-            .flat_map(|g| g["targetNodes"].as_array().unwrap()).map(|v| v.as_str().unwrap()).collect();
+        let policy_nodes = policy_node_names(&settings);
         let targets: std::collections::HashSet<_> = settings["appGroups"].as_array().unwrap().iter()
             .filter(|g| g["enabled"] == true && g["targetType"] == "node" && !g["apps"].as_array().unwrap().is_empty())
             .map(|g| g["targetNode"].as_str().unwrap()).chain(policy_nodes.iter().copied()).collect();
-        let backups = store.profile_backups(chain["name"].as_str().unwrap_or(""))?;
-        let sessions = store.profile_sessions(chain["name"].as_str().unwrap_or(""))?;
-        let aliases = !backups.is_empty() || !sessions.is_empty() || !policy_nodes.is_empty();
-        group_nodes.extend(
-            nodes
-                .iter()
-                .filter(|n| {
-                    let name = n["name"].as_str().unwrap();
-                    targets.contains(name) && (aliases || !hops.iter().any(|h| h == name))
-                })
-                .cloned(),
-        );
-        config::apply_sessions(&mut nodes, &sessions)?;
-        nodes = if !aliases {
-            config::chain_nodes(nodes, &hops)?
-        } else {
-            config::compile_chain(&store.dir, &nodes, &hops, &backups, config::ROUTE_PREFIX)?
-        };
+        let main = main_chain_nodes(plane, store, &chain, nodes.clone(), !policy_nodes.is_empty())?;
+        group_nodes.extend(nodes.into_iter().filter(|node| {
+            targets.contains(node["name"].as_str().unwrap())
+                && !main.iter().any(|member| member["name"] == node["name"])
+        }));
+        nodes = main;
         choices = vec![nodes.last().unwrap()["name"].as_str().unwrap().to_owned()];
     } else if let Some(name) = selected.as_deref() {
         let i = choices
@@ -878,9 +1030,7 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
     }
     {
         let lock = store.pref("lockedRegion")?;
-        if lock != "" && chain["enabled"] == true {
-            check_chain_region(plane, store, &chain, lock.as_str().unwrap())?;
-        } else if lock != "" {
+        if lock != "" && chain["enabled"] != true {
             store.verify_regions(plane, false)?;
             let pool = store.region_pool(lock.as_str().unwrap())?;
             choices.retain(|n| pool.contains(n));
@@ -888,7 +1038,7 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
         }
     }
     let mixed = TcpListener::bind((
-        "127.0.0.1",
+        if settings["allowLan"] == true { "0.0.0.0" } else { "127.0.0.1" },
         mixed_port.unwrap_or(settings["socksPort"].as_u64().unwrap() as u16),
     ))?;
     let ctrl = TcpListener::bind(("127.0.0.1", 0))?;
@@ -907,7 +1057,7 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
     let catalog = store.active_catalog()?;
     nodes.extend(group_nodes);
     let stored_names: Vec<_> = nodes.iter().map(|n| &n["name"]).collect();
-    let profile = json!({"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
+    let profile = json!({"allowLan":settings["allowLan"],"storedNodeNames":stored_names,"appGroups":app_groups,"siteRoutes":settings["siteRoutes"],"mixedPort":mixed.local_addr()?.port(),"controllerPort":ctrl.local_addr()?.port(),"proxies":[],"choices":choices,
         "proxyProviders":{},"ruleProviders":providers,"webRtcProtection":settings["webRTCProtection"],"importPolicy":settings["importPolicy"],"subscriptionRuleProviders":catalog.rule_providers,"subscriptionRules":catalog.rules,"domesticDirect":settings["domesticWeb"],"preventDnsLeaks":settings["dnsProtection"]});
     drop((mixed, ctrl));
     #[cfg(target_os = "windows")]
@@ -931,6 +1081,16 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
     plane.connect(&serde_json::to_vec(&profile)?, &nodes)?;
     let auto_switched = {
         let selection = (|| -> Result<bool> {
+            // An adaptive session owns startup probes, thresholds and candidate order.
+            // A second startup chooser would duplicate downloads and could change the pinned exit.
+            #[cfg(feature = "smartvpn-engine")]
+            if plane.adaptive_router().is_some()
+                && (smartvpn_engine_core::adaptive::Policy::parse(store.pref("adaptive")?)?.mode
+                    != smartvpn_engine_core::adaptive::Mode::Manual
+                    || store.pref("paths")?["enabled"] == true)
+            {
+                return Ok(false);
+            }
             if chain["enabled"] == true {
                 return Ok(false);
             }
@@ -976,17 +1136,24 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
             }
         }
     };
+    #[cfg(feature = "smartvpn-engine")]
+    if let Err(e) = adaptive::configure(plane, store) {
+        plane.disconnect()?;
+        return Err(e);
+    }
     store.sample = None;
     Ok(auto_switched)
 }
 
 fn change_chain(plane: &mut impl TunnelDataPlane, store: &mut Store, status: PlaneStatus, profile: bool, doc: &Value) -> Result<Value> {
     let active = store.chain()?;
+    let mut affects_app_groups = false;
     let in_use = if profile {
         let original = doc["original"].as_str().context("missing original profile name")?;
-        !original.is_empty() && ((active["enabled"] == true && active["name"] == original)
-            || store.settings()?["appGroups"].as_array().unwrap().iter().any(|g|
-                g["enabled"] == true && g["targetType"] == "chain" && g["targetChainId"] == original))
+        affects_app_groups = !original.is_empty() && store.settings()?["appGroups"]
+            .as_array().unwrap().iter().any(|g| g["enabled"] == true
+                && g["targetType"] == "chain" && g["targetChainId"] == original);
+        affects_app_groups || (!original.is_empty() && active["enabled"] == true && active["name"] == original)
     } else {
         active != *doc
     };
@@ -995,20 +1162,50 @@ fn change_chain(plane: &mut impl TunnelDataPlane, store: &mut Store, status: Pla
         return apply(store);
     }
 
-    // Keep the saved profile and the running configuration in sync across a failed restart.
-    store.db.execute_batch("SAVEPOINT live_chain")?;
+    live_change(plane, store, status, "live_chain", apply, |plane, store| {
+        if affects_app_groups {
+            return Ok(false);
+        }
+        let (active, nodes) = compile_main_outbound(plane, store)?;
+        if store.chain()?["enabled"] != true {
+            store.select(&active)?;
+        }
+        plane.swap_main_outbound(&active, &nodes)
+    })
+}
+
+fn live_change<P: TunnelDataPlane>(
+    plane: &mut P,
+    store: &mut Store,
+    status: PlaneStatus,
+    savepoint: &str,
+    apply: impl FnOnce(&mut Store) -> Result<Value>,
+    swap: impl FnOnce(&mut P, &Store) -> Result<bool>,
+) -> Result<Value> {
+    store.db.execute_batch(&format!("SAVEPOINT {savepoint}"))?;
     let port = Some(status.mixed_port);
     let mut stopped = false;
+    let mut swapped = false;
     let result = (|| -> Result<Value> {
         let reply = apply(store)?;
-        plane.disconnect()?;
-        stopped = true;
-        connect_saved(plane, store, port)?;
-        store.db.execute_batch("RELEASE live_chain")?;
+        if status.connected {
+            swapped = swap(plane, store)?;
+            #[cfg(feature = "smartvpn-engine")]
+            if swapped {
+                adaptive::configure(plane, store)?;
+            }
+            if !swapped {
+                plane.disconnect()?;
+                stopped = true;
+                ensure!(!connect_saved(plane, store, port)?, "启动探测未能保留所选主出站");
+            }
+        }
+        store.db.execute_batch(&format!("RELEASE {savepoint}"))?;
+        store.sample = None;
         Ok(reply)
     })();
     if let Err(error) = result {
-        store.db.execute_batch("ROLLBACK TO live_chain; RELEASE live_chain")
+        store.db.execute_batch(&format!("ROLLBACK TO {savepoint}; RELEASE {savepoint}"))
             .with_context(|| format!("链路更新失败：{error:#}；配置回滚失败"))?;
         if stopped {
             let restore = (|| -> Result<()> {
@@ -1019,10 +1216,34 @@ fn change_chain(plane: &mut impl TunnelDataPlane, store: &mut Store, status: Pla
             restore.with_context(|| format!("链路更新失败：{error:#}；恢复原连接失败"))?;
             return Err(error.context("链路更新失败，已恢复原配置和连接"));
         }
+        if swapped {
+            let restore = (|| -> Result<()> {
+                let (active, nodes) = compile_main_outbound(plane, store)?;
+                ensure!(
+                    plane.swap_main_outbound(&active, &nodes)?,
+                    "无法恢复原主出站"
+                );
+                #[cfg(feature = "smartvpn-engine")]
+                adaptive::configure(plane, store)?;
+                Ok(())
+            })();
+            restore.with_context(|| format!("提交配置失败：{error:#}；恢复原主出站失败"))?;
+        }
         return Err(error);
     }
     result
 }
+
+#[derive(Debug)]
+struct SelectionRejected(u16, Vec<u8>);
+
+impl std::fmt::Display for SelectionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "controller selection HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for SelectionRejected {}
 
 fn route<P: TunnelDataPlane>(
     req: &mut Request,
@@ -1062,7 +1283,7 @@ fn route<P: TunnelDataPlane>(
     let data = || serde_json::from_slice::<Value>(&body);
     if matches!(
         (method.as_str(), path.as_str()),
-        ("POST" | "PUT", "/api/nodes/select") | ("PUT", "/api/proxies/SmartVPN")
+        ("PUT", "/api/proxies/SmartVPN")
     ) && store.chain()?["enabled"] == true
     {
         return json_reply(
@@ -1071,6 +1292,19 @@ fn route<P: TunnelDataPlane>(
         );
     }
     match (method.as_str(), path.as_str()) {
+        #[cfg(feature = "smartvpn-engine")]
+        ("PUT", "/api/adaptive") => {
+            let policy = smartvpn_engine_core::adaptive::Policy::parse(data()?)?;
+            adaptive::update(&*plane, store, "adaptive", &json!(policy))?;
+            json_reply(200, json!(policy))
+        }
+        #[cfg(feature = "smartvpn-engine")]
+        ("POST", "/api/network/changed") => {
+            if let Some((r, _)) = plane.adaptive_router() {
+                r.network_changed();
+            }
+            json_reply(200, json!({"ok":true}))
+        }
         ("GET", "/api/state") => {
             let settings = store.settings()?;
             let mut state = settings.clone();
@@ -1081,6 +1315,14 @@ fn route<P: TunnelDataPlane>(
                 .extend(nodes.as_object().unwrap().clone());
             let status = plane.status()?;
             state["health"] = json!({"params":store.pref("health")?});
+            #[cfg(feature = "smartvpn-engine")]
+            {
+                state["adaptive"] = store.pref("adaptive")?;
+                if let Some((r, _)) = plane.adaptive_router() {
+                    state["routing"] = r.adaptive.report();
+                    state["dnsStats"] = r.dns_report();
+                }
+            }
             #[cfg(windows)]
             {
                 let tun = windows_tun(&settings, &store.dir, status.connected)?;
@@ -1172,50 +1414,64 @@ fn route<P: TunnelDataPlane>(
         ("POST" | "PUT", "/api/nodes/select") => {
             let data = data()?;
             let name = data["name"].as_str().context("missing node name")?;
+            #[cfg(feature = "smartvpn-engine")]
+            if matches!(name, "SmartVPNAuto" | "SmartVPNFallback")
+                && !store.configs()?.iter().any(|n| n["name"] == name)
             {
-                let lock = store.pref("lockedRegion")?;
-                if lock != "" {
-                    ensure!(
-                        store
-                            .region_pool(lock.as_str().unwrap())?
-                            .iter()
-                            .any(|n| n == name),
-                        "outside locked region"
-                    );
-                }
+                let mut policy = store.pref("adaptive")?;
+                policy["mode"] = json!(if name == "SmartVPNAuto" {
+                    "auto"
+                } else {
+                    "fallback"
+                });
+                adaptive::update(&*plane, store, "adaptive", &policy)?;
+                return json_reply(200, store.nodes()?);
             }
-            if plane.status()?.connected {
-                if store.chain()?["enabled"] == true {
-                    return json_reply(
-                        409,
-                        json!({"error":"disconnect before switching away from active proxy chain"}),
-                    );
-                }
-                let (code, bytes) =
-                    plane
-                        .controller()?
-                        .request("PUT", "/proxies/SmartVPN", &body)?;
-                if code != 202 {
-                    return Ok((code, bytes));
-                }
-            } else {
-                ensure!(
-                    store.configs()?.iter().any(|n| n["name"] == name),
-                    "unknown node"
-                );
-                let mut chain = store.chain()?;
-                if chain["enabled"] == true {
+            let (_, nodes) = single_outbound(store, Some(name))?;
+            let status = plane.status()?;
+            let mut chain = store.chain()?;
+            let was_chain = chain["enabled"] == true;
+            let apply = |store: &mut Store| {
+                if was_chain {
                     chain["enabled"] = json!(false);
                     store.set_chain(&chain)?;
                 }
-            }
-            if let Some(previous) = store.selected()? {
-                if previous != name {
-                    store.record_switch(&previous, name, "manual")?;
+                if let Some(previous) = store.selected()? {
+                    if previous != name {
+                        store.record_switch(&previous, name, "manual")?;
+                    }
                 }
+                store.select(name)?;
+                #[cfg(feature = "smartvpn-engine")]
+                {
+                    let mut policy = store.pref("adaptive")?;
+                    policy["mode"] = json!("manual");
+                    store.set_pref("adaptive", &policy)?;
+                }
+                store.nodes()
+            };
+            let reply = live_change(&mut *plane, store, status, "live_select", apply, |plane, _| {
+                if !was_chain {
+                    let (code, bytes) = plane.controller()?.request("PUT", "/proxies/SmartVPN", &body)?;
+                    if code == 202 {
+                        return Ok(true);
+                    }
+                    // Only an explicitly absent member can be loaded by a hot swap.
+                    if code != 404 || !serde_json::from_slice::<Value>(&bytes)
+                        .is_ok_and(|error| error["code"] == "member_not_loaded")
+                    {
+                        return Err(SelectionRejected(code, bytes).into());
+                    }
+                }
+                plane.swap_main_outbound(name, &nodes)
+            });
+            match reply {
+                Ok(data) => json_reply(200, data),
+                Err(error) => match error.downcast::<SelectionRejected>() {
+                    Ok(SelectionRejected(code, bytes)) => Ok((code, bytes)),
+                    Err(error) => Err(error),
+                },
             }
-            store.select(name)?;
-            json_reply(200, store.nodes()?)
         }
         ("GET", "/api/subscription/policy") => {
             let doc = store.active_catalog()?;
@@ -1242,6 +1498,15 @@ fn route<P: TunnelDataPlane>(
                 .as_bool()
                 .context("invalid refresh flag")?;
             store.verify_regions(&*plane, refresh)?;
+            #[cfg(feature = "smartvpn-engine")]
+            {
+                let chain = store.chain()?;
+                let lock = store.pref("lockedRegion")?;
+                if chain["enabled"] == true && lock != "" {
+                    check_chain_region(&*plane, store, &chain, lock.as_str().unwrap_or_default())?;
+                }
+                adaptive::configure(&*plane, store)?;
+            }
             json_reply(200, store.region_report()?)
         }
         ("POST", "/api/region/lock") => {
@@ -1267,6 +1532,9 @@ fn route<P: TunnelDataPlane>(
                     }
                 }
             }
+            #[cfg(feature = "smartvpn-engine")]
+            adaptive::update(&*plane, store, "lockedRegion", &json!(country))?;
+            #[cfg(not(feature = "smartvpn-engine"))]
             store.set_pref("lockedRegion", &json!(country))?;
             json_reply(200, store.region_report()?)
         }
@@ -1284,12 +1552,22 @@ fn route<P: TunnelDataPlane>(
                     "invalid {key}"
                 );
             }
+            #[cfg(feature = "smartvpn-engine")]
+            adaptive::update(&*plane, store, "health", &v)?;
+            #[cfg(not(feature = "smartvpn-engine"))]
             store.set_pref("health", &v)?;
             json_reply(200, v)
         }
         ("GET", "/api/path-checks") => json_reply(200, store.path_report()?),
         ("PUT", "/api/path-checks") => {
+            #[cfg(feature = "smartvpn-engine")]
+            let old = store.pref("paths")?;
             store.save_paths(data()?)?;
+            #[cfg(feature = "smartvpn-engine")]
+            if let Err(e) = adaptive::configure(&*plane, store) {
+                store.set_pref("paths", &old)?;
+                return Err(e);
+            }
             json_reply(200, store.path_report()?)
         }
         ("POST", "/api/path-checks/run") => {
@@ -1329,22 +1607,29 @@ fn route<P: TunnelDataPlane>(
                 json!({"node":name,"overall":overall,"delay":delay,"latency":delay,"latencyMs":delay}),
             )
         }
-        ("POST", "/api/speedtest") => json_reply(
-            200,
-            checks::speed(
+        ("POST", "/api/speedtest") => {
+            #[cfg(feature = "smartvpn-engine")]
+            let before = plane.adaptive_router().map(|(r, _)| r.adaptive.report());
+            let result = checks::speed(
                 &store.dir,
                 plane.status()?.mixed_port,
                 data()?["megaBytes"]
                     .as_u64()
                     .context("invalid speed test size")?,
-            )?,
-        ),
+            )?;
+            #[cfg(feature = "smartvpn-engine")]
+            if let (Some(before), Some((r, _))) = (before, plane.adaptive_router()) {
+                r.adaptive.speed_result(&before, &result);
+            }
+            json_reply(200, result)
+        }
         ("POST", "/api/diagnose") => {
             let status = plane.status()?;
-            json_reply(
-                200,
-                checks::diagnose(plane.controller()?, status, &store.dir)?,
-            )
+            let mut report = checks::diagnose(plane.controller()?, status, &store.dir)?;
+            if let Some(name) = active_node_label(&*plane, store, true)? {
+                report["node"] = json!(name);
+            }
+            json_reply(200, report)
         }
         #[cfg(windows)]
         ("GET", "/api/tun") | ("POST", "/api/tun/check") => json_reply(
@@ -1550,6 +1835,7 @@ fn route<P: TunnelDataPlane>(
             json_reply(200, metrics::traffic(plane.connections()?, store)?)
         }
         ("POST", "/api/shutdown") => {
+            checkpoint_before_stop(&mut *plane, store);
             plane.disconnect()?;
             json_reply(200, json!({"ok":true}))
         }
@@ -1606,6 +1892,7 @@ fn route<P: TunnelDataPlane>(
             json_reply(200, json!({"connected":true,"autoSwitched":auto_switched}))
         }
         ("POST", "/api/disconnect") => {
+            checkpoint_before_stop(&mut *plane, store);
             plane.disconnect()?;
             json_reply(200, json!({"connected":false}))
         }
@@ -1636,6 +1923,162 @@ impl TunnelDataPlane for TestPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod live_outbound {
+        use super::*;
+        use tiny_http::{Method, TestRequest};
+
+        struct Plane {
+            controller: Controller,
+            port: u16,
+            connects: usize,
+            disconnects: usize,
+            swaps: Vec<String>,
+        }
+
+        impl TunnelDataPlane for Plane {
+            fn status(&mut self) -> Result<PlaneStatus> {
+                Ok(PlaneStatus { connected: self.port != 0, mixed_port: self.port, ..Default::default() })
+            }
+            fn connect(&mut self, body: &[u8], _: &[Value]) -> Result<()> {
+                let request: Value = serde_json::from_slice(body)?;
+                self.port = serde_json::from_value(request["config"]["mixedPort"].clone())?;
+                self.connects += 1;
+                Ok(())
+            }
+            fn disconnect(&mut self) -> Result<()> {
+                self.port = 0;
+                self.disconnects += 1;
+                Ok(())
+            }
+            fn swap_main_outbound(&mut self, active: &str, nodes: &[Value]) -> Result<bool> {
+                assert!(nodes.iter().any(|node| node["name"] == active));
+                ensure!(active != "bad", "fixture compile failure");
+                self.swaps.push(active.to_owned());
+                Ok(true)
+            }
+            fn controller(&self) -> Result<&Controller> { Ok(&self.controller) }
+            fn region(&self, _: Vec<Value>) -> Result<Value> { Ok(json!({"country":"US"})) }
+        }
+
+        fn fixture(dir: &Path, controller_port: u16) -> Result<(Store, Mutex<Plane>)> {
+            let store = Store::open(dir)?;
+            for name in ["a", "b", "c", "single", "bad"] {
+                store.add_node(&json!({"name":name,"uri":"socks5://127.0.0.1:1080"}))?;
+            }
+            store.select("single")?;
+            Ok((store, Mutex::new(Plane {
+                controller: Controller { port: controller_port, secret: String::new() },
+                port: 0, connects: 0, disconnects: 0, swaps: Vec::new(),
+            })))
+        }
+
+        fn api(store: &mut Store, plane: &Mutex<Plane>, method: Method, path: &str, body: &'static str) -> Result<Value> {
+            let mut req = TestRequest::new().with_method(method).with_path(path).with_body(body)
+                .with_header(Header::from_bytes("Authorization","Bearer fixture").unwrap()).into();
+            let (code, bytes) = route(&mut req, "Bearer fixture", plane, store, &Mutex::new(None), &Default::default())?;
+            ensure!(code == 200, "API HTTP {code}: {}", String::from_utf8_lossy(&bytes));
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+
+        const A: &str = r#"{"name":"A","enabled":true,"hops":["a","b"]}"#;
+        const B: &str = r#"{"name":"B","enabled":true,"hops":["b","c"]}"#;
+
+        #[test]
+        fn four_live_switches_keep_the_original_connection() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let (mut store, plane) = fixture(dir.path(), server.server_addr().to_ip().unwrap().port())?;
+            let mock = thread::spawn(move || {
+                for (path, reply) in [
+                    ("/proxies/SmartVPN", json!({"now":"single","all":["single"]})),
+                    ("/proxies/single", json!({"type":"socks5"})),
+                    ("/proxies/single/delay", json!({"delay":1,"overall":2})),
+                    ("/proxies/SmartVPN", json!({"now":"a","all":["a"]})),
+                ] {
+                    let req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                    assert_eq!(req.url().split('?').next(), Some(path));
+                    req.respond(Response::from_string(reply.to_string())).unwrap();
+                }
+            });
+            api(&mut store, &plane, Method::Post, "/api/connect", "")?;
+            let port = plane.lock().unwrap().port;
+            for (path, body, profile, exit, active) in [
+                ("/api/nodes/chain", A, "A", "b", "SmartVPNChain"),
+                ("/api/nodes/chain", B, "B", "c", "SmartVPNChain"),
+                ("/api/nodes/select", r#"{"name":"a"}"#, "B", "a", "a"),
+                ("/api/nodes/chain", A, "A", "b", "SmartVPNChain"),
+            ] {
+                api(&mut store, &plane, Method::Put, path, body)?;
+                let state = api(&mut store, &plane, Method::Get, "/api/state", "")?;
+                assert_eq!(state["chain"], store.chain()?);
+                assert_eq!(state["chain"]["name"], profile);
+                assert_eq!(state["chain"]["enabled"], active == "SmartVPNChain");
+                assert_eq!(state["activeNode"], active);
+                assert_eq!(state["selectedNode"], exit);
+                assert_eq!(state["mixedPort"], port);
+                assert_eq!(state["connected"], true);
+            }
+            mock.join().unwrap();
+            let plane = plane.lock().unwrap();
+            assert_eq!((plane.connects, plane.disconnects), (1, 0));
+            assert_eq!(plane.swaps, ["b", "c", "a", "b"]);
+            Ok(())
+        }
+
+        #[test]
+        fn invalid_live_edits_and_selections_roll_back_without_disconnect() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let (mut store, plane) = fixture(dir.path(), 0)?;
+            store.save_profile(&json!({"name":"A","original":"","hops":["a","b"]}))?;
+            api(&mut store, &plane, Method::Put, "/api/nodes/chain", A)?;
+            api(&mut store, &plane, Method::Post, "/api/connect", "")?;
+            let before = store.nodes()?;
+            for (path, body, reason) in [
+                ("/api/nodes/chain", r#"{"hops":["a","missing"]}"#, "unknown or repeated hop"),
+                ("/api/nodes/chain/profile", r#"{"original":"A","name":"edited","hops":["a","bad"]}"#, "fixture compile failure"),
+                ("/api/nodes/select", r#"{"name":"bad"}"#, "fixture compile failure"),
+            ] {
+                let err = api(&mut store, &plane, Method::Put, path, body).unwrap_err();
+                assert!(format!("{err:#}").contains(reason));
+                assert_eq!(store.nodes()?, before);
+                assert_eq!(store.selected()?.as_deref(), Some("single"));
+            }
+            store.set_pref("lockedRegion", &json!("JP"))?;
+            let err = api(&mut store, &plane, Method::Put, "/api/nodes/chain", B).unwrap_err();
+            assert!(err.to_string().contains("outside locked region"));
+            assert_eq!(store.nodes()?, before);
+            store.set_pref("lockedRegion", &json!(""))?;
+            api(&mut store, &plane, Method::Put, "/api/nodes/chain/profile",
+                r#"{"original":"A","name":"edited","hops":["a","c"]}"#)?;
+            assert_eq!(store.chain()?["name"], "edited");
+            let plane = plane.lock().unwrap();
+            assert_eq!(plane.swaps, ["c"]);
+            assert_eq!((plane.connects, plane.disconnects), (1, 0));
+            Ok(())
+        }
+
+        #[test]
+        fn editing_a_chain_used_by_an_enabled_app_group_rebuilds_the_router() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let (mut store, plane) = fixture(dir.path(), 0)?;
+            store.save_profile(&json!({"name":"A","original":"","hops":["a","b"]}))?;
+            store.update(&json!({"appGroups":[{"id":"app","name":"App","enabled":true,
+                "apps":["app.exe"],"targetType":"chain","targetChainId":"A"}]}))?;
+            api(&mut store, &plane, Method::Put, "/api/nodes/chain", A)?;
+            api(&mut store, &plane, Method::Post, "/api/connect", "")?;
+            let port = plane.lock().unwrap().port;
+            api(&mut store, &plane, Method::Put, "/api/nodes/chain/profile",
+                r#"{"original":"A","name":"A","hops":["a","c"]}"#)?;
+            let plane = plane.lock().unwrap();
+            assert_eq!((plane.connects, plane.disconnects), (2, 1));
+            assert!(plane.swaps.is_empty());
+            assert_eq!(plane.port, port);
+            Ok(())
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_tun_api_resolves_persists_and_rejects_missing_driver() -> Result<()> {
@@ -1767,7 +2210,7 @@ mod tests {
     }
 
     #[test]
-    fn connected_app_group_updates_conflict_even_when_unchanged() -> Result<()> {
+    fn connected_settings_reject_lan_changes_and_app_group_updates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let plane = OnlinePlane(Controller {
             port: 0,
@@ -1775,7 +2218,7 @@ mod tests {
         });
         let runtime = Runtime::start(Arc::new(Mutex::new(plane)), dir.path())?;
         for method in ["POST", "PUT"] {
-            let response = http::agent()
+            let request = http::agent()
                 .request(
                     method,
                     &format!("http://{}/api/settings", runtime.bootstrap.address),
@@ -1783,9 +2226,10 @@ mod tests {
                 .set(
                     "Authorization",
                     &format!("Bearer {}", runtime.bootstrap.token),
-                )
-                .send_json(json!({"appGroups":[]}));
-            assert!(matches!(response, Err(ureq::Error::Status(409, _))));
+                );
+            for patch in [json!({"appGroups":[]}), json!({"allowLan":true})] {
+                assert!(matches!(request.clone().send_json(patch), Err(ureq::Error::Status(409, _))));
+            }
         }
         runtime.stop()
     }

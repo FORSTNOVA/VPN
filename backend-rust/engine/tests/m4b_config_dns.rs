@@ -160,26 +160,42 @@ async fn directs_only_matching_queries_to_upstream() {
     let server = DnsServer::bind(
         "127.0.0.1:0".parse().unwrap(),
         Arc::new(FakeIpPool::default()),
-        Arc::new(RuleSet::from_lines(&["DOMAIN,local,DIRECT", "MATCH,proxy"]).unwrap()),
+        Arc::new(
+            RuleSet::from_lines(&[
+                "DOMAIN,local,DIRECT",
+                "DOMAIN,blocked,REJECT",
+                "MATCH,proxy",
+            ])
+            .unwrap(),
+        ),
         Some(upstream.local_addr().unwrap()),
     )
     .await
     .unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(server.serve());
-    let q = query("local", 28);
-    let mut expected = q.clone();
-    expected[2] = 0x81;
-    expected[3] = 0x83;
-    let reply = expected.clone();
     let responder = tokio::spawn(async move {
         let mut buf = [0; 512];
-        let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
-        assert_eq!(&buf[..n], query("local", 28));
-        upstream.send_to(&reply, peer).await.unwrap();
+        for kind in [28, 65] {
+            let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], query("local", kind));
+            buf[2..4].copy_from_slice(&[0x81, 0x83]);
+            upstream.send_to(&buf[..n], peer).await.unwrap();
+        }
     });
-    assert_eq!(exchange(addr, &query("proxy", 28)).await[3], 0x80);
-    assert_eq!(exchange(addr, &q).await, expected);
+    for name in ["proxy", "blocked"] {
+        for kind in [28, 65] {
+            let reply = exchange(addr, &query(name, kind)).await;
+            assert_eq!(reply[3] & 0x0f, 0, "{name} type {kind}");
+            assert_eq!(&reply[6..8], &[0, 0], "{name} type {kind}");
+        }
+    }
+    for kind in [28, 65] {
+        let mut expected = query("local", kind);
+        let response = exchange(addr, &expected).await;
+        expected[2..4].copy_from_slice(&[0x81, 0x83]);
+        assert_eq!(response, expected);
+    }
     responder.await.unwrap();
 }
 

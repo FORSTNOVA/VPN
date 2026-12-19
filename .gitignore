@@ -29,6 +29,7 @@ frontend/screen_*.png
 # Android build artifacts and native binaries
 frontend/android/.gradle/
 frontend/android/local.properties
+frontend/android/build/
 frontend/android/app/build/
 frontend/android/app/debug/
 frontend/android/app/profile/

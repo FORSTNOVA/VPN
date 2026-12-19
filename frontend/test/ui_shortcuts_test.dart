@@ -13,6 +13,7 @@ class _Service {
   final Map<String, dynamic> state;
   final patches = <Map<String, dynamic>>[];
   final probe = Completer<Map<String, dynamic>>();
+  late Map<String, dynamic> Function(Map<String, dynamic>) warp;
 
   Future<Map<String, dynamic>> request(String method, String route,
       {Map<String, dynamic>? body}) async {
@@ -34,7 +35,9 @@ class _Service {
           'kernelLogs': []
         },
       ('POST', '/api/nodes/chain/probe') => await probe.future,
+      ('POST', '/api/nodes/warp') => warp(body!),
       ('PUT', '/api/settings') => save(body!),
+      ('PUT', '/api/adaptive') => save({'adaptive': body!}),
       _ => throw UnsupportedError('$method $route'),
     };
   }
@@ -82,6 +85,127 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  testWidgets('adaptive controls persist fixed exit, budget and DNS delay on a phone', (tester) async {
+    final service = await _pumpHome(tester, {'adaptive': {'hedgeMs': 650}});
+    await tap(tester, nav('线路'));
+    await tap(tester, find.text('智能选路 · 手动'));
+    await tap(tester, find.text('固定出口'));
+    await tap(tester, find.text('速度优先'));
+    await tap(tester, find.text('省电'));
+    expect(find.textContaining('不主动下载测速'), findsOneWidget);
+    await tap(tester, find.text('应用策略'));
+    expect(service.patches.single['adaptive'], {
+      'mode': 'fixed',
+      'strategy': 'speed',
+      'energy': 'saver',
+      'hedgeMs': 650,
+    });
+    expect(find.text('智能选路 · 固定出口'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('desktop routing shortcuts keep DNS and energy preferences',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'adaptive': {
+        'mode': 'manual',
+        'strategy': 'latency',
+        'energy': 'performance',
+        'hedgeMs': 350,
+      },
+    }, size: const Size(1280, 800));
+    await tap(tester, find.text('线路').first);
+    await tap(tester, find.text('自动选择').last);
+    expect(find.text('智能选路 · 自动选择'), findsOneWidget);
+    await tap(tester, find.text('故障转移').last);
+    expect(service.patches.last['adaptive'], {
+      'mode': 'fallback',
+      'strategy': 'latency',
+      'energy': 'performance',
+      'hedgeMs': 350,
+    });
+    expect(find.text('智能选路 · 故障转移'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('diagnostics display the live path, recent switch and DNS stats',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connected': true,
+      'activeNode': 'B → C',
+      'adaptive': {'mode': 'fixed'},
+      'routing': {
+        'active': ['B', 'C'],
+        'last': {
+          'checked': 2, 'total': 2, 'latencyMs': 80, 'jitterMs': 4,
+          'failures': 0, 'score': 86, 'nextSec': 60, 'exitVerified': true,
+        },
+        'events': [
+          {'trigger': 'unhealthy', 'fromNode': 'A → C', 'toNode': 'B → C'}
+        ],
+      },
+      'dnsStats': {
+        'enabled': true, 'queries': 5, 'hits': 6, 'failures': 1,
+        'refreshes': 1, 'hedges': 2, 'latencyMs': 120, 'upstreamMs': [500, 140],
+      },
+    });
+    await tap(tester, find.text('诊断与工具'));
+    expect(find.textContaining('当前路径  B → C'), findsOneWidget);
+    expect(find.textContaining('缓存命中 60.0%'), findsOneWidget);
+    expect(find.textContaining('Google 140 ms'), findsOneWidget);
+    expect(find.textContaining('连续异常  ·  A → C'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('WARP switches a saved endpoint and retests the same batch', (tester) async {
+    final service = await _pumpHome(tester, {});
+    final actions = <Map<String, dynamic>>[];
+    const a = '192.0.2.1:2408';
+    const b = '192.0.2.2:500';
+    service.warp = (body) {
+      actions.add(body);
+      final exhausted = body['action'] == 'retest';
+      return {
+        'node': {'name': 'W'}, 'path': 'direct',
+        'ranking': {
+          'label': '直连', 'selected': actions.length == 1 ? a : b,
+          'entries': [
+            if (!exhausted) for (final endpoint in [a, b]) {
+              'endpoint': endpoint, 'exitIp': '203.0.113.1', 'exitCountry': 'JP',
+              'successes': 2, 'coldMs': 20, 'warmMs': 10, 'udpMs': 5,
+            },
+          ],
+          'unavailable': {if (exhausted) a: 'UDP 超时', if (exhausted) b: 'UDP 超时'},
+        },
+      };
+    };
+    await tap(tester, nav('线路'));
+    await tap(tester, find.text('生成 WARP'));
+    await tap(tester, find.text('同意并生成'));
+    expect(find.textContaining('日本 JP'), findsNWidgets(2));
+    expect(find.textContaining('203.0.113.1'), findsNWidgets(2));
+    await tap(tester, find.text('选用'));
+    expect(actions.last, {'action': 'choose', 'name': 'W', 'path': 'direct', 'endpoint': b});
+    expect(find.text('已选入口　$b'), findsOneWidget);
+    await tap(tester, find.text('复测本批 IP'));
+    expect(actions.last, {'action': 'retest', 'name': 'W', 'path': 'direct'});
+    expect(find.textContaining('本批入口全部未测通'), findsOneWidget);
+    expect(find.text('选用'), findsNothing);
+    await tap(tester, find.text('关闭'));
+    expect(tester.takeException(), isNull);
+  });
+
+  test('hotspot gateway ranks first and only usable IPv4 addresses remain', () {
+    expect(rankLanIpv4Addresses([
+      '10.0.0.3', '192.168.137.42', '127.1.2.3', '169.254.1.1',
+      '172.16.0.1', '192.168.42.129', '192.168.43.1', '192.168.43.7',
+      '198.18.0.1', '192.168.137.1', '192.168.43.1', '10.0.0.3', '172.16.0.2',
+    ]), [
+      '192.168.137.1', '192.168.43.1', '192.168.137.42', '192.168.42.129',
+      '192.168.43.7', '10.0.0.3', '172.16.0.2',
+    ]);
+  });
+
   testWidgets('route shortcuts measure, open tools and keep the full menu',
       (tester) async {
     final service = await _pumpHome(tester, {
@@ -164,6 +288,49 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('Android hotspot settings at 390px toggle and save a fixed port',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connectionMode': 'vpn'},
+        size: const Size(390, 844));
+    final chip = find.widgetWithText(FilterChip, '允许局域网');
+    expect(tester.widget<FilterChip>(chip).selected, isFalse);
+    await tap(tester, chip);
+    expect(service.patches.last, {'connectionMode': 'vpn', 'allowLan': true});
+    expect(tester.widget<FilterChip>(chip).selected, isTrue);
+
+    await tap(tester, find.text('高级与系统设置'));
+    expect(find.textContaining('自动分配（允许局域网'), findsOneWidget);
+    await tap(tester, find.text('代理端口（HTTP / SOCKS5）'));
+    final dialog = find.byType(AlertDialog);
+    final field = find.descendant(of: dialog, matching: find.byType(TextFormField));
+    final save = find.descendant(of: dialog, matching: find.text('保存'));
+    await tester.enterText(field, '1023');
+    await tap(tester, save);
+    expect(find.text('请输入 1024–65535'), findsOneWidget);
+    await tester.enterText(field, '1080');
+    await tap(tester, save);
+    expect(service.patches.last, {'connectionMode': 'vpn', 'socksPort': 1080});
+    expect(find.text('0.0.0.0:1080 · 固定（允许局域网）'), findsOneWidget);
+    await tap(tester, chip);
+    expect(find.text('127.0.0.1:1080 · 固定'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Android shows the bound port while sharing at 390px',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connectionMode': 'vpn', 'connected': true, 'tunActive': true,
+      'allowLan': true, 'socksPort': 0, 'mixedPort': 32109, 'elevated': false,
+    }, size: const Size(390, 844));
+    final chip = tester.widget<FilterChip>(find.widgetWithText(FilterChip, '允许局域网'));
+    expect(chip.selected, isTrue);
+    expect(chip.onSelected, isNull);
+    await tap(tester, find.text('高级与系统设置'));
+    expect(find.text('0.0.0.0:32109 · 断开后可修改'), findsOneWidget);
+    expect(find.textContaining('Windows 防火墙'), findsNothing);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   for (final size in [const Size(360, 640), const Size(1280, 800)]) {
     testWidgets('quick controls save changes at ${size.width}px',
         (tester) async {
@@ -188,8 +355,9 @@ void main() {
             ],
           },
           size: size);
-      expect(find.text('SOCKS5 代理端口'), findsNothing);
+      expect(find.text('代理端口（HTTP / SOCKS5）'), findsNothing);
       for (final (label, field) in [
+        ('允许局域网', 'allowLan'),
         ('国内加速', 'domesticWeb'),
         ('WebRTC 防泄露', 'webRTCProtection'),
         ('DNS 防泄露', 'dnsProtection'),
@@ -219,15 +387,20 @@ void main() {
       expect(find.text('软件分组 (0/1)'), findsOneWidget);
 
       await tap(tester, find.text('高级与系统设置'));
-      expect(find.byType(FilterChip), findsNWidgets(3));
+      expect(find.byType(FilterChip), findsNWidgets(4));
+      expect(find.text('代理端口（HTTP / SOCKS5）'), findsOneWidget);
+      expect(find.text('自动分配（允许局域网 · 建议固定端口方便热点设备连接）'), findsOneWidget);
       if (Platform.isWindows) {
-        expect(find.text('SOCKS5 代理端口'), findsOneWidget);
         await tap(tester, find.text('系统代理'));
         expect(service.patches.last, {'connectionMode': 'system-proxy'});
-        expect(find.byType(FilterChip), findsNothing);
+        final lanChip = find.widgetWithText(FilterChip, '允许局域网');
+        expect(tester.widget<FilterChip>(lanChip).selected, isTrue);
+        await tap(tester, lanChip);
+        expect(service.patches.last, {'connectionMode': 'system-proxy', 'allowLan': false});
+        expect(tester.widget<FilterChip>(lanChip).selected, isFalse);
       }
       expect(tester.takeException(), isNull);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('connected quick controls are read-only at ${size.width}px',
         (tester) async {
@@ -251,7 +424,7 @@ void main() {
                 .onSelectionChanged,
             isNull);
       }
-      expect(tester.widgetList<FilterChip>(find.byType(FilterChip)).length, 3);
+      expect(find.byType(FilterChip), findsNWidgets(4));
       for (final chip
           in tester.widgetList<FilterChip>(find.byType(FilterChip))) {
         expect(chip.onSelected, isNull);
@@ -265,7 +438,7 @@ void main() {
             isNull);
       }
       expect(tester.takeException(), isNull);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   }
 
   for (final (state, expected) in <(Map<String, dynamic>, String)>[

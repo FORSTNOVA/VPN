@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/main.dart';
@@ -17,7 +15,7 @@ void main() {
     await tester.ensureVisible(section);
     await tester.tap(section);
     await tester.pumpAndSettle();
-    final row = find.text('SOCKS5 代理端口');
+    final row = find.text('代理端口（HTTP / SOCKS5）');
     await tester.ensureVisible(row);
     await tester.tap(row);
     await tester.pumpAndSettle();
@@ -29,7 +27,7 @@ void main() {
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(dialog, findsNothing);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.windows), skip: !Platform.isWindows);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
   testWidgets('phone keeps route actions in a dismissible sheet', (tester) async {
     tester.view.physicalSize=const Size(360,640);
     tester.view.devicePixelRatio=1;

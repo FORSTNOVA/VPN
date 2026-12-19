@@ -102,19 +102,15 @@ pub(super) async fn run(
         let pool = router.fake_ip_pool.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "TUN DNS requires FakeIpPool")
         })?;
-        while let Ok(Some(query)) =
-            tokio::time::timeout(Duration::from_secs(30), incoming.recv()).await
-        {
-            if query.len() < 12 || query[2] & 0x80 != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid DNS query header",
-                ));
-            }
-            let answer = dns_server::answer(&query, pool, &router.rules, upstream).await;
-            reply(flow, &answer, &tx).await?;
+        let query = incoming.recv().await.expect("dispatcher enqueues the DNS query");
+        if query.len() < 12 || query[2] & 0x80 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid DNS query header",
+            ));
         }
-        return Ok(());
+        let answer = dns_server::answer(&query, pool, &router.rules, upstream).await;
+        return reply(flow, &answer, &tx).await;
     }
     let (action, target) = router
         .route(flow.src, &TargetAddr::Ip(flow.dst), None, None, true)

@@ -137,6 +137,14 @@ pub(crate) fn explicit_path(
     nodes: Vec<Value>,
     sessions: &HashMap<String, String>,
 ) -> io::Result<std::sync::Arc<dyn OutboundDialer>> {
+    let (router, name) = explicit_router(nodes, sessions)?;
+    Ok(router.outbounds[&name].clone())
+}
+
+pub(crate) fn explicit_router(
+    nodes: Vec<Value>,
+    sessions: &HashMap<String, String>,
+) -> io::Result<(std::sync::Arc<crate::router::Router>, String)> {
     let mut path = Vec::new();
     let mut previous = None;
     for mut proxy in nodes {
@@ -155,9 +163,8 @@ pub(crate) fn explicit_path(
     let config = json!({"proxies":path,"rules":[],"proxy-groups":[],"mixed-port":0});
     let router = build_router_from_clash_yaml(&config.to_string(), None)?.router;
     let name = previous.ok_or_else(|| io::Error::other("代理路径为空"))?;
-    router
-        .outbounds
-        .get(&name)
-        .cloned()
-        .ok_or_else(|| io::Error::other(format!("无法构建到 {name} 的代理路径")))
+    if !router.outbounds.contains_key(&name) {
+        return Err(io::Error::other(format!("无法构建到 {name} 的代理路径")));
+    }
+    Ok((router, name))
 }

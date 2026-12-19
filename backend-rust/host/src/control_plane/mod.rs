@@ -147,15 +147,16 @@ impl ControlPlane {
 
         let state_ref = Arc::downgrade(&cp.state);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut interval = std::time::Duration::from_secs(5);
             loop {
-                tick.tick().await;
+                tokio::time::sleep(interval).await;
                 let Some(shared) = state_ref.upgrade() else {
                     break;
                 };
                 let mut st = shared.lock().await;
-                if st.connected {
+                interval = st.persisted.adaptive.energy.history_interval();
+                // The visible client already samples on demand. Do not duplicate its writes.
+                if st.connected && st.traffic.due(interval) {
                     if let Err(e) = traffic::refresh(&mut st) {
                         st.traffic_snapshot = json!({"available":false,"reason":e});
                     }
@@ -254,7 +255,7 @@ impl ControlPlane {
     pub async fn shutdown(&self) {
         {
             let mut st = self.state.lock().await;
-            if let Err(e) = tunnel::stop_tun(&mut st) {
+            if let Err(e) = tunnel::stop_tun(&mut st).await {
                 eprintln!("shutdown: {e}");
             }
             let _ = st.save();
@@ -271,7 +272,7 @@ impl ControlPlane {
         info_json: &str,
     ) -> Result<(), String> {
         let mut st = self.state.lock().await;
-        tunnel::apply_tunnel_report(&mut st, authorized, fd, info_json)
+        tunnel::apply_tunnel_report(&mut st, authorized, fd, info_json).await
     }
 
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -294,22 +295,70 @@ impl ControlPlane {
         };
 
         match (method, path.as_str()) {
+            (Method::GET, "/api/state/watch") => {
+                let rev = query_param(&query, "since")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_default();
+                let rev = smartvpn_engine::adaptive::wait_for_change(rev).await;
+                json_resp(StatusCode::OK, json!({"revision":rev}))
+            }
             (Method::GET, "/api/state") => {
                 let st = self.state.lock().await;
-                json_resp(StatusCode::OK, st.state_json())
+                let mut report = st.state_json();
+                report["adaptive"] = json!(st.persisted.adaptive);
+                if let Some(router) = st
+                    .tun_handle
+                    .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
+                {
+                    report["routing"] = router.adaptive.report();
+                    report["dnsStats"] = router.dns_report();
+                    if let Some(path) = report["routing"]["active"]
+                        .as_array()
+                        .filter(|v| !v.is_empty())
+                    {
+                        report["activeNode"] = json!(path
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" → "));
+                    }
+                }
+                json_resp(StatusCode::OK, report)
+            }
+            (Method::PUT, "/api/adaptive") => {
+                let policy = match serde_json::from_slice(&body)
+                    .map_err(std::io::Error::from)
+                    .and_then(smartvpn_engine::adaptive::Policy::parse)
+                {
+                    Ok(p) => p,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let mut st = self.state.lock().await;
+                let previous = st.persisted.clone();
+                st.persisted.adaptive = policy;
+                if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+                    return text_resp(StatusCode::CONFLICT, &e);
+                }
+                json_resp(StatusCode::OK, json!(policy))
+            }
+            (Method::POST, "/api/network/changed") => {
+                if let Ok(router) = self.active_router().await {
+                    router.network_changed();
+                }
+                json_resp(StatusCode::OK, json!({"ok":true}))
             }
             (Method::PUT, "/api/settings") => self.handle_update_settings(&body).await,
             (Method::POST, "/api/connect") => self.handle_connect().await,
             (Method::POST, "/api/disconnect") => {
                 let mut st = self.state.lock().await;
-                if let Err(e) = tunnel::stop_tun(&mut st) {
+                if let Err(e) = tunnel::stop_tun(&mut st).await {
                     return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 json_resp(StatusCode::OK, json!({"ok": true}))
             }
             (Method::POST, "/api/shutdown") => {
                 let mut st = self.state.lock().await;
-                if let Err(e) = tunnel::stop_tun(&mut st) {
+                if let Err(e) = tunnel::stop_tun(&mut st).await {
                     return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
                 let _ = st.save();
@@ -545,10 +594,18 @@ impl ControlPlane {
             (Method::POST, "/api/path-checks/recovery/cancel") => {
                 json_resp(StatusCode::OK, json!({"ok": true}))
             }
-            (Method::GET, "/api/traffic") => json_resp(
-                StatusCode::OK,
-                self.state.lock().await.traffic_snapshot.clone(),
-            ),
+            (Method::GET, "/api/traffic") => {
+                let mut st = self.state.lock().await;
+                if st.connected
+                    && (st.traffic_snapshot["available"] != true
+                        || st.traffic.due(std::time::Duration::from_millis(750)))
+                {
+                    if let Err(e) = traffic::refresh(&mut st) {
+                        st.traffic_snapshot = json!({"available":false,"reason":e});
+                    }
+                }
+                json_resp(StatusCode::OK, st.traffic_snapshot.clone())
+            }
             (Method::GET, "/api/traffic/history") => {
                 match self.state.lock().await.traffic.history(&query) {
                     Ok(report) => json_resp(StatusCode::OK, report),
@@ -605,6 +662,23 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
+        let mut allow_lan = st.persisted.allow_lan;
+        if let Some(value) = obj.get("allowLan") {
+            let Some(enabled) = value.as_bool() else {
+                return text_resp(StatusCode::BAD_REQUEST, "allowLan must be boolean");
+            };
+            allow_lan = enabled;
+        }
+        let mut socks_port = st.persisted.socks_port;
+        if let Some(value) = obj.get("socksPort") {
+            let Some(port @ (0 | 1024..=65535)) = value.as_u64() else {
+                return text_resp(StatusCode::BAD_REQUEST, "socksPort must be 0 or an integer from 1024 to 65535");
+            };
+            socks_port = port as u16;
+        }
+        if st.connected && (allow_lan != st.persisted.allow_lan || socks_port != st.persisted.socks_port) {
+            return text_resp(StatusCode::CONFLICT, "disconnect before changing tunnel settings");
+        }
         let site_routes = if let Some(value) = obj.get("siteRoutes") {
             if st.connected {
                 return text_resp(StatusCode::CONFLICT, "请断开连接后修改网址规则");
@@ -659,9 +733,8 @@ impl ControlPlane {
         if let Some(v) = obj.get("strictPrivacy").and_then(|v| v.as_bool()) {
             st.persisted.strict_privacy = v;
         }
-        if let Some(v) = obj.get("socksPort").and_then(|v| v.as_u64()) {
-            st.persisted.socks_port = v as u16;
-        }
+        st.persisted.allow_lan = allow_lan;
+        st.persisted.socks_port = socks_port;
         if let Err(e) = st.save() {
             return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}\n"));
         }
@@ -670,7 +743,7 @@ impl ControlPlane {
 
     async fn handle_connect(&self) -> Response<Full<Bytes>> {
         let mut st = self.state.lock().await;
-        if let Err(e) = tunnel::start_tun(&mut st) {
+        if let Err(e) = tunnel::start_tun(&mut st).await {
             return text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n"));
         }
         json_resp(StatusCode::OK, json!({"ok": true, "connected": true}))
@@ -796,10 +869,30 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "missing name\n");
         };
         let mut st = self.state.lock().await;
-        st.persisted.selected_node = name.to_owned();
-        st.persisted.active_chain_id.clear();
+        use smartvpn_engine::adaptive::Mode;
+        let previous = st.persisted.clone();
+        let known = st
+            .all_proxy_values()
+            .iter()
+            .any(|node| node["name"] == name);
+        if !known && matches!(name, "SmartVPNAuto" | "SmartVPNFallback") {
+            st.persisted.adaptive.mode = if name == "SmartVPNAuto" {
+                Mode::Auto
+            } else {
+                Mode::Fallback
+            };
+        } else {
+            if !known {
+                return text_resp(StatusCode::BAD_REQUEST, "未找到节点");
+            }
+            st.persisted.selected_node = name.to_owned();
+            st.persisted.active_chain_id.clear();
+            st.persisted.adaptive.mode = Mode::Manual;
+        }
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+            return text_resp(StatusCode::CONFLICT, &e);
+        }
         st.push_event("switch", "切换节点", name, true);
-        let _ = st.save();
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -811,7 +904,7 @@ impl ControlPlane {
             let st = self.state.lock().await;
             let nodes = st.all_proxy_values();
             let prior = match request.existing(&nodes) {
-                Ok(Some(_)) if st.connected && !request.via_current() => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
+                Ok(Some(_)) if st.connected && !request.via_current() && !matches!(request, smartvpn_engine::warp::Request::Choose { .. }) => return text_resp(StatusCode::CONFLICT,"请断开连接后重新优选 WARP 入口"),
                 Ok(v) => v.cloned(), Err(e) => return text_resp(StatusCode::BAD_REQUEST,&e.to_string()),
             };
             let underlay = if request.via_current() {
@@ -819,13 +912,18 @@ impl ControlPlane {
                 let router = match smartvpn_engine::ffi::tun_router(handle) {
                     Ok(v) => v, Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
                 };
-                match router.warp_underlay("SmartVPN", prior.as_ref()) {
-                    Ok(out) => Some(out), Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
+                match router
+                    .adaptive
+                    .warp_path(prior.as_ref())
+                    .unwrap_or_else(|| router.warp_underlay("SmartVPN", prior.as_ref()))
+                {
+                    Ok(out) => Some(out),
+                    Err(e) => return text_resp(StatusCode::CONFLICT, &e.to_string()),
                 }
             } else { None };
             (prior, underlay)
         };
-        match smartvpn_engine::warp::provision(prior, underlay, |old, node| async move {
+        match smartvpn_engine::warp::provision(request, prior, underlay, |old, node| async move {
             let mut st = self.state.lock().await;
             Self::save_generated(&mut st, old.as_ref(), &node)
         }).await {
@@ -963,8 +1061,7 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
-        let previous_id = st.persisted.active_chain_id.clone();
-        let previous_chains = st.persisted.chains.clone();
+        let previous = st.persisted.clone();
         if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
             if !id.is_empty() && !st.persisted.chains.iter().any(|c| c.id == id) {
                 return text_resp(StatusCode::BAD_REQUEST, "找不到已保存的代理链");
@@ -995,10 +1092,11 @@ impl ControlPlane {
                 st.persisted.active_chain_id = id;
             }
         }
-        if let Err(e) = st.save() {
-            st.persisted.active_chain_id = previous_id;
-            st.persisted.chains = previous_chains;
-            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存代理链失败：{e}"));
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+            return text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("保存代理链失败：{e}"),
+            );
         }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
@@ -1040,8 +1138,7 @@ impl ControlPlane {
                 return text_resp(StatusCode::BAD_REQUEST, &format!("节点 {node} 不支持连接选项 {mode}"));
             }
         }
-        let previous_id = st.persisted.active_chain_id.clone();
-        let previous_chains = st.persisted.chains.clone();
+        let previous = st.persisted.clone();
         let existing_id = if !original.is_empty() {
             st.persisted
                 .chains
@@ -1073,10 +1170,11 @@ impl ControlPlane {
             sessions,
         });
         st.persisted.active_chain_id = id;
-        if let Err(e) = st.save() {
-            st.persisted.active_chain_id = previous_id;
-            st.persisted.chains = previous_chains;
-            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &format!("保存代理链失败：{e}"));
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+            return text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("保存代理链失败：{e}"),
+            );
         }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
@@ -1094,11 +1192,14 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "chain name required\n");
         }
         let mut st = self.state.lock().await;
+        let previous = st.persisted.clone();
         st.persisted
             .chains
             .retain(|c| c.name != target_name && c.id != target_name);
         sanitize_chain_references(&mut st.persisted);
-        let _ = st.save();
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+            return text_resp(StatusCode::CONFLICT, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1266,8 +1367,12 @@ impl ControlPlane {
             Ok(router) => router,
             Err(error) => return text_resp(StatusCode::CONFLICT, &error),
         };
+        let before = router.adaptive.report();
         match checks::speed(&router, mb).await {
-            Ok(speed) => json_resp(StatusCode::OK, speed),
+            Ok(speed) => {
+                router.adaptive.speed_result(&before, &speed);
+                json_resp(StatusCode::OK, speed)
+            }
             Err(error) => text_resp(StatusCode::BAD_GATEWAY, &error.to_string()),
         }
     }
@@ -1282,7 +1387,10 @@ impl ControlPlane {
             Ok(router) => router,
             Err(e) => return text_resp(StatusCode::CONFLICT, &e),
         };
-        let node = self.state.lock().await.state_json()["activeNode"].clone();
+        let node = match router.adaptive.active_label() {
+            Some(label) => json!(label),
+            None => self.state.lock().await.state_json()["activeNode"].clone(),
+        };
         let egress = match checks::egress(&router).await {
             Ok(std::net::IpAddr::V4(addr)) => json!({"ipv4":addr}),
             Ok(std::net::IpAddr::V6(addr)) => json!({"ipv6":addr}),
@@ -1702,6 +1810,15 @@ impl ControlPlane {
             }
             let mut st = state.lock().await;
             st.verifying = false;
+            if let Some(router) = st
+                .tun_handle
+                .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
+            {
+                if let Err(e) = tunnel::configure_router(&st, &router, true) {
+                    st.push_event("region", "地区候选未更新", &e, false);
+                }
+            }
+            smartvpn_engine::adaptive::changed();
             if let Err(e) = st.save() {
                 st.push_event("region", "无法保存地区验证结果", &e, false);
             }
@@ -1733,8 +1850,9 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
+        let previous = st.persisted.clone();
         st.persisted.health_params = params.clone();
-        if let Err(e) = st.save() {
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
             return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
         }
         json_resp(StatusCode::OK, json!({"ok": true, "params": params}))
@@ -1745,8 +1863,9 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
+        let previous = st.persisted.clone();
         st.persisted.path_checks = cfg;
-        if let Err(e) = st.save() {
+        if let Err(e) = tunnel::commit_routing(&mut st, previous) {
             return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
         }
         json_resp(StatusCode::OK, json!({"ok": true}))
@@ -1765,19 +1884,33 @@ impl ControlPlane {
             st.path_status["running"] = json!(true);
             (
                 st.persisted.path_checks.targets.clone(),
-                st.state_json()["activeNode"].clone(),
+                router
+                    .adaptive
+                    .active_label()
+                    .map(Value::String)
+                    .unwrap_or_else(|| st.state_json()["activeNode"].clone()),
             )
         };
         let mut results = Vec::new();
         let mut failures = Vec::new();
         for target in targets.into_iter().filter(|t| t.enabled) {
             let site = checks::site(&router, &target.label, &target.url).await;
+            if !self
+                .active_router()
+                .await
+                .is_ok_and(|r| Arc::ptr_eq(&router, &r))
+            {
+                self.state.lock().await.path_status["running"] = json!(false);
+                return text_resp(StatusCode::CONFLICT, "连接已变化，取消本次探测");
+            }
             if site["state"] == "error" {
+                router.adaptive.path_failure(&target.url);
                 failures.push(target.label);
             }
             results.push(site);
         }
         let mut st = self.state.lock().await;
+        smartvpn_engine::adaptive::changed();
         st.path_status = json!({"at": chrono::Utc::now().to_rfc3339(), "activeNode":node, "running":false,"results":results,"failures":failures});
         json_resp(
             StatusCode::OK,
@@ -1848,6 +1981,60 @@ fn json_resp(status: StatusCode, val: Value) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use state::NoopBridge;
+
+    #[tokio::test]
+    async fn mixed_proxy_settings_validate_before_mutating_and_persist() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-proxy-settings-{}", rand::random::<u64>()));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge)).await.unwrap();
+        let state = cp.state.lock().await.state_json();
+        assert_eq!(state["allowLan"], false);
+        assert_eq!(state["mixedPort"], 0);
+        for invalid in [json!(1), json!(null), json!("true")] {
+            let body = json!({"allowLan":invalid}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::BAD_REQUEST);
+        }
+        for invalid in [json!(-1), json!(1), json!(1023), json!(65536), json!(1024.5), json!("1080"), Value::Null] {
+            let body = json!({"allowLan":true,"socksPort":invalid}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::BAD_REQUEST);
+            assert!(!cp.state.lock().await.persisted.allow_lan);
+        }
+        for port in [0, 1024, 65535] {
+            let body = json!({"allowLan":true,"socksPort":port}).to_string();
+            assert_eq!(cp.handle_update_settings(body.as_bytes()).await.status(), StatusCode::OK);
+        }
+        cp.state.lock().await.connected = true;
+        for patch in [json!({"allowLan":false}), json!({"socksPort":0})] {
+            let response = cp.handle_update_settings(patch.to_string().as_bytes()).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "disconnect before changing tunnel settings");
+        }
+        assert_eq!(cp.handle_update_settings(br#"{"allowLan":true,"socksPort":65535}"#).await.status(), StatusCode::OK);
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(reloaded.persisted.allow_lan);
+        assert_eq!(reloaded.persisted.socks_port, 65535);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_allow_lan_import_preserves_a_later_opt_out() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-legacy-lan-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), br#"{"allowLan":true}"#).unwrap();
+        std::fs::write(dir.join("rust_host_state.json"), b"{}").unwrap();
+        let mut st = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(st.persisted.allow_lan);
+        st.persisted.allow_lan = false;
+        st.save().unwrap();
+        drop(st);
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(!reloaded.persisted.allow_lan);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_games_migrate_once_from_both_files() {
