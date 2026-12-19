@@ -51,8 +51,6 @@ use tokio::{
     sync::{oneshot, Mutex},
 };
 
-static LAST_PANIC: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-
 fn original_node_share(state: &RuntimeState, name: &str) -> anyhow::Result<subs::OriginalNode> {
     use anyhow::Context;
 
@@ -89,31 +87,6 @@ fn original_node_share(state: &RuntimeState, name: &str) -> anyhow::Result<subs:
     inline_original(&sub.url)
 }
 
-fn install_panic_hook() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let loc = info
-                .location()
-                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-                .unwrap_or_else(|| "unknown".to_owned());
-            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = info.payload().downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unknown panic".to_owned()
-            };
-            let full = format!("{msg} at {loc}");
-            if let Ok(mut g) = LAST_PANIC.get_or_init(|| std::sync::Mutex::new(String::new())).lock() {
-                *g = full;
-            }
-            prev(info);
-        }));
-    });
-}
-
 pub struct ControlPlane {
     pub port: u16,
     pub token: String,
@@ -124,13 +97,17 @@ pub struct ControlPlane {
 
 impl ControlPlane {
     pub async fn start(home: PathBuf, bridge: Arc<dyn PlatformBridge>) -> Result<Arc<Self>, String> {
-        install_panic_hook();
         smartvpn_engine::transport::tls::ensure_crypto_provider();
         let mut token_bytes = [0u8; 24];
         rand::rng().fill_bytes(&mut token_bytes);
         let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
 
-        let state = Arc::new(Mutex::new(RuntimeState::load(&home, bridge)?));
+        let mut loaded = RuntimeState::load(&home, bridge)?;
+        let health = smartvpn_engine::tun::TunnelHealth::persistent(
+            &home, include_str!("../../../../smartvpn-rust/WINDOWS_VERSION").trim(),
+        );
+        loaded.tunnel_health = health.clone();
+        let state = Arc::new(Mutex::new(loaded));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|e| format!("bind loopback failed: {e}"))?;
@@ -213,8 +190,19 @@ impl ControlPlane {
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    _ = health.terminal_failure() => {
+                        let mut st = cp_srv.state.lock().await;
+                        tunnel::reap_failed(&mut st).await;
+                    }
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
+                        let (stream, _) = match accepted {
+                            Ok(conn) => conn,
+                            Err(err) => {
+                                health.note(smartvpn_engine::tun::Incident::ControllerError, err.raw_os_error(), 0);
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                continue;
+                            }
+                        };
                         let cp_conn = Arc::clone(&cp_srv);
                         tokio::spawn(async move {
                             let svc = hyper::service::service_fn(move |req| {
@@ -225,15 +213,16 @@ impl ControlPlane {
                                     match res {
                                         Ok(resp) => Ok::<_, Infallible>(resp),
                                         Err(join_err) => {
-                                            let detail = LAST_PANIC
-                                                .get()
-                                                .and_then(|m| m.lock().ok().map(|s| s.clone()))
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or_else(|| join_err.to_string());
-                                            let msg = format!("control plane handler panic: {detail}");
-                                            eprintln!("{msg}");
+                                            // Never persist a panic payload or use a global "last panic".
+                                            // It can belong to an unrelated flow and contain private data.
+                                            let msg = if join_err.is_panic() {
+                                                "本地控制请求发生异常，请重试"
+                                            } else {
+                                                "本地控制请求已取消"
+                                            };
                                             let mut st = cp_err.state.lock().await;
-                                            st.push_event("error", "handler", &msg, false);
+                                            st.tunnel_health.note(smartvpn_engine::tun::Incident::ControllerError, None, 0);
+                                            st.push_event("error", "handler", msg, false);
                                             let _ = st.save();
                                             Ok(json_resp(
                                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -336,6 +325,7 @@ impl ControlPlane {
             (Method::GET, "/api/state") => {
                 let st = self.state.lock().await;
                 let mut report = st.state_json();
+                report["tunnelHealth"] = st.tunnel_health.report();
                 report["adaptive"] = json!(st.persisted.adaptive);
                 if let Some(router) = st
                     .tun_handle

@@ -1,5 +1,32 @@
 # 更新记录
 
+## v0.5.4-dev.55 · Windows x64 / Android ARM64 预发布版
+
+本次修复持续上传时可能导致整个 VPN 断开的问题。Windows 和 Android 普通版、并行版共用修复后的隧道内核。
+
+### 四项修复
+
+1. **持续上传**。修复接收端变慢时 TCP 接收窗口的计算错误。窗口暂时用尽时按零处理，避免因序列号相减越界导致隧道退出。
+2. **连接隔离**。单个 TCP 或 UDP 任务异常时，只清理对应连接。其他连接和本地控制服务可以继续工作。
+3. **隧道恢复**。遇到隧道读写故障或处理任务异常时，依次等待 1、2、4 秒重试，保留当前路由、固定出口和 DNS 保护设置。收到新数据包后才标记恢复。稳定运行 60 秒后重置重试次数。手动断开会取消重试，连续恢复失败时会提示重新连接。已中断的下载、上传或会话可能需要应用重新发起。
+4. **错误诊断**。区分本地服务不可用、隧道中断和远端拒绝连接。在「诊断与工具 → 连接诊断记录」查看时间、版本、事件类型、重试次数和系统错误码。该记录保存在本机，限制为 64 KiB，不记录目标地址、节点名、订阅链接或凭据。
+
+### 选择安装包
+
+| 当前环境 | 下载 | 安装方法 |
+|---|---|---|
+| Android ARM64，已安装 dev.50 或并行版 | [并行版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-android-arm64-parallel.apk) | 已装并行版可直接升级。可保留 dev.50 并申请 Root 只读迁移 |
+| Android ARM64，新安装或使用 dev.51–54 | [普通版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-android-arm64.apk) | 同签名时可直接升级。不能直接覆盖 dev.50 |
+| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，运行 `smartvpn_windows.exe` |
+
+Android 两版版本码均为 114，沿用 dev.51–54 的调试签名。普通版包名为 `com.smartvpn.client`，并行版为 `com.smartvpn.client.parallel`。两版数据独立，升级时请使用对应的 APK。dev.50 的签名不同，请保留原应用，从并行版的「诊断与工具 → 备份与迁移」进行只读迁移。Windows 便携版未做 Authenticode 签名，请核对 SHA-256。
+
+### 回归验证
+
+- 模拟慢速接收端，核对持续上传内容。注入单条 TCP 连接异常，验证并发 UDP 连接继续收发，并覆盖隧道恢复、超限停止与手动取消。
+- Windows 在隔离目录验证 dev.51、dev.54 的原地升级，核对主链、备用、固定出口、策略和历史记录。
+- Android 在 x86_64 模拟器验证两版升级、配置保留、VPN 连接与手动断开。发布的 ARM64 安装包另行核验架构、包名、版本和签名。
+
 ## v0.5.4-dev.54 · Windows x64 / Android ARM64 预发布版
 
 ### 选择安装包

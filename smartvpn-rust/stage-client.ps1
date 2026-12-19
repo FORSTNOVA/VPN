@@ -6,6 +6,10 @@ function Copy-Tree($source,$dest,[string[]]$exclude=@()) {
 function Set-DirectClient([string]$projectDir) {
     $file = Join-Path $projectDir 'lib/main.dart'
     $source = [IO.File]::ReadAllText($file)
+    # Recent clients configure DIRECT in the shared Dart source.
+    if ([regex]::IsMatch($source, "final client = HttpClient\(\)\s*\.\.connectionTimeout\s*=\s*const Duration\(seconds: 5\)\s*\.\.findProxy\s*=\s*\(_\)\s*=>\s*'DIRECT';")) {
+        return
+    }
     $pattern = 'final client = HttpClient()..connectionTimeout'
     if ([regex]::Matches($source, [regex]::Escape($pattern)).Count -ne 1) {
         throw "Expected one Flutter loopback HTTP client in staged main.dart"

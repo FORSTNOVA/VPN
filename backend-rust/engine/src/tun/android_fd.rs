@@ -33,6 +33,10 @@ pub fn open_tun_fd(tun_fd: i32) -> io::Result<AndroidTun> {
     Ok(AndroidTun(unsafe { AsyncFd::register(file) }?))
 }
 impl TunDevice for AndroidTun {
+    fn restart_io(&mut self) -> io::Result<()> {
+        *self = open_tun_fd(self.0.get_ref().as_raw_fd())?;
+        Ok(())
+    }
     fn recv_packet(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(async {
             let mut packet = vec![0; 65535];

@@ -29,6 +29,10 @@ extension _ChecksPage on _HomePageState {
   }
 
   Widget _checksPage() => _PageBody(children: [
+        if (_tunnelHealth.isNotEmpty) ...[
+          TunnelHealthCard(report: _tunnelHealth),
+          const SizedBox(height: 12),
+        ],
         _Panel(
           child: ListTile(
             contentPadding: EdgeInsets.zero,

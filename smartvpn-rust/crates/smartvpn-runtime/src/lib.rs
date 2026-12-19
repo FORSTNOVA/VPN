@@ -76,6 +76,8 @@ mod adaptive;
 
 pub trait TunnelDataPlane: Send {
     #[cfg(feature = "smartvpn-engine")]
+    fn tunnel_health(&self) -> Option<&smartvpn_engine_core::tun::TunnelHealth> { None }
+    #[cfg(feature = "smartvpn-engine")]
     fn adaptive_router(
         &self,
     ) -> Option<(
@@ -301,56 +303,70 @@ impl Runtime {
             loop {
                 if maintenance.elapsed() >= Duration::from_secs(1) {
                     maintenance = std::time::Instant::now();
-                    let now = chrono::Utc::now();
-                    let hours = store.pref("mergeHours")?.as_i64().unwrap();
-                    if refresh.as_ref().is_some_and(|job| job.is_finished()) {
-                        if let Err(error) = refresh
-                            .take()
-                            .unwrap()
-                            .join()
-                            .map_err(|_| anyhow!("subscription refresh worker panicked"))?
-                        {
-                            eprintln!(
-                                "scheduled merge failed: {}",
-                                http::redact(&error.to_string())
-                            );
-                        }
-                    }
-                    if refresh.is_none()
-                        && last_attempt.is_none_or(|t: std::time::Instant| {
-                            t.elapsed() >= Duration::from_secs(60)
-                        })
-                        && subscriptions::due(
-                            hours,
-                            store.pref("mergeAt")?.as_i64().unwrap(),
-                            now.timestamp(),
-                        )
-                    {
-                        last_attempt = Some(std::time::Instant::now());
-                        let status = plane.lock().unwrap().status()?;
-                        refresh = Some(subscriptions::start_refresh(store.dir.clone(), status.connected.then_some(status.mixed_port)));
-                    }
-                    if store.scan.is_some() {
-                        store.finish_scan(&*plane.lock().unwrap())?;
-                    }
-                    let paths = store.pref("paths")?;
-                    if paths["enabled"] == true && store.scan.is_none() {
-                        let mut kernel = plane.lock().unwrap();
-                        let status = kernel.status()?;
-                        let last = store.pref("pathStatus")?;
-                        let last_at = last["at"]
-                            .as_str()
-                            .map(chrono::DateTime::parse_from_rfc3339)
-                            .transpose()?;
-                        if status.connected
-                            && last_at.is_none_or(|t| {
-                                now.timestamp() - t.timestamp()
-                                    >= paths["intervalSec"].as_i64().unwrap()
-                            })
-                        {
-                            if let Err(e) = store.run_paths(kernel.controller()?, status.mixed_port)
+                    // Background housekeeping must not own the lifetime of the
+                    // loopback API. A failed status/read is retried next tick.
+                    let result = (|| -> Result<()> {
+                        let now = chrono::Utc::now();
+                        let hours = store.pref("mergeHours")?.as_i64().context("invalid mergeHours")?;
+                        if refresh.as_ref().is_some_and(|job| job.is_finished()) {
+                            if let Err(error) = refresh
+                                .take()
+                                .unwrap()
+                                .join()
+                                .map_err(|_| anyhow!("subscription refresh worker panicked"))?
                             {
-                                store.set_pref("pathStatus",&json!({"at":now.to_rfc3339(),"note":http::redact(&e.to_string()),"failures":["monitor"]}))?;
+                                eprintln!(
+                                    "scheduled merge failed: {}",
+                                    http::redact(&error.to_string())
+                                );
+                            }
+                        }
+                        if refresh.is_none()
+                            && last_attempt.is_none_or(|t: std::time::Instant| {
+                                t.elapsed() >= Duration::from_secs(60)
+                            })
+                            && subscriptions::due(
+                                hours,
+                                store.pref("mergeAt")?.as_i64().context("invalid mergeAt")?,
+                                now.timestamp(),
+                            )
+                        {
+                            last_attempt = Some(std::time::Instant::now());
+                            let status = plane.lock().unwrap().status()?;
+                            refresh = Some(subscriptions::start_refresh(store.dir.clone(), status.connected.then_some(status.mixed_port)));
+                        }
+                        if store.scan.is_some() {
+                            store.finish_scan(&*plane.lock().unwrap())?;
+                        }
+                        let paths = store.pref("paths")?;
+                        if paths["enabled"] == true && store.scan.is_none() {
+                            let mut kernel = plane.lock().unwrap();
+                            let status = kernel.status()?;
+                            let last = store.pref("pathStatus")?;
+                            let last_at = last["at"]
+                                .as_str()
+                                .map(chrono::DateTime::parse_from_rfc3339)
+                                .transpose()?;
+                            let interval = paths["intervalSec"].as_i64().context("invalid path interval")?;
+                            if status.connected
+                                && last_at.is_none_or(|t| {
+                                    now.timestamp() - t.timestamp()
+                                        >= interval
+                                })
+                            {
+                                if let Err(e) = store.run_paths(kernel.controller()?, status.mixed_port)
+                                {
+                                    store.set_pref("pathStatus",&json!({"at":now.to_rfc3339(),"note":http::redact(&e.to_string()),"failures":["monitor"]}))?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        #[cfg(feature = "smartvpn-engine")]
+                        if let Ok(active) = plane.lock() {
+                            if let Some(health) = active.tunnel_health() {
+                                health.note(smartvpn_engine_core::tun::Incident::MaintenanceError, None, 0);
                             }
                         }
                     }
@@ -1325,6 +1341,9 @@ fn route<P: TunnelDataPlane>(
             state["health"] = json!({"params":store.pref("health")?});
             #[cfg(feature = "smartvpn-engine")]
             {
+                if let Some(health) = plane.tunnel_health() {
+                    state["tunnelHealth"] = health.report();
+                }
                 state["adaptive"] = store.pref("adaptive")?;
                 if let Some((r, _)) = plane.adaptive_router() {
                     state["routing"] = r.adaptive.report();
@@ -1920,6 +1939,61 @@ impl TunnelDataPlane for TestPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "smartvpn-engine")]
+    #[test]
+    fn stopped_engine_during_scheduled_refresh_keeps_loopback_reachable() -> Result<()> {
+        use smartvpn_engine_core::tun::TunnelHealth;
+
+        struct FlakyStatus {
+            health: TunnelHealth,
+            failed: bool,
+        }
+
+        impl TunnelDataPlane for FlakyStatus {
+            fn tunnel_health(&self) -> Option<&TunnelHealth> {
+                Some(&self.health)
+            }
+            fn status(&mut self) -> Result<PlaneStatus> {
+                if !self.failed {
+                    self.failed = true;
+                    anyhow::bail!("native engine stopped")
+                }
+                Ok(PlaneStatus::default())
+            }
+            fn connect(&mut self, _: &[u8], _: &[Value]) -> Result<()> {
+                unreachable!()
+            }
+            fn disconnect(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn controller(&self) -> Result<&Controller> {
+                anyhow::bail!("disconnected")
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path())?;
+        store.set_pref("mergeHours", &json!(24))?;
+        store.set_pref("mergeAt", &json!(0))?;
+        let health = TunnelHealth::default();
+        let plane = Arc::new(Mutex::new(FlakyStatus { health: health.clone(), failed: false }));
+        let runtime = Runtime::with_store(plane, store)?;
+        let started = std::time::Instant::now();
+        while health.report()["events"][0]["code"] != "maintenance_error" {
+            assert!(started.elapsed() < Duration::from_secs(6));
+            assert!(!runtime.is_finished());
+            thread::sleep(Duration::from_millis(25));
+        }
+        let state: Value = http::agent()
+            .get(&format!("http://{}/api/state", runtime.bootstrap.address))
+            .set("Authorization", &format!("Bearer {}", runtime.bootstrap.token))
+            .call()?.into_json()?;
+        assert_eq!(state["connected"], false);
+        assert_eq!(state["tunnelHealth"]["events"][0]["code"], "maintenance_error");
+        runtime.stop()
+    }
+
 
     #[cfg(windows)]
     mod live_outbound {
