@@ -8,7 +8,9 @@ use tokio::sync::mpsc;
 
 #[cfg(unix)]
 pub mod android_fd;
+mod health;
 mod stack;
+pub use health::{Incident, TunnelHealth};
 mod udp;
 #[cfg(windows)]
 pub mod wintun_win;
@@ -16,6 +18,8 @@ pub use stack::{FlowHandler, TunStack, UdpReplies};
 
 /// Receive must be cancellation safe. Each operation transfers one raw IP packet.
 pub trait TunDevice: Send + Sync {
+    /// Refresh the I/O session without replacing the platform's VPN interface.
+    fn restart_io(&mut self) -> io::Result<()> { Ok(()) }
     fn recv_packet(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>>;
     fn send_packet<'a>(&'a self, pkt: &'a [u8]) -> BoxFuture<'a, io::Result<()>>;
 }

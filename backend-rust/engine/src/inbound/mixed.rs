@@ -31,12 +31,28 @@ impl MixedServer {
         self.listener.local_addr()
     }
     pub async fn serve(self) -> io::Result<()> {
+        self.serve_monitored(crate::tun::TunnelHealth::default()).await
+    }
+
+    pub async fn serve_monitored(self, health: crate::tun::TunnelHealth) -> io::Result<()> {
+        let mut delay = Duration::from_millis(50);
         loop {
-            let (client, src) = self.listener.accept().await?;
+            // A single cancelled TCP accept must not tear down the paired TUN.
+            let (client, src) = match self.listener.accept().await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    health.note(crate::tun::Incident::ListenerError, error.raw_os_error(), 0);
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                    continue;
+                }
+            };
+            delay = Duration::from_millis(50);
             let router = self.router.clone();
+            let health = health.clone();
             tokio::spawn(async move {
                 if let Err(e) = handle(client, src, &router).await {
-                    eprintln!("mixed connection from {src}: {e}");
+                    health.remote_error(&e);
                 }
             });
         }

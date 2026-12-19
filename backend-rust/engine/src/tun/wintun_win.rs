@@ -182,12 +182,32 @@ impl Drop for WintunDevice {
             SetThreadpoolWait(self.read_wait, ptr::null_mut(), ptr::null());
             WaitForThreadpoolWaitCallbacks(self.read_wait, 1);
             CloseThreadpoolWait(self.read_wait);
-            (self.api.end)(self.session);
+            if !self.session.is_null() {
+                (self.api.end)(self.session);
+            }
             (self.api.close)(self.adapter)
         }
     }
 }
 impl TunDevice for WintunDevice {
+    fn restart_io(&mut self) -> io::Result<()> {
+        // No pump is borrowing the device. Retire callbacks before the wait
+        // event and its session, keeping the adapter (routes and DNS) alive.
+        unsafe {
+            SetThreadpoolWait(self.read_wait, ptr::null_mut(), ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.read_wait, 1);
+            self.wait_armed = false;
+            if !self.session.is_null() {
+                (self.api.end)(self.session);
+            }
+            self.session = (self.api.start)(self.adapter, 0x400000);
+            if self.session.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     fn recv_packet(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(async {
             loop {

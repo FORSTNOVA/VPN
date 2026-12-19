@@ -1,9 +1,10 @@
-use super::{udp, IpDevice, TunDevice};
+use super::{udp, Incident, IpDevice, TunDevice, TunnelHealth};
 use crate::{
     dialer::TargetAddr,
     inbound::mixed::sniff,
     router::{RouteResult, Router},
 };
+use futures_util::FutureExt;
 use smoltcp::{
     iface::{Config, Interface, SocketSet},
     phy::ChecksumCapabilities,
@@ -99,11 +100,20 @@ fn decode(packet: Vec<u8>) -> smoltcp::wire::Result<Option<Incoming>> {
 }
 /// Accepts flows after the IP stack has decoded UDP or accepted a TCP stream.
 pub trait FlowHandler: Send + Sync {
-    fn tcp(&self, src: SocketAddr, dst: SocketAddr, stream: DuplexStream)
-        -> crate::dialer::BoxFuture<'_, io::Result<()>>;
+    fn tcp(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        stream: DuplexStream,
+    ) -> crate::dialer::BoxFuture<'_, io::Result<()>>;
     /// DNS gets one request per invocation. Other UDP flows share a receiver across datagrams.
-    fn udp(&self, src: SocketAddr, dst: SocketAddr, packets: mpsc::Receiver<Vec<u8>>,
-        replies: UdpReplies) -> crate::dialer::BoxFuture<'_, io::Result<()>>;
+    fn udp(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: UdpReplies,
+    ) -> crate::dialer::BoxFuture<'_, io::Result<()>>;
 }
 
 pub struct UdpReplies {
@@ -121,65 +131,160 @@ struct RoutedFlows {
     dns_upstream: Option<SocketAddr>,
 }
 impl FlowHandler for RoutedFlows {
-    fn tcp(&self, src: SocketAddr, dst: SocketAddr, stream: DuplexStream)
-        -> crate::dialer::BoxFuture<'_, io::Result<()>> {
-        Box::pin(relay(Flow { src, dst, tcp: true }, &self.router, stream))
+    fn tcp(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        stream: DuplexStream,
+    ) -> crate::dialer::BoxFuture<'_, io::Result<()>> {
+        Box::pin(relay(
+            Flow {
+                src,
+                dst,
+                tcp: true,
+            },
+            &self.router,
+            stream,
+        ))
     }
-    fn udp(&self, _: SocketAddr, _: SocketAddr, packets: mpsc::Receiver<Vec<u8>>,
-        replies: UdpReplies) -> crate::dialer::BoxFuture<'_, io::Result<()>> {
-        Box::pin(udp::run(replies.flow, &self.router, self.dns_upstream, packets, replies.output))
+    fn udp(
+        &self,
+        _: SocketAddr,
+        _: SocketAddr,
+        packets: mpsc::Receiver<Vec<u8>>,
+        replies: UdpReplies,
+    ) -> crate::dialer::BoxFuture<'_, io::Result<()>> {
+        Box::pin(udp::run(
+            replies.flow,
+            &self.router,
+            self.dns_upstream,
+            packets,
+            replies.output,
+        ))
     }
 }
 
 pub struct TunStack {
     handler: Arc<dyn FlowHandler>,
+    health: TunnelHealth,
 }
 impl TunStack {
     pub fn new(router: Arc<Router>, dns_upstream: Option<SocketAddr>) -> Self {
-        Self::with_handler(Arc::new(RoutedFlows { router, dns_upstream }))
+        Self::with_handler(Arc::new(RoutedFlows {
+            router,
+            dns_upstream,
+        }))
     }
     pub fn with_handler(handler: Arc<dyn FlowHandler>) -> Self {
-        Self { handler }
+        Self {
+            handler,
+            health: TunnelHealth::default(),
+        }
     }
+
+    pub fn with_health(mut self, health: TunnelHealth) -> Self {
+        self.health = health;
+        self
+    }
+
+    /// Keep the device, DNS guards, router and active exit outside the failed
+    /// packet pump. Dropping this future cancels both the pump and any backoff.
+    pub async fn run_supervised(self, mut device: impl TunDevice) -> io::Result<()> {
+        self.supervise(&mut device, Duration::from_secs(1)).await
+    }
+
+    async fn supervise(&self, device: &mut impl TunDevice, unit: Duration) -> io::Result<()> {
+        self.health.note(Incident::TunnelStarted, None, 0);
+        let mut attempt = 0u8;
+        loop {
+            let started = Instant::now();
+            let pump = async {
+                // The first retry is non-destructive. Only refresh the owned
+                // session on repeated failure. Never re-use an external fd.
+                if attempt >= 2 {
+                    device.restart_io()?;
+                }
+                self.drive(device, attempt).await
+            };
+            let (kind, error) = match std::panic::AssertUnwindSafe(pump).catch_unwind().await {
+                Ok(Ok(())) => (
+                    Incident::TunnelIo,
+                    io::Error::from(io::ErrorKind::UnexpectedEof),
+                ),
+                Ok(Err(e)) => (Incident::TunnelIo, e),
+                Err(_) => (
+                    Incident::TunnelPanic,
+                    io::Error::other("TUN packet pump panicked"),
+                ),
+            };
+            if started.elapsed() >= Duration::from_secs(60) {
+                attempt = 0;
+            }
+            self.health.note(kind, error.raw_os_error(), attempt);
+            if attempt >= 3 {
+                self.health
+                    .note(Incident::Exhausted, error.raw_os_error(), attempt);
+                return Err(error);
+            }
+            attempt += 1;
+            self.health.note(Incident::Retrying, None, attempt);
+            sleep(unit * (1 << (attempt - 1))).await;
+        }
+    }
+
     /// Dropping the run future drops the device and cancels all flow workers.
     pub async fn run(self, mut device: impl TunDevice) -> io::Result<()> {
+        self.drive(&mut device, 0).await
+    }
+
+    async fn drive(&self, device: &mut impl TunDevice, mut recovering: u8) -> io::Result<()> {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1024);
         let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
-        #[cfg(target_os = "android")]
-        let mut last_error_log = None::<Instant>;
         let mut workers = JoinSet::new();
         let flow_slots = Arc::new(Semaphore::new(FLOW_LIMIT));
         let dns_slots = Arc::new(Semaphore::new(DNS_LIMIT));
         let mut flows = HashMap::<Flow, (mpsc::Sender<Vec<u8>>, tokio::task::Id)>::new();
         loop {
-            drain_dns(&device, &mut dns_rx).await?;
+            drain_dns(device, &mut dns_rx).await?;
             tokio::select! {
                 done = workers.join_next_with_id(), if !workers.is_empty() => {
-                    let (id, (flow, result)) = done.expect("active flow worker").map_err(io::Error::other)?;
+                    let Some(done) = done else { continue };
+                    let (id, (flow, result)) = match done {
+                        Ok(completed) => completed,
+                        Err(error) => {
+                            // A flow can be replaced before its failed worker is reaped.
+                            // Remove only the exact task, never a successor on the same tuple.
+                            flows.retain(|_, (_, id)| *id != error.id());
+                            let kind = if error.is_panic() { Incident::FlowPanic } else { Incident::FlowCancelled };
+                            self.health.note(kind, None, 0);
+                            continue;
+                        }
+                    };
                     if flows.get(&flow).is_some_and(|(_, current)| *current == id) {
                         flows.remove(&flow);
                     }
                     if let Err(err) = result {
-                        #[cfg(target_os = "android")]
-                        if last_error_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                            crate::android_network_log(&format!("TUN {}: {err}", if flow.tcp { "TCP" } else { "UDP" }));
-                            last_error_log = Some(Instant::now());
-                        }
-                        eprintln!("TUN {flow:?}: {err}");
+                        self.health.remote_error(&err);
                     }
                 }
                 Some(packet) = dns_rx.recv() => device.send_packet(&packet).await?,
                 Some(packet) = rx.recv() => {
-                    drain_dns(&device, &mut dns_rx).await?;
+                    drain_dns(device, &mut dns_rx).await?;
                     device.send_packet(&packet).await?;
                     for _ in 0..16 {
                         let Ok(packet) = rx.try_recv() else { break };
-                        drain_dns(&device, &mut dns_rx).await?;
+                        drain_dns(device, &mut dns_rx).await?;
                         device.send_packet(&packet).await?;
                     }
                 }
                 packet = device.recv_packet() => {
-                    let msg = match decode(packet?) {
+                    let packet = packet?;
+                    // Only announce recovery when packet I/O actually works again.
+                    if recovering != 0 {
+                        self.health.note(Incident::Recovered, None, recovering);
+                        recovering = 0;
+                    }
+                    let msg = match decode(packet) {
                         Ok(Some(msg)) => msg,
                         Ok(None) => continue, // Not a TCP or UDP packet.
                         Err(err) => {
@@ -190,9 +295,7 @@ impl TunStack {
                     let flow = msg.flow;
                     if let Some((sender, _)) = flows.get(&flow).filter(|(s, _)| !s.is_closed()) {
                         // Congestion on one flow must not stall unrelated flows.
-                        if let Err(err) = sender.try_send(msg.data) {
-                            eprintln!("TUN {flow:?}: {err}");
-                        }
+                        let _ = sender.try_send(msg.data);
                         continue;
                     }
                     if !msg.opens {
@@ -201,7 +304,6 @@ impl TunStack {
                     let dns = !flow.tcp && flow.dst.port() == 53;
                     let (slots, output) = if dns { (&dns_slots, &dns_tx) } else { (&flow_slots, &tx) };
                     let Ok(permit) = slots.clone().try_acquire_owned() else {
-                        eprintln!("TUN flow limit reached for {flow:?}");
                         continue;
                     };
                     let (sender, input) = mpsc::channel(if dns { 1 } else { 512 });
@@ -839,10 +941,16 @@ mod tests {
                 }
                 assert_eq!(msg.data, b"data");
                 ordinary_before_dns += 1;
-                assert!(ordinary_before_dns <= 2, "queued ordinary reply overtook DNS");
+                assert!(
+                    ordinary_before_dns <= 2,
+                    "queued ordinary reply overtook DNS"
+                );
             }
             let next = decode(peer.recv_packet().await.unwrap()).unwrap().unwrap();
-            assert_eq!((next.flow.src.port(), next.data.as_slice()), (443, &b"data"[..]));
+            assert_eq!(
+                (next.flow.src.port(), next.data.as_slice()),
+                (443, &b"data"[..])
+            );
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
@@ -852,5 +960,173 @@ mod tests {
         })
         .await
         .expect("DNS reply stalled behind ordinary traffic");
+    }
+
+    struct TestEcho;
+
+    impl FlowHandler for TestEcho {
+        fn tcp(
+            &self,
+            _: SocketAddr,
+            _: SocketAddr,
+            _: DuplexStream,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            Box::pin(async { panic!("simulated per-connection panic") })
+        }
+
+        fn udp(
+            &self,
+            _: SocketAddr,
+            _: SocketAddr,
+            mut packets: mpsc::Receiver<Vec<u8>>,
+            replies: UdpReplies,
+        ) -> BoxFuture<'_, io::Result<()>> {
+            Box::pin(async move {
+                let mut seq = 0;
+                while let Some(mut packet) = packets.recv().await {
+                    seq += 1;
+                    packet.push(seq);
+                    replies.send(&packet).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    async fn echo_round(peer: &mut MemoryTun, seq: u8) {
+        let reverse = Flow {
+            src: "198.18.0.2:443".parse().unwrap(),
+            dst: "198.18.0.1:21001".parse().unwrap(),
+            tcp: false,
+        };
+        udp::reply(reverse, b"ok", &peer.tx).await.unwrap();
+        loop {
+            let packet = peer.recv_packet().await.unwrap();
+            let reply = decode(packet).unwrap().unwrap();
+            if reply.flow.tcp {
+                // An already queued FIN/RST can race the UDP echo on the shared TUN.
+                assert_eq!(reply.flow.dst, tcp_test_flow().src);
+                assert!(matches!(
+                    server_segment(&reply.data).control,
+                    TcpControl::Fin | TcpControl::Rst
+                ));
+                continue;
+            }
+            assert_eq!(reply.flow, reverse);
+            assert_eq!(reply.data, [b'o', b'k', seq]);
+            break;
+        }
+    }
+
+    #[tokio::test]
+    async fn panicked_tcp_flow_does_not_tear_down_a_live_udp_flow() {
+        let health = TunnelHealth::default();
+        let stack = TunStack::with_handler(Arc::new(TestEcho)).with_health(health.clone());
+        let (device, mut peer) = MemoryTun::pair(16);
+        let task = tokio::spawn(stack.run(device));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            echo_round(&mut peer, 1).await;
+            for n in 1..=2 {
+                // Reuse the same tuple. An old join must never remove a new connection.
+                let flow = tcp_test_flow();
+                peer.send_packet(&client_segment(flow, None, &[]))
+                    .await
+                    .unwrap();
+                let syn_ack = peer.recv_packet().await.unwrap();
+                let ack = server_segment(&syn_ack).seq_number + 1;
+                peer.send_packet(&client_segment(flow, Some(ack), &[]))
+                    .await
+                    .unwrap();
+                while health.report()["isolatedFlows"] != n {
+                    tokio::task::yield_now().await;
+                }
+                echo_round(&mut peer, n + 1).await;
+                assert!(!task.is_finished());
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(health.report()["firstFault"]["code"], "flow_panic");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    struct Flaky {
+        device: MemoryTun,
+        failures: u8,
+        restarts: usize,
+    }
+    impl TunDevice for Flaky {
+        fn restart_io(&mut self) -> io::Result<()> {
+            self.restarts += 1;
+            Ok(())
+        }
+        fn recv_packet(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
+            if self.failures == 0 {
+                return self.device.recv_packet();
+            }
+            self.failures -= 1;
+            Box::pin(async { Err(io::Error::from_raw_os_error(123)) })
+        }
+        fn send_packet<'a>(&'a self, p: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
+            self.device.send_packet(p)
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_session_and_requires_a_working_packet() {
+        let (device, mut peer) = MemoryTun::pair(8);
+        let mut device = Flaky {
+            device,
+            failures: 2,
+            restarts: 0,
+        };
+        let stack = TunStack::with_handler(Arc::new(TestEcho));
+        let health = stack.health.clone();
+        let test = async {
+            sleep(Duration::from_millis(40)).await;
+            assert_eq!(health.report()["recovering"], true);
+            echo_round(&mut peer, 1).await;
+            let report = health.report();
+            assert_eq!(report["recovering"], false);
+            assert_eq!(report["events"][0]["code"], "recovered");
+            assert_eq!(report["events"][0]["attempt"], 2);
+            assert_eq!(report["firstFault"]["os"], 123);
+        };
+        tokio::select! {
+            result=stack.supervise(&mut device,Duration::from_millis(1))=>panic!("unexpected stop {result:?}"),
+            result=tokio::time::timeout(Duration::from_secs(2),test)=>result.unwrap(),
+        }
+        assert_eq!(device.restarts, 1);
+    }
+
+    #[tokio::test]
+    async fn retry_budget_is_bounded_and_manual_stop_cancels_sleep() {
+        let (device, _peer) = MemoryTun::pair(8);
+        let mut device = Flaky {
+            device,
+            failures: 10,
+            restarts: 0,
+        };
+        let stack = TunStack::with_handler(Arc::new(TestEcho));
+        let health = stack.health.clone();
+        tokio::select! {
+            result=stack.supervise(&mut device,Duration::from_secs(60))=>panic!("stop during retry: {result:?}"),
+            _=async {while health.report()["recovering"]!=true {tokio::task::yield_now().await;}}=>(),
+        }
+        assert_eq!(device.failures, 9);
+        assert_eq!(device.restarts, 0);
+        let err = stack
+            .supervise(&mut device, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(123));
+        assert_eq!(device.failures, 5);
+        assert_eq!(device.restarts, 2);
+        assert!(health.failed());
+        assert_eq!(health.report()["events"][0]["code"], "exhausted");
+        tokio::time::timeout(Duration::from_secs(1), health.terminal_failure())
+            .await
+            .unwrap();
     }
 }

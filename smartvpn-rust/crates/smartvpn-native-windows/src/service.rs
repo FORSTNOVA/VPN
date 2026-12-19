@@ -8,7 +8,7 @@ use smartvpn_engine::{
     inbound::MixedServer,
     process_win::WindowsProcessResolver,
     router::{build_dialer, NodeSpec, Router},
-    tun::{wintun_win::WintunDevice, TunStack},
+    tun::{wintun_win::WintunDevice, Incident, TunStack, TunnelHealth},
 };
 use smartvpn_runtime::{
     config::{probe_config, Connect},
@@ -92,6 +92,7 @@ impl Drop for Kernel {
     }
 }
 struct Windows {
+    health: TunnelHealth,
     dir: PathBuf,
     kernel: Option<Kernel>,
 }
@@ -405,7 +406,25 @@ impl Control {
         desc
     }
 }
+impl Windows {
+    fn reap_stopped(&mut self) {
+        if self.kernel.as_ref().is_some_and(|kernel| kernel.worker.is_finished()) {
+            if !self.health.failed() {
+                self.health.note(Incident::Exhausted, None, 0);
+            }
+            // Release controller, routes and guards exactly once. The outer
+            // authenticated API remains alive for status and manual reconnect.
+            drop(self.kernel.take());
+            // The worker may have reported its last error before it finished.
+            // Wake state watchers again now that the session is disconnected.
+            smartvpn_engine::adaptive::changed();
+        }
+    }
+}
 impl TunnelDataPlane for Windows {
+    fn tunnel_health(&self) -> Option<&TunnelHealth> {
+        Some(&self.health)
+    }
     fn adaptive_router(&self) -> Option<(&Arc<Router>, &tokio::runtime::Handle)> {
         self.kernel.as_ref().map(|k| (&k.state.router, &k.state.rt))
     }
@@ -427,6 +446,7 @@ impl TunnelDataPlane for Windows {
         Ok(smartvpn_engine::warp::LivePath { runtime: kernel.state.rt.clone(), path })
     }
     fn connect(&mut self, body: &[u8], stored: &[Value]) -> Result<()> {
+        self.reap_stopped();
         ensure!(self.kernel.is_none(), "already connected");
         let req: Connect = serde_json::from_slice(body)?;
         let secret = smartvpn_runtime::token()?;
@@ -536,10 +556,16 @@ impl TunnelDataPlane for Windows {
         smartvpn_engine::dialer::set_windows_egress(egress);
         uplink::watch(&rt, &router);
         let traffic_router = router.clone();
-        let worker=rt.spawn(async move{
-        if let Some(dev)=device{tokio::select!{r=listener.serve()=>r,r=TunStack::new(traffic_router,None).run(dev)=>r}}
-        else{listener.serve().await}
-    });
+        let health = self.health.clone();
+        let worker = if let Some(dev) = device {
+            // The listener and TUN have independent lifetimes inside this kernel's
+            // runtime. Dropping the kernel shuts down both, including any retry.
+            rt.spawn(listener.serve_monitored(health.clone()));
+            rt.spawn(TunStack::new(traffic_router, None).with_health(health).run_supervised(dev))
+        } else {
+            health.note(Incident::TunnelStarted, None, 0);
+            rt.spawn(listener.serve_monitored(health))
+        };
         let ctl = Arc::new(Control {
             session_id,
             retired_bytes: Mutex::default(),
@@ -552,6 +578,7 @@ impl TunnelDataPlane for Windows {
         let state = ctl.clone();
         let api = server.clone();
         let bearer = format!("Bearer {secret}");
+        let control_health = self.health.clone();
         let control = thread::spawn(move || -> Result<()> {
             while let Ok(mut req) = api.recv() {
                 let authorized = req
@@ -580,9 +607,11 @@ impl TunnelDataPlane for Windows {
                 } else {
                     (401, json!({"message":"unauthorized"}))
                 };
-                req.respond(
+                if let Err(e) = req.respond(
                     tiny_http::Response::from_string(body.to_string()).with_status_code(status),
-                )?;
+                ) {
+                    control_health.note(Incident::ControllerError, e.raw_os_error(), 0);
+                }
             }
             Ok(())
         });
@@ -600,8 +629,8 @@ impl TunnelDataPlane for Windows {
         Ok(())
     }
     fn status(&mut self) -> Result<PlaneStatus> {
+        self.reap_stopped();
         if let Some(k) = &self.kernel {
-            ensure!(!k.worker.is_finished(), "native engine stopped");
             return Ok(PlaneStatus {
                 connected: true,
                 mixed_port: k.mixed,
@@ -612,7 +641,10 @@ impl TunnelDataPlane for Windows {
         Ok(Default::default())
     }
     fn disconnect(&mut self) -> Result<()> {
-        drop(self.kernel.take());
+        if let Some(kernel) = self.kernel.take() {
+            drop(kernel);
+            self.health.note(Incident::Stopped, None, 0);
+        }
         Ok(())
     }
     fn sample_connections(&self, record: &mut dyn FnMut(&Value) -> Result<()>) -> Result<()> {
@@ -669,8 +701,11 @@ pub fn run() -> Result<()> {
         Some(p) => p.into(),
         None => std::env::current_exe()?.with_file_name("SmartVPN-data"),
     };
+    std::fs::create_dir_all(&dir)?;
+    let health = TunnelHealth::persistent(&dir, smartvpn_runtime::VERSION);
     let runtime = Runtime::start(
         Arc::new(Mutex::new(Windows {
+            health: health.clone(),
             dir: dir.clone(),
             kernel: None,
         })),
@@ -678,7 +713,11 @@ pub fn run() -> Result<()> {
     )?;
     println!("{}", serde_json::to_string(&runtime.bootstrap)?);
     io::stdout().flush()?;
-    runtime.wait()
+    let result = runtime.wait();
+    if result.is_err() {
+        health.note(Incident::ServiceFailed, None, 0);
+    }
+    result
 }
 
 #[cfg(test)]

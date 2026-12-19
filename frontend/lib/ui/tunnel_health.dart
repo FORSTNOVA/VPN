@@ -1,0 +1,103 @@
+part of '../main.dart';
+
+/// Show only the typed fields produced by the local tunnel journal.
+String _incidentLabel(String code) => switch (code) {
+      'service_started' => '本地服务已启动',
+      'service_failed' => '本地服务异常退出',
+      'tunnel_started' => '代理内核已启动',
+      'flow_panic' => '已隔离异常连接',
+      'flow_cancelled' => '已清理取消的连接',
+      'remote_refused' => '远端拒绝连接',
+      'listener_error' => '代理监听异常，正在重试',
+      'controller_error' => '本地控制请求未完成',
+      'maintenance_error' => '后台检查失败，本地服务继续运行',
+      'tunnel_io' => '隧道读写中断',
+      'tunnel_panic' => '隧道处理任务异常',
+      'retrying' => '正在恢复隧道',
+      'recovered' => '隧道已恢复收发',
+      'exhausted' => '隧道恢复失败',
+      'stopped' => '已断开',
+      _ => '连接状态变化',
+    };
+
+/// This journal contains no request destinations, node links or credentials.
+class TunnelHealthCard extends StatelessWidget {
+  const TunnelHealthCard({super.key, required this.report});
+  final Map<String, dynamic> report;
+
+  static String _meta(Map<String, dynamic> event) {
+    final at = event['at'];
+    final stamp = at is int && at >= 0 && at <= 253402300799999
+        ? DateTime.fromMillisecondsSinceEpoch(at).toString().substring(5, 19)
+        : '';
+    final attempt = event['attempt'];
+    final os = event['os'];
+    return [
+      if (stamp.isNotEmpty) stamp,
+      if (attempt is int && attempt > 0) '第 $attempt 次',
+      if (os is int) '系统错误 $os',
+      if (event['version'] is String && (event['version'] as String).isNotEmpty)
+        event['version'] as String,
+    ].join(' · ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final events = (report['events'] as List? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    final first = report['firstFault'];
+    if (first is Map<String, dynamic> &&
+        !events
+            .any((e) => e['at'] == first['at'] && e['code'] == first['code'])) {
+      events.add(first);
+    }
+    final isolated = report['isolatedFlows'] as int? ?? 0;
+    final refused = report['refusedConnections'] as int? ?? 0;
+    return _Panel(
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: const EdgeInsets.only(bottom: 8),
+          leading: const Icon(Icons.monitor_heart_outlined, color: Tokens.cyan),
+          title: const Text('连接诊断记录'),
+          subtitle: Text(report['recovering'] == true
+              ? '正在恢复隧道'
+              : report['failed'] == true
+                  ? '隧道已停止，请重新连接'
+                  : '隔离异常 $isolated 次 · 远端拒绝 $refused 次'),
+          expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (report['writeFailed'] == true)
+              const Text('记录写入失败，目前仅可查看内存中的事件。',
+                  style: TextStyle(color: Tokens.warn)),
+            if (events.isEmpty) const Text('暂无连接记录', style: Tokens.hint),
+            for (final e in events)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_incidentLabel(e['code'] as String? ?? ''),
+                          style: TextStyle(
+                            color: switch (e['code']) {
+                              'service_failed' ||
+                              'exhausted' ||
+                              'tunnel_panic' ||
+                              'tunnel_io' =>
+                                Tokens.bad,
+                              'recovered' || 'tunnel_started' => Tokens.ok,
+                              _ => null,
+                            },
+                          )),
+                      const SizedBox(height: 3),
+                      Text(_meta(e), style: Tokens.hint),
+                    ]),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}

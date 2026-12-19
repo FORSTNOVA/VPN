@@ -25,7 +25,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 serde_json = "1"
 socket2 = "0.6"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+smoltcp = { path = "../vendor/smoltcp", version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 # WARP's WAN-facing stack needs room for multiple gaps in out-of-order TCP data.
 smoltcp-warp = { package = "smoltcp", version = "0.14", default-features = false, features = ["assembler-max-segment-count-32"] }
 aes-gcm = "0.10"

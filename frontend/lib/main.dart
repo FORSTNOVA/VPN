@@ -28,6 +28,7 @@ import 'tokens.dart';
 export 'models.dart';
 
 part 'ui/checks_page.dart';
+part 'ui/tunnel_health.dart';
 part 'ui/adaptive.dart';
 part 'ui/connect_page.dart';
 part 'ui/nodes_page.dart';
@@ -151,7 +152,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String get _energy => _adaptive['energy'] as String? ?? 'balanced';
   List<String> get _livePath =>
       (_routing['active'] as List? ?? const []).whereType<String>().toList();
+  Map<String, dynamic> _tunnelHealth = const {};
+  String? _localFailure;
+  int? _serviceExit;
+  bool get _recovering => _connected && _tunnelHealth['recovering'] == true;
+  String? get _connectionIssue {
+    if (_localFailure != null) return _localFailure;
+    if (_recovering) return '隧道中断，正在恢复。断开可取消重试。';
+    if (_tunnelHealth['failed'] == true) return '隧道已停止，请重新连接。可在工具中查看连接诊断记录。';
+    return null;
+  }
+
+  void _localOffline(int? port, {int? exit, int? code}) {
+    if (!mounted || port != _port || port == null) return;
+    setState(() {
+      _serviceExit ??= exit;
+      _localFailure = _serviceExit != null
+          ? '本地服务已退出（退出码 $_serviceExit）。点击连接可重新启动服务。'
+          : '本地服务无法连接（错误 $code），请检查 SmartVPN 进程。';
+      _connected = false;
+      _proxyEnabled = false;
+      _tunActive = false;
+    });
+    _syncTrafficPoll();
+    _syncPathPoll();
+    unawaited(_pushTrayStatus());
+  }
+
   void _readAdaptive(Map<String, dynamic> state) {
+    _localFailure = null;
+    _serviceExit = null;
+    _tunnelHealth = state['tunnelHealth'] as Map<String, dynamic>? ?? const {};
     _adaptive = state['adaptive'] as Map<String, dynamic>? ?? const {};
     _routing = state['routing'] as Map<String, dynamic>? ?? const {};
     _dnsStats = state['dnsStats'] as Map<String, dynamic>? ?? const {};
@@ -307,7 +338,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// exists to tell apart, and on Android there is no setting to be out of step
   /// — the tunnel is the only thing that can be.
   bool get _protectedNow =>
-      _connectionMode == 'system-proxy' ? _proxyEnabled : _tunActive;
+      _connectionIssue == null &&
+      (_connectionMode == 'system-proxy' ? _proxyEnabled : _tunActive);
 
   @override
   void initState() {
@@ -641,7 +673,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// whether the system granted a tunnel.
   static const MethodChannel _host = MethodChannel('smartvpn/host');
 
-  Future<void> _startService() async {
+  Future<void> _startService({bool resumeStartup = true}) async {
     try {
       if (Platform.isAndroid) {
         await _startAndroidService();
@@ -656,8 +688,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (!await serviceExe.exists()) {
         throw Exception('找不到本地服务：${serviceExe.path}');
       }
-      // The service owns its own lifetime and may be shared with another window,
-      // so this handle is only used to read the bootstrap line.
+      // Observe the child without killing it when the window hides. Only a
+      // confirmed exit allows the connect button to start a replacement.
       final process =
           await Process.start(serviceExe.path, const [], runInShell: false);
       process.stderr.transform(const Utf8Decoder(allowMalformed: true))
@@ -673,7 +705,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           .first
           .timeout(const Duration(seconds: 30));
       await _adoptBootstrap(line);
-      if (widget.startupConnect && !_connected && mounted) {
+      final servicePort = _port;
+      unawaited(process.exitCode.then((code) {
+        if (code != 0) _localOffline(servicePort, exit: code);
+      }));
+      if (resumeStartup && widget.startupConnect && !_connected && mounted) {
         setState(() => _busy = true);
         try {
           await _request('POST', '/api/connect?resume=last');
@@ -771,11 +807,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final response = await request.close();
       final text = await utf8.decoder.bind(response).join();
       if (response.statusCode < 200 || response.statusCode >= 300) {
+        if (RegExp(r'connection refused|os error (10061|111)\b|目标计算机积极拒绝',
+                caseSensitive: false).hasMatch(text)) {
+          throw Exception('远端连接被拒绝，请检查前置、出口或目标服务。');
+        }
         throw Exception(text.trim().isEmpty ? '本地服务请求失败' : text.trim());
       }
       return text.isEmpty
           ? <String, dynamic>{}
           : jsonDecode(text) as Map<String, dynamic>;
+    } on SocketException catch (error) {
+      final code = error.osError?.errorCode;
+      if (code == 10061 || code == 111 || code == 61) {
+        _localOffline(port, code: code);
+        throw Exception('SmartVPN 本地服务拒绝连接（错误 $code）');
+      }
+      throw Exception('SmartVPN 本地服务通信失败${code == null ? '' : '（错误 $code）'}');
     } finally {
       if (identical(client, _watchClient)) _watchClient = null;
       client.close(force: true);
@@ -1125,6 +1172,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await _closeTunnel();
         await _loadState();
       } else {
+        if (_serviceExit != null && Platform.isWindows) {
+          await _startService(resumeStartup: false);
+          if (!mounted || _serviceExit != null || _connected) return;
+        }
         await _saveSettings();
         // The tunnel comes up before the service is asked to connect, because
         // the kernel is handed the tunnel's descriptor as it starts.
@@ -3342,7 +3393,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       ),
       const Divider(height: 1),
-      if (_error != null)
+      if (_connectionIssue case final issue?)
+        Padding(
+          padding: EdgeInsets.fromLTRB(narrow ? 14 : 28, 12, narrow ? 14 : 28, 0),
+          child: _Notice(
+            kind: _recovering ? _NoticeKind.warn : _NoticeKind.bad,
+            text: issue,
+          ),
+        ),
+      if (_error != null && _localFailure == null)
         Padding(
           padding:
               EdgeInsets.fromLTRB(narrow ? 14 : 28, 14, narrow ? 14 : 28, 0),
@@ -3381,6 +3440,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _statusBadge() {
     final (label, color, tint) =
+        _recovering ? ('恢复中', Tokens.warn, Tokens.warnTint) :
+        _connectionIssue != null ? ('已中断', Tokens.bad, Tokens.badTint) :
         switch ((_connected, _blocked, _protectedNow)) {
       (false, _, _) => ('未连接', Tokens.inkMuted, Tokens.idleTint),
       (true, true, _) => ('已阻断', Tokens.bad, Tokens.badTint),

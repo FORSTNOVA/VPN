@@ -56,6 +56,7 @@ Copy-Item -LiteralPath "$repo/.tools/gopath/pkg/mod/github.com/metacubex/sing-tu
 New-Item -ItemType Directory "$stage/LICENSES" | Out-Null
 Copy-Item "$PSScriptRoot/vendor/clash-rs/LICENSE" "$stage/LICENSES/Apache-2.0-clash-rs.txt"
 Copy-Item "$repo/frontend/android/app/src/main/assets/licenses/BSD-3-Clause-BoringTun.txt" "$stage/LICENSES/"
+Copy-Item "$repo/backend-rust/vendor/smoltcp/LICENSE-0BSD.txt" "$stage/LICENSES/0BSD-smoltcp.txt"
 New-Item -ItemType File "$stage/portable.txt" | Out-Null
 [IO.File]::WriteAllLines("$stage/README-rust-pure.txt", @(
     "SmartVPN $version | Windows x64 | smartvpn-engine",

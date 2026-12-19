@@ -98,13 +98,27 @@ pub unsafe fn start_tun_v1(
     protect_cb: Option<crate::dialer::SocketProtectHook>,
     resolve_cb: Option<OwnerCallback>,
 ) -> Result<i64, String> {
+    start_tun_with_health(tun_fd, yaml, protect_cb, resolve_cb, Default::default())
+}
+
+/// Start the managed host's session without changing the standalone C ABI.
+///
+/// # Safety
+/// The same fd and callback requirements as [`start_tun_v1`] apply.
+pub unsafe fn start_tun_with_health(
+    tun_fd: i32,
+    yaml: &str,
+    protect_cb: Option<crate::dialer::SocketProtectHook>,
+    resolve_cb: Option<OwnerCallback>,
+    health: crate::tun::TunnelHealth,
+) -> Result<i64, String> {
     #[cfg(unix)]
     {
-        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb).map_err(|e| e.to_string())
+        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, Some(health)).map_err(|e| e.to_string())
     }
     #[cfg(not(unix))]
     {
-        let _ = (tun_fd, yaml, protect_cb, resolve_cb);
+        let _ = (tun_fd, yaml, protect_cb, resolve_cb, health);
         Err("TUN stack is only supported on Unix".to_owned())
     }
 }
@@ -131,7 +145,7 @@ pub unsafe extern "C" fn smartvpn_engine_tun_start_v1(
         let Ok(yaml) = CStr::from_ptr(yaml).to_str() else {
             return -1;
         };
-        match tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb) {
+        match tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, None) {
             Ok(handle) => handle,
             Err(err) => {
                 eprintln!("TUN start: {err}");
@@ -225,6 +239,7 @@ mod tun_runtime {
         yaml: &str,
         protect: Option<SocketProtectHook>,
         resolve: Option<OwnerCallback>,
+        health: Option<crate::tun::TunnelHealth>,
     ) -> io::Result<i64> {
         let resolver = resolve
             .map(|cb| Arc::new(CallbackProcessResolver::new(cb)) as Arc<dyn ProcessResolver>);
@@ -257,9 +272,17 @@ mod tun_runtime {
                     let device = open_tun_fd(fd)?;
                     set_socket_protect_hook(protect);
                     ready.send(()).map_err(io::Error::other)?;
+                    let stack = TunStack::new(bundle.router, None);
+                    let pump = async move {
+                        match health {
+                            Some(health) => stack.with_health(health).run_supervised(device).await,
+                            None => stack.run(device).await,
+                        }
+                    };
                     tokio::select! {
-                        result = TunStack::new(bundle.router, None).run(device) => result,
+                        biased;
                         result = stopped => result.map_err(io::Error::other),
+                        result = pump => result,
                     }
                 })
             })?;

@@ -69,7 +69,8 @@ extension _ConnectPage on _HomePageState {
     final hasNoNodes = _nodes.isEmpty && _savedSubscriptions.isEmpty;
 
     final route = _PathSurface(
-      stateLabel: protectionStateLabel(
+      stateLabel: _recovering ? '隧道恢复中' :
+          _connectionIssue != null ? '连接已中断' : protectionStateLabel(
         connected: _connected,
         blocked: _blocked,
         mode: _connectionMode,
