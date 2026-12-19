@@ -27,6 +27,75 @@ pub async fn measure(
     Ok((first as i64, unified as i64))
 }
 
+fn latency_row(target: &str, result: Result<(i64, i64), smartvpn_engine::LatencyError>) -> Value {
+    match result {
+        Ok((first, warm)) => json!({"target":target,"delay":first,"warmDelay":warm}),
+        Err(err) => match err.first_ms() {
+            Some(first) => json!({"target":target,"delay":first,"warmDelay":null,
+                "warmError":err.to_string(),"failureStage":err.stage}),
+            None => json!({"target":target,"error":err.to_string(),"failureStage":err.stage}),
+        },
+    }
+}
+
+// Only the single-node diagnostic can retry another HTTPS target. A chain must
+// describe its own measured path, and a successful first request is never lost.
+pub(super) async fn probe_path(
+    router: &smartvpn_engine::router::Router,
+    target: &str,
+    single: bool,
+) -> Value {
+    let alternate = match target {
+        smartvpn_engine::DEFAULT_LATENCY_URL => smartvpn_engine::CDN_LATENCY_URL,
+        // Cloudflare-hosted relays need an independent service even on retry.
+        _ => "https://www.google.com/generate_204",
+    };
+    probe_endpoints(router, target, single.then_some(alternate)).await
+}
+
+async fn probe_endpoints(
+    router: &smartvpn_engine::router::Router,
+    target: &str,
+    alternate: Option<&str>,
+) -> Value {
+    let started = tokio::time::Instant::now();
+    let first_budget = if alternate.is_some() { 6000 } else { 12000 };
+    let first = measure(router, first_budget, target).await;
+    let Some(backup) = alternate else {
+        return latency_row(target, first);
+    };
+    let err = match first {
+        Err(e) if e.first_ms().is_none() && !matches!(e.stage, "准备代理路径" | "校验测速网址") => {
+            e
+        }
+        other => return latency_row(target, other),
+    };
+    // At most 8 s in total, including a single new connection to the second
+    // endpoint. Both requests still use the same named outbound.
+    let remaining = 8000_u64.saturating_sub(started.elapsed().as_millis() as u64);
+    if remaining == 0 {
+        return latency_row(target, Err(err));
+    }
+    let mut row = latency_row(backup, measure(router, remaining.min(3000), backup).await);
+    row["primaryTarget"] = json!(target);
+    row["primaryFailureStage"] = json!(err.stage);
+    row["primaryError"] = json!(err.to_string());
+    row
+}
+
+pub(super) fn record_single(state: &mut super::state::RuntimeState, name: &str, row: &Value) {
+    for (map, field) in [
+        (&mut state.node_first_delays, "delay"),
+        (&mut state.node_delays, "warmDelay"),
+    ] {
+        if let Some(ms) = row[field].as_i64() {
+            map.insert(name.to_owned(), ms);
+        } else {
+            map.remove(name);
+        }
+    }
+}
+
 pub async fn probe_proxy_latency(
     proxy: &Value,
     timeout_ms: u64,
@@ -136,6 +205,127 @@ pub fn infer_region_from_name(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smartvpn_engine::{dialer::DirectDialer, router::Router, rule::RuleSet};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn direct() -> Router {
+        Router::new(
+            RuleSet::from_lines(&["MATCH,SmartVPN"]).unwrap(),
+            [(
+                "SmartVPN".into(),
+                Arc::new(DirectDialer) as Arc<dyn smartvpn_engine::dialer::OutboundDialer>,
+            )]
+            .into(),
+        )
+    }
+
+    async fn fixture(statuses: &'static [u16]) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/generate_204", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for status in statuses {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(socket.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(b"HEAD /generate_204 "));
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn single_uses_a_second_target_only_when_the_first_request_fails() {
+        let (primary, a) = fixture(&[403]).await;
+        let (backup, b) = fixture(&[204, 204]).await;
+        let row = probe_endpoints(&direct(), &primary, Some(&backup)).await;
+        assert_eq!(row["target"], backup);
+        assert_eq!(row["primaryTarget"], primary);
+        assert_eq!(row["primaryFailureStage"], "首次 HTTP 请求");
+        assert!(row["primaryError"].as_str().unwrap().contains("403"));
+        assert!(row["delay"].is_number() && row["warmDelay"].is_number());
+        assert!(row["error"].is_null());
+        a.await.unwrap();
+        b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_keepalive_preserves_first_and_discards_old_warm_value() {
+        use super::super::state::{NoopBridge, RuntimeState};
+        let (primary, a) = fixture(&[204]).await;
+        let row = probe_endpoints(&direct(), &primary, Some("http://127.0.0.1:1/")).await;
+        a.await.unwrap();
+        assert_eq!(row["target"], primary);
+        assert!(row["delay"].is_number() && row["warmDelay"].is_null());
+        assert!(row["warmError"].is_string() && row["error"].is_null());
+        assert_eq!(row["failureStage"], "复用连接请求");
+        assert!(row["primaryTarget"].is_null());
+        let dir = std::env::temp_dir().join(format!("smartvpn-probe-{}", rand::random::<u64>()));
+        {
+            let mut state = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+            state.node_delays.insert("node".to_string(), 123);
+            record_single(&mut state, "node", &row);
+            assert!(!state.node_delays.contains_key("node"));
+            assert_eq!(Some(state.node_first_delays["node"]), row["delay"].as_i64());
+            record_single(&mut state, "node", &json!({"error":"timeout"}));
+            assert!(!state.node_first_delays.contains_key("node"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_failed_targets_never_count_as_success_even_after_tcp_connects() {
+        let (primary, a) = fixture(&[403]).await;
+        let (backup, b) = fixture(&[503]).await;
+        let row = probe_endpoints(&direct(), &primary, Some(&backup)).await;
+        assert_eq!(row["target"], backup);
+        assert!(row["primaryError"].as_str().unwrap().contains("403"));
+        assert!(row["error"].as_str().unwrap().contains("503"));
+        assert!(row["delay"].is_null() && row["warmDelay"].is_null());
+        a.await.unwrap();
+        b.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_does_not_retry_a_different_target() {
+        let (primary, a) = fixture(&[403]).await;
+        let row = probe_path(&direct(), &primary, false).await;
+        assert!(row["primaryTarget"].is_null());
+        assert!(row["error"].as_str().unwrap().contains("403"));
+        assert_eq!(row["target"], primary);
+        a.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshed_node_does_not_use_a_stale_named_tun_outbound() {
+        use super::super::state::{NoopBridge, RuntimeState};
+        let dir =
+            std::env::temp_dir().join(format!("smartvpn-stale-node-{}", rand::random::<u64>()));
+        {
+            let mut state = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+            let mut proxy = json!({"name":"demo","type":"socks5","server":"127.0.0.1","port":1080});
+            state.persisted.merged_proxies = vec![proxy.clone()];
+            state.probe_nodes = state.all_proxy_values();
+            state.tun_handle = Some(-1);
+            let hops = ["demo".to_owned()];
+            assert!(path_router(&state, &hops, &Default::default()).is_err());
+            proxy["port"] = json!(1081);
+            state.persisted.merged_proxies = vec![proxy];
+            let router = path_router(&state, &hops, &Default::default()).unwrap();
+            assert!(router.outbounds.contains_key("SmartVPN"));
+            state.tun_handle = None;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn probe_protocol_configs_return_error_not_panic() {

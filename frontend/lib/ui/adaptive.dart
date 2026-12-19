@@ -94,6 +94,11 @@ extension _AdaptiveRouting on _HomePageState {
                     Text('地区锁 · $_lockedRegion，仅使用验证有效的出口', style: Tokens.hint),
                   const SizedBox(height: 16),
                   options('评分偏好', _strategies, strategy, (v) => strategy = v),
+                  if (strategy == 'stability' &&
+                      (mode == 'fixed' || mode == 'auto'))
+                    const Text(
+                        '优先选择稳定且延迟低的路径。正常切换前需连续测通，综合耗时至少降低 10% 且节省 30 ms。故障时优先恢复连接。',
+                        style: Tokens.small),
                   if (strategy == 'speed')
                     Text(
                         energy == 'saver'
@@ -143,8 +148,38 @@ extension _AdaptiveRouting on _HomePageState {
     if (mounted && result != null) await _saveAdaptive(result);
   }
 
+  Widget _candidatePanel(List<Map> paths) {
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 8),
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      title: Text('本轮候选 · ${paths.length} 条', style: Tokens.hint),
+      children: [
+        const Text(
+          '综合耗时包含整链延迟、抖动和失败代价，越低越好。成功次数统计最近 16 次巡检，评分也参考当前时段的历史记录。',
+          style: Tokens.small,
+        ),
+        for (final path in paths) ...[
+          const Divider(),
+          Text(_displayPath(path['path'].toString()), style: Tokens.hint),
+          Text(
+            '${path["reason"]}  ·  成功 ${path["successes"]}/${path["samples"]}',
+            style: Tokens.small,
+          ),
+          if (path['costMs'] is num)
+            Text(
+              '综合 ${path["costMs"]} ms  ·  延迟 ${path["latencyMs"]} ms  ·  抖动 ${path["jitterMs"]} ms',
+              style: Tokens.small,
+            ),
+        ],
+      ],
+    );
+  }
+
   Widget _routingPanel() {
     final last = _routing['last'] as Map? ?? const {};
+    final paths =
+        (last['candidates'] as List? ?? const []).whereType<Map>().toList();
     final events = _routing['events'] as List? ?? const [];
     final dns = _dnsStats;
     final queries = (dns['queries'] as num? ?? 0).toInt();
@@ -188,6 +223,7 @@ extension _AdaptiveRouting on _HomePageState {
         if (last['exitVerified'] == true)
           const Text('已记录本次连接的出口 IP，用于切换前核对。', style: Tokens.small),
       ],
+      if (paths.length > 1) _candidatePanel(paths),
       if (dns['enabled'] == true) ...[
         const Divider(),
         Text(
@@ -202,10 +238,14 @@ extension _AdaptiveRouting on _HomePageState {
       if (events.isNotEmpty) ...[
         const Divider(),
         const Text('近期切换', style: Tokens.hint),
-        for (final event in events.whereType<Map>().take(5))
+        for (final event in events.whereType<Map>().take(5)) ...[
           Text(
               '${event["trigger"] == "score" ? "评分更优" : "连续异常"}  ·  ${_displayPath(event["fromNode"])}  →  ${_displayPath(event["toNode"])}',
               style: Tokens.small),
+          if (event['fromCostMs'] is num && event['toCostMs'] is num)
+            Text('综合耗时 ${event["fromCostMs"]} → ${event["toCostMs"]} ms',
+                style: Tokens.small),
+        ],
       ],
     ]));
   }

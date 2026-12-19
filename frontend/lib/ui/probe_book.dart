@@ -36,15 +36,18 @@ class ProbeBook extends ChangeNotifier {
     if (_errors.containsKey(k)) return '测试异常';
     if (row == null) return null;
     final stage = row['failureStage'];
-    final failed = stage == null ? '未通过' : '未通过（$stage）';
-    if (row['error'] != null) return failed;
+    final retried = row['primaryTarget'] != null;
+    if (row['error'] != null) {
+      final failed = retried ? '两个测速站均未通过' : '未通过';
+      return stage == null ? failed : '$failed（$stage）';
+    }
+    final cold = '首次 ${row['delay']} ms';
+    final first = retried ? '备用站 · $cold' : cold;
     final warm = row['warmDelay'];
-    final warmText = warm != null
-        ? '$warm ms'
-        : row['warmError'] != null
-            ? failed
-            : '未测';
-    return '首次 ${row['delay']} ms · 连接后 $warmText';
+    if (warm == null && row['warmError'] != null) {
+      return '$first · 连接复用失败';
+    }
+    return '$first · 连接后 ${warm == null ? "未测" : "$warm ms"}';
   }
 
   String detail(List<String> hops) {
@@ -63,7 +66,18 @@ class ProbeBook extends ChangeNotifier {
             : '\n${row['entryAttempt'] == true ? '尝试入口' : '连接入口'}：$ip (${row['entryFamily']})';
     final stage =
         row['failureStage'] == null ? '' : '\n失败阶段：${row['failureStage']}';
-    return '${hops.length} 跳 · ${hops.join(" → ")}\n${row["target"] ?? "https://www.gstatic.com/generate_204"}\n$time$entry$stage\n${row["error"] ?? label(hops)}${row["warmError"] == null ? "" : "\n${row["warmError"]}"}';
+    final primary = row['primaryTarget'] == null
+        ? ''
+        : '\n首选站 ${row["primaryTarget"]} · ${row["primaryFailureStage"]}失败'
+            '\n${row["primaryError"]}';
+    final target = row['target'] ?? 'https://www.gstatic.com/generate_204';
+    final warm = row['warmError'] == null ? '' : '\n${row["warmError"]}';
+    final hint = hops.length == 1 && row['error'] != null
+        ? '\n单测需要该节点作为出口访问测速站。作为前置时，它只需接通下一跳。'
+        : '';
+    final endpoint = primary.isEmpty ? target : '备用站 $target';
+    return '${hops.length} 跳 · ${hops.join(" → ")}$primary\n$endpoint\n'
+        '$time$entry$stage\n${row["error"] ?? label(hops)}$warm$hint';
   }
 
   List<Map<String, dynamic>> get allRows {

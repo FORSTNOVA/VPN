@@ -326,7 +326,9 @@ pub(super) fn commit_routing(
                 .map_err(|err| format!("{e}；恢复设置失败：{err}"))?;
             return Err(e);
         }
-        state.probe_nodes = state.all_proxy_values();
+        // Reconfiguration replaces the SmartVPN route, not the TUN's individual
+        // named outbounds. Keep the start-time catalog so a subscription refresh
+        // cannot make those stale dialers look current to single-node probes.
         state.probe_chain = state.active_chain().cloned();
     }
     Ok(())

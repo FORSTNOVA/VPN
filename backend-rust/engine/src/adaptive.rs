@@ -212,6 +212,9 @@ impl Plan {
     fn param(&self, key: &str, default: u64) -> u64 {
         self.health[key].as_u64().unwrap_or(default).clamp(1, 86400)
     }
+    fn timeout_ms(&self) -> u64 {
+        self.param("connectTimeoutMs", 3000).clamp(500, 15000)
+    }
     fn interval(&self, rounds: u32, failed: bool) -> Duration {
         let base = self.param("patrolIntervalSec", 60).clamp(10, 3600);
         let seconds = if failed {
@@ -231,6 +234,7 @@ impl Plan {
 struct Stats {
     good: u64,
     bad: u64,
+    misses: u16, // one bit per recent observation, newest in bit 0
     consecutive: u64,
     recovered: u64,
     latency: f64,
@@ -340,6 +344,7 @@ impl Stats {
         self.recovered = 0;
     }
     fn observe(&mut self, ms: Option<u64>, speed: Option<f64>, slot: usize) {
+        self.misses = (self.misses << 1) | u16::from(ms.is_none());
         if self.periods[slot].1 >= 256 {
             self.periods[slot].0 /= 2;
             self.periods[slot].1 /= 2;
@@ -368,11 +373,54 @@ impl Stats {
             self.recovered = 0;
         }
     }
-    fn score(&self, strategy: Strategy, slot: usize) -> f64 {
+    fn recent_count(&self) -> u32 {
+        (self.good + self.bad).min(u16::BITS as u64) as u32
+    }
+
+    fn recent_failures(&self) -> u32 {
+        self.misses.count_ones()
+    }
+
+    fn loss(&self) -> f64 {
+        self.recent_failures() as f64 / self.recent_count().max(1) as f64
+    }
+
+    // Compare whole paths in milliseconds. One isolated failure ages out after
+    // 16 observations, while the local time slot remains a small prior. No
+    // throughput estimate: stability mode never schedules a download sample.
+    fn stability_cost(&self, slot: usize, budget: u64) -> f64 {
+        let (wins, total, mean) = self.periods[slot];
+        let historic_loss = 1.0 - wins as f64 / total.max(1) as f64;
+        let (latency, loss) = if self.recent_count() == 0 {
+            (mean as f64, historic_loss)
+        } else {
+            let recent = if self.good > 0 {
+                self.latency
+            } else {
+                budget as f64
+            };
+            let delay = if wins == 0 {
+                recent
+            } else {
+                0.8 * recent + 0.2 * mean as f64
+            };
+            let risk = if total == 0 {
+                self.loss()
+            } else {
+                0.8 * self.loss() + 0.2 * historic_loss
+            };
+            (delay, risk)
+        };
+        latency + self.jitter + budget as f64 * loss
+    }
+
+    fn score(&self, strategy: Strategy, slot: usize, budget: u64) -> f64 {
         let weights = match strategy {
             Strategy::Latency => [25., 50., 5., 15., 5.],
             Strategy::Speed => [25., 15., 45., 5., 10.],
-            Strategy::Stability => [35., 25., 20., 10., 10.],
+            Strategy::Stability => {
+                return 100.0 / (1.0 + self.stability_cost(slot, budget) / 1000.0)
+            }
         };
         let (wins, total, mean) = self.periods[slot];
         let metrics = [
@@ -650,7 +698,7 @@ async fn recover_manual(router: Weak<Router>, generation: u64, plan: Plan, wake:
             .find(|n| n["name"] == exit.as_str())
             .map(crate::default_latency_target)
             .unwrap_or(crate::DEFAULT_LATENCY_URL);
-        let budget = plan.param("connectTimeoutMs", 3000).clamp(500, 15000);
+        let budget = plan.timeout_ms();
         if crate::probe_delay(&active, target, budget).await.is_ok() {
             continue;
         }
@@ -732,6 +780,63 @@ async fn speed_sample(dialer: &Dialer) -> Option<f64> {
     (data.len() == 131072).then(|| 128. / start.elapsed().as_secs_f64().max(0.001))
 }
 
+// Keep eligibility separate from rank. A failed route can always use a
+// currently verified fallback, without waiting for a performance advantage.
+fn hold_reason(
+    plan: &Plan,
+    current: &Stats,
+    candidate: &Stats,
+    dwell: Duration,
+    now: Instant,
+) -> Option<&'static str> {
+    if candidate.consecutive > 0 || candidate.good == 0 {
+        return Some("本轮未通过");
+    }
+    let recover = plan.param("recoverySuccesses", 3);
+    if let Some(until) = candidate.blocked {
+        if now < until {
+            return Some("冷却中");
+        }
+        if candidate.recovered < recover {
+            return Some("等待连续恢复");
+        }
+    }
+    if current.consecutive >= plan.param("failureThreshold", 2) {
+        return None;
+    }
+    if matches!(plan.policy.mode, Mode::Manual | Mode::Fallback) {
+        return Some("仅在故障时切换");
+    }
+    if current.consecutive > 0 {
+        return Some("等待确认当前线路故障");
+    }
+    if plan.policy.strategy == Strategy::Stability {
+        if candidate.recent_failures() >= 2 && candidate.loss() > current.loss() {
+            return Some("近期多次失败");
+        }
+        if candidate.recent_failures() > 0 && candidate.recovered < recover {
+            return Some("等待连续恢复");
+        }
+        if candidate.recovered < 2 {
+            return Some("等待第二次成功");
+        }
+    }
+    if dwell < Duration::from_secs(plan.param("minDwellSec", 30)) {
+        return Some("尚在最短驻留期");
+    }
+    None
+}
+
+fn improves(plan: &Plan, current: &Stats, candidate: &Stats, slot: usize) -> bool {
+    let budget = plan.timeout_ms();
+    if plan.policy.strategy == Strategy::Stability {
+        let from = current.stability_cost(slot, budget);
+        return from - candidate.stability_cost(slot, budget) >= (from * 0.10).max(30.);
+    }
+    let score = |s: &Stats| s.score(plan.policy.strategy, slot, budget);
+    score(candidate) > score(current) + 4.
+}
+
 fn choose(
     plan: &Plan,
     stats: &[Stats],
@@ -740,32 +845,57 @@ fn choose(
     dwell: Duration,
     slot: usize,
 ) -> usize {
-    let threshold = plan.param("failureThreshold", 2);
-    let broken = stats[active].consecutive >= threshold;
-    if !broken
-        && (matches!(plan.policy.mode, Mode::Manual | Mode::Fallback)
-            || stats[active].consecutive > 0
-            || dwell < Duration::from_secs(plan.param("minDwellSec", 30)))
-    {
-        return active;
-    }
-    let score = |i: usize| stats[i].score(plan.policy.strategy, slot);
-    let candidates = tested.iter().copied().filter(|&i| {
-        let s = &stats[i];
-        i != active
-            && s.consecutive == 0
-            && s.good > 0
-            && s.blocked.is_none_or(|until| {
-                Instant::now() >= until && s.recovered >= plan.param("recoverySuccesses", 3)
-            })
-    });
+    let current = &stats[active];
+    let now = Instant::now();
+    let score = |i: usize| stats[i].score(plan.policy.strategy, slot, plan.timeout_ms());
+    let candidates = tested
+        .iter()
+        .copied()
+        .filter(|&i| i != active && hold_reason(plan, current, &stats[i], dwell, now).is_none());
     let best = if plan.policy.mode == Mode::Fallback {
         candidates.min()
     } else {
-        candidates.max_by(|&a, &b| score(a).total_cmp(&score(b)))
+        candidates.max_by(|&a, &b| score(a).total_cmp(&score(b)).then_with(|| b.cmp(&a)))
     };
-    best.filter(|&i| broken || score(i) > score(active) + 4.)
+    let broken = current.consecutive >= plan.param("failureThreshold", 2);
+    best.filter(|&i| broken || improves(plan, current, &stats[i], slot))
         .unwrap_or(active)
+}
+
+fn candidate_report(
+    plan: &Plan,
+    paths: &[Vec<String>],
+    stats: &[Stats],
+    active: usize,
+    tested: &[usize],
+    dwell: Duration,
+    slot: usize,
+) -> Vec<Value> {
+    let current = &stats[active];
+    let now = Instant::now();
+    let mut order = tested.to_vec();
+    order.sort_unstable_by_key(|&i| (i != active, i));
+    order.into_iter().map(|i| {
+        let s = &stats[i];
+        let reason = if i == active {
+            if s.consecutive == 0 { "当前路径" } else { "当前路径未通过" }
+        } else if let Some(reason) = hold_reason(plan, current, s, dwell, now) {
+            reason
+        } else if improves(plan, current, s, slot) {
+            "等待核验"
+        } else if s.stability_cost(slot, plan.timeout_ms()) < current.stability_cost(slot, plan.timeout_ms()) {
+            "优势未达切换门槛"
+        } else {
+            "综合耗时较高"
+        };
+        json!({
+            "path": paths[i].join(" → "), "active": i == active,
+            "reason":reason, "successes":s.recent_count()-s.recent_failures(), "samples":s.recent_count(),
+            "latencyMs":(s.good>0).then(||s.latency.round() as u64),
+            "jitterMs":(s.good>0).then(||s.jitter.round() as u64),
+            "costMs":(s.consecutive==0 && s.good>0).then(||s.stability_cost(slot,plan.timeout_ms()).round() as u64)
+        })
+    }).collect()
 }
 
 async fn diagnose_prefix(plan: &Plan, path: &[String], budget: u64) -> Option<usize> {
@@ -805,7 +935,7 @@ async fn monitor(
         Energy::Balanced => 4,
         Energy::Performance => 8,
     };
-    let budget = plan.param("connectTimeoutMs", 3000).clamp(500, 15000);
+    let budget = plan.timeout_ms();
     let mut last_hop = None;
     let mut special = None;
     let mut network_epoch = 0;
@@ -834,11 +964,13 @@ async fn monitor(
                     r.reset_dns();
                 }
             }
+            stable = 0;
+            last_slot = None;
             for stats in &mut stats {
-                stats.consecutive = 0;
-                stats.recovered = 0;
-                stats.blocked = None;
-                stats.kbps = None;
+                *stats = Stats {
+                    periods: stats.periods,
+                    ..Default::default()
+                };
             }
         }
         if let Some(target) = router
@@ -857,8 +989,8 @@ async fn monitor(
                 .enumerate()
                 .filter(|(i, s)| *i != active && s.periods[slot].0 > 0)
                 .max_by(|(_, a), (_, b)| {
-                    a.score(plan.policy.strategy, slot)
-                        .total_cmp(&b.score(plan.policy.strategy, slot))
+                    a.score(plan.policy.strategy, slot, budget)
+                        .total_cmp(&b.score(plan.policy.strategy, slot, budget))
                 })
             {
                 cursor = best;
@@ -1057,7 +1189,13 @@ async fn monitor(
             }
             if next != active && plan.valid(&paths[next], chrono::Utc::now().timestamp()) {
                 let trigger = if failed { "unhealthy" } else { "score" };
-                let event = json!({"at":chrono::Utc::now().to_rfc3339(),"fromNode":paths[active].join(" → "),"toNode":paths[next].join(" → "),"trigger":trigger,"failedHop":last_hop});
+                let mut event = json!({"at":chrono::Utc::now().to_rfc3339(),"fromNode":paths[active].join(" → "),"toNode":paths[next].join(" → "),"trigger":trigger,"failedHop":last_hop});
+                if !failed && plan.policy.strategy == Strategy::Stability {
+                    event["fromCostMs"] =
+                        json!(stats[active].stability_cost(slot, budget).round() as u64);
+                    event["toCostMs"] =
+                        json!(stats[next].stability_cost(slot, budget).round() as u64);
+                }
                 state.switches.insert(0, event);
                 state.switches.truncate(32);
                 stats[active].cool_down(&plan);
@@ -1073,11 +1211,24 @@ async fn monitor(
                     .and_then(|v| v.get(state.path.last()?).copied());
                 router.reset_dns();
             }
+            let candidates = if preselect && plan.policy.strategy == Strategy::Stability {
+                candidate_report(
+                    &plan,
+                    &paths,
+                    &stats,
+                    active,
+                    &tested,
+                    since.elapsed(),
+                    slot,
+                )
+            } else {
+                vec![]
+            };
             let s = &stats[active];
             state.status = json!({"at":chrono::Utc::now().to_rfc3339(),"checked":tested.len(),"total":paths.len(),
                 "latencyMs":s.latency.round() as u64,"jitterMs":s.jitter.round() as u64,"speedKiBs":s.kbps,
-                "score":s.score(plan.policy.strategy,slot).round() as u64,"failures":s.consecutive,"failedHop":last_hop,
-                "nextSec":wait.as_secs(),"note":reason,"exitVerified":fixed.is_some()});
+                "score":s.score(plan.policy.strategy,slot,budget).round() as u64,"failures":s.consecutive,"failedHop":last_hop,
+                "candidates":candidates,"nextSec":wait.as_secs(),"note":reason,"exitVerified":fixed.is_some()});
         }
         changed();
         tokio::select! {
@@ -1202,18 +1353,121 @@ mod tests {
         assert_eq!(choose(&p, &stats, 0, &[0, 1, 2], Duration::ZERO, 0), 2);
     }
     #[test]
+    fn stable_fast_path_recovers_after_a_miss_even_with_slow_paths_perfect_record() {
+        let p = plan(Mode::Fixed);
+        let mut list = vec![Stats::default(); 2];
+        let dwell = Duration::from_secs(60);
+        for idx in 0..20 {
+            list[0].observe(Some(1324), Some(12000.), 0);
+            list[1].observe((idx != 4).then_some(886), None, 0);
+            if idx == 4 || idx == 5 {
+                assert_eq!(choose(&p, &list, 0, &[0, 1], dwell, 0), 0);
+            }
+        }
+        assert_eq!(list[1].periods[0], (19, 20, 886));
+        assert_eq!(list[1].recent_failures(), 1);
+        assert_eq!(list[1].recent_count(), 16);
+        assert_eq!(choose(&p, &list, 0, &[0, 1], dwell, 0), 1);
+        assert_eq!(choose(&p, &list, 1, &[1, 0], dwell, 0), 1);
+        assert_eq!(choose(&p, &list, 0, &[0], dwell, 0), 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 1], Duration::from_secs(29), 0), 0);
+        list[1].observe(Some(886), None, 0);
+        assert_eq!(list[1].recent_failures(), 0);
+    }
+
+    #[test]
+    fn stability_avoids_one_off_winners_flapping_and_lossy_shortcuts() {
+        let p = plan(Mode::Fixed);
+        let mut list = vec![Stats::default(); 5];
+        for _ in 0..10 {
+            list[0].observe(Some(1000), None, 0);
+            list[1].observe(Some(920), None, 0);
+        }
+        list[2].observe(Some(90), None, 0);
+        for ms in [100, 1700, 100, 1700, 100] {
+            list[3].observe(Some(ms), None, 0);
+        }
+        for ms in [None, None, Some(10), Some(10), Some(10)] {
+            list[4].observe(ms, None, 0);
+        }
+        let dwell = Duration::from_secs(50);
+        assert_eq!(choose(&p, &list, 0, &[0, 1, 2, 3, 4], dwell, 0), 0);
+        let paths: Vec<Vec<String>> = (0..5)
+            .map(|i| vec![i.to_string(), "exit".to_owned()])
+            .collect();
+        let rows = candidate_report(&p, &paths, &list, 0, &[4, 1, 3, 2, 0], dwell, 0);
+        assert_eq!(rows[0]["active"], true);
+        assert_eq!(rows[1]["reason"], "优势未达切换门槛");
+        assert_eq!(rows[2]["reason"], "等待第二次成功");
+        assert_eq!(rows[3]["reason"], "综合耗时较高");
+        assert_eq!(rows[4]["reason"], "近期多次失败");
+        assert_eq!(rows[4]["successes"], 3);
+        assert_eq!(rows[4]["samples"], 5);
+        list[2].observe(Some(100), None, 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 1, 2, 3, 4], dwell, 0), 2);
+        list[0].observe(None, None, 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 2], dwell, 0), 0);
+        list[0].observe(None, None, 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 4], Duration::ZERO, 0), 4);
+    }
+
+    #[test]
+    fn fixed_selection_requires_real_improvement_and_recent_recovery() {
+        let mut p = plan(Mode::Fixed);
+        p.health = json!({"connectTimeoutMs":500,"recoverySuccesses":3});
+        let dwell = Duration::from_secs(60);
+        let mut list = vec![Stats::default(); 3];
+        for _ in 0..2 {
+            list[0].observe(Some(135), None, 0);
+            list[1].observe(Some(110), None, 0);
+            list[2].observe(Some(100), None, 0);
+        }
+        assert_eq!(choose(&p, &list, 0, &[0, 1], dwell, 0), 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 1, 2], dwell, 0), 2);
+        list[0] = Stats::default();
+        list[0].observe(Some(850), None, 0);
+        list[2].observe(None, None, 0);
+        for _ in 0..2 {
+            list[2].observe(Some(100), None, 0);
+            assert_eq!(choose(&p, &list, 0, &[0, 2], dwell, 0), 0);
+        }
+        list[2].observe(Some(100), None, 0);
+        assert_eq!(choose(&p, &list, 0, &[0, 2], dwell, 0), 2);
+        list[2].cool_down(&p);
+        assert_eq!(choose(&p, &list, 0, &[0, 2], dwell, 0), 0);
+    }
+
+    #[test]
+    fn saved_slot_counts_are_only_a_prior_and_never_authorize_a_switch() {
+        let p = plan(Mode::Fixed);
+        let mut list = vec![Stats::default(); 2];
+        list[0].periods[3] = (20, 20, 1324);
+        list[1].periods[3] = (19, 20, 886);
+        let dwell = Duration::from_secs(60);
+        let tested = [0, 1];
+        for round in 0..3 {
+            assert_eq!(
+                choose(&p, &list, 0, &tested, dwell, 3),
+                if round == 2 { 1 } else { 0 }
+            );
+            list[0].observe(Some(1324), None, 3);
+            list[1].observe(Some(886), None, 3);
+        }
+    }
+
+    #[test]
     fn historical_scores_use_local_time_slot_and_recent_latency() {
         let mut a = Stats::default();
         let mut b = Stats::default();
         a.periods = [(10, 10, 25), (10, 10, 650), (9, 10, 250), (2, 10, 120)];
         b.periods = [(10, 10, 650), (10, 10, 25), (9, 10, 250), (9, 10, 120)];
-        assert!(a.score(Strategy::Stability, 0) > b.score(Strategy::Stability, 0));
-        assert!(a.score(Strategy::Stability, 1) < b.score(Strategy::Stability, 1));
+        assert!(a.score(Strategy::Stability, 0, 3000) > b.score(Strategy::Stability, 0, 3000));
+        assert!(a.score(Strategy::Stability, 1, 3000) < b.score(Strategy::Stability, 1, 3000));
         assert_eq!(
-            a.score(Strategy::Stability, 2),
-            b.score(Strategy::Stability, 2)
+            a.score(Strategy::Stability, 2, 3000),
+            b.score(Strategy::Stability, 2, 3000)
         );
-        assert!(a.score(Strategy::Stability, 3) < b.score(Strategy::Stability, 3));
+        assert!(a.score(Strategy::Stability, 3, 3000) < b.score(Strategy::Stability, 3, 3000));
     }
 
     async fn mock_socks(name: &'static str, failed: Arc<AtomicBool>) -> Value {

@@ -1303,51 +1303,41 @@ impl ControlPlane {
         }
         let key = if backups.is_empty() { hops.join(" → ") } else { json!([hops,backups]).to_string() };
         let measured = chrono::Utc::now().timestamp_millis();
-        let timeout_ms = if hops.len() > 1 { 12000 } else { 6000 };
-        let sample = match router { Ok(router) => nodes::measure(&router, timeout_ms, target).await, Err(error) => Err(smartvpn_engine::LatencyError::new("准备代理路径", std::io::Error::other(error))) };
-        match sample {
-            Ok((first_ms, steady_ms)) => {
-                let mut st = self.state.lock().await;
-                if hops.len() == 1 {
-                    st.node_first_delays.insert(hops[0].clone(), first_ms);
-                    st.node_delays.insert(hops[0].clone(), steady_ms);
-                }
-                let probe_val = json!({
-                    "hops": hops,
-                    "backups": backups,
-                    "delay": first_ms,
-                    "warmDelay": steady_ms,
-                    "target": target,
-                    "measured": measured,
-                    "entryIP": "",
-                    "entryFamily": ""
-                });
-                st.chain_probes.insert(key.clone(), probe_val.clone());
-                st.push_event(
-                    "probe",
-                    if hops.len() == 1 { "单节点" } else { "代理链" },
-                    &format!("{key} · 首次 {first_ms} ms · 连接后 {steady_ms} ms"),
-                    true,
-                );
-                let _ = st.save();
-                json_resp(StatusCode::OK, probe_val)
-            }
-            Err(e) => {
-                let probe_val = json!({
-                    "hops": hops,
-                    "backups": backups,
-                    "error": e.to_string(),
-                    "failureStage": e.stage,
-                    "target": target,
-                    "measured": measured
-                });
-                let mut st = self.state.lock().await;
-                st.chain_probes.insert(key.clone(), probe_val.clone());
-                st.push_event("probe", "测速失败", &format!("{key}: {e}"), false);
-                let _ = st.save();
-                json_resp(StatusCode::OK, probe_val)
-            }
+        let single = hops.len() == 1;
+        let mut row = match router {
+            Ok(router) => nodes::probe_path(&router, target, single).await,
+            Err(error) => json!({"error":error,"failureStage":"准备代理路径","target":target}),
+        };
+        row["hops"] = json!(hops);
+        row["backups"] = json!(backups);
+        row["measured"] = json!(measured);
+        let mut st = self.state.lock().await;
+        if single {
+            nodes::record_single(&mut st, &hops[0], &row);
         }
+        if let Some(first) = row["delay"].as_i64() {
+            let warm = row["warmDelay"]
+                .as_i64()
+                .map(|ms| format!("连接后 {ms} ms"))
+                .unwrap_or_else(|| "连接复用失败".to_owned());
+            let via = if row["primaryTarget"].is_string() {
+                " · 备用测速站"
+            } else {
+                ""
+            };
+            st.push_event(
+                "probe",
+                if single { "单节点" } else { "代理链" },
+                &format!("{key}{via} · 首次 {first} ms · {warm}"),
+                true,
+            );
+        } else {
+            let error = row["error"].as_str().unwrap_or("测速失败");
+            st.push_event("probe", "测速失败", &format!("{key}: {error}"), false);
+        }
+        st.chain_probes.insert(key, row.clone());
+        let _ = st.save();
+        json_resp(StatusCode::OK, row)
     }
 
     async fn handle_speedtest(&self, body: &[u8]) -> Response<Full<Bytes>> {
