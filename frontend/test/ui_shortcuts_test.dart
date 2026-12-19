@@ -157,6 +157,39 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('candidate diagnostics explain a stability decision on a narrow screen',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connected': true,
+      'activeNode': 'B → C',
+      'adaptive': {'mode': 'fixed', 'strategy': 'stability'},
+      'routing': {
+        'active': ['B', 'C'],
+        'last': {
+          'checked': 2, 'total': 2, 'latencyMs': 800, 'jitterMs': 20,
+          'failures': 0, 'score': 54, 'nextSec': 60, 'exitVerified': true,
+          'candidates': [
+            {'path': 'B → C', 'reason': '当前路径', 'successes': 16, 'samples': 16,
+             'latencyMs': 800, 'jitterMs': 20, 'costMs': 840},
+            {'path': 'A → C', 'reason': '本轮未通过', 'successes': 14, 'samples': 16,
+             'latencyMs': null, 'jitterMs': null, 'costMs': null},
+          ],
+        },
+        'events': [
+          {'trigger': 'score', 'fromNode': 'A → C', 'toNode': 'B → C',
+           'fromCostMs': 1240, 'toCostMs': 840},
+        ],
+      },
+    });
+    await tap(tester, find.text('诊断与工具'));
+    expect(find.text('综合耗时 1240 → 840 ms'), findsOneWidget);
+    await tap(tester, find.text('本轮候选 · 2 条'));
+    expect(find.textContaining('本轮未通过  ·  成功 14/16'), findsOneWidget);
+    expect(find.textContaining('综合 840 ms'), findsOneWidget);
+    expect(find.textContaining('null ms'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('WARP switches a saved endpoint and retests the same batch', (tester) async {
     final service = await _pumpHome(tester, {});
     final actions = <Map<String, dynamic>>[];

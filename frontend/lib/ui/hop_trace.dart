@@ -73,7 +73,8 @@ class _HopTraceState extends State<HopTrace> {
             width: 470,
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const Text('耗时从本机发起，包含前置路径。多候选跳使用本次响应最快的成功节点继续。'),
+              const Text('逐跳检测验证握手或转发。要检查节点能否独立访问测速站，请点「测单节点」。'),
+              const Text('耗时包含前置路径。多候选跳会选择本次成功且响应最快的节点继续。'),
               for (var i = 0; i < widget.hops.length; i++) ...[
                 const Divider(),
                 Text(

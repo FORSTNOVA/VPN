@@ -125,11 +125,21 @@ fn hosted_websocket_nodes_use_independent_latency_target() {
 pub struct LatencyError {
     pub stage: &'static str,
     source: io::Error,
+    first_ms: Option<u64>,
 }
 
 impl LatencyError {
     pub fn new(stage: &'static str, source: io::Error) -> Self {
-        Self { stage, source }
+        Self {
+            stage,
+            source,
+            first_ms: None,
+        }
+    }
+
+    /// Present only if the first HTTP response succeeded and connection reuse failed.
+    pub fn first_ms(&self) -> Option<u64> {
+        self.first_ms
     }
 }
 
@@ -152,6 +162,7 @@ pub async fn probe_latency_pair(node: &Dialer, endpoint: &str, timeout_ms: u64) 
     if !matches!(url.scheme_str(), Some("http" | "https")) || url.host().is_none() {
         return Err(LatencyError::new(stage, io::Error::other("invalid probe URL")));
     }
+    let mut first_ms = None;
     timeout(Duration::from_millis(timeout_ms), async {
         let start = Instant::now();
         let stream = open_probe_stream(node, &url, &mut stage).await?;
@@ -173,10 +184,20 @@ pub async fn probe_latency_pair(node: &Dialer, endpoint: &str, timeout_ms: u64) 
                 return Err(io::Error::other(format!("{label} latency HTTP {}", response.status())));
             }
             elapsed[i] = since.elapsed().as_millis().max(1) as u64;
+            if i == 0 {
+                first_ms = Some(elapsed[i]);
+            }
         }
         Ok((elapsed[0], elapsed[1]))
-    }).await.map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e)).and_then(|result| result)
-        .map_err(|source| LatencyError::new(stage, source))
+    })
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))
+    .and_then(|result| result)
+    .map_err(|source| LatencyError {
+        stage,
+        source,
+        first_ms,
+    })
 }
 
 async fn open_probe_stream(node: &Dialer, url: &http::Uri, stage: &mut &'static str) -> io::Result<BoxedStream> {
@@ -435,7 +456,34 @@ mod failover_test {
         let node: Dialer = Arc::new(DirectDialer);
         let error = probe_latency_pair(&node, &url, 2000).await.unwrap_err();
         assert_eq!(error.stage, "复用连接请求");
+        assert!(error.first_ms().is_some_and(|ms| ms > 0));
         assert!(error.to_string().contains("503"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_reuse_keeps_only_the_successful_first_http_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            socket.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.starts_with(b"HEAD / HTTP/1.1"));
+        });
+        let node: Dialer = Arc::new(DirectDialer);
+        let err = probe_latency_pair(&node, &url, 800).await.unwrap_err();
+        assert_eq!(err.stage, "复用连接请求");
+        assert!(err.first_ms().is_some_and(|ms| ms > 0));
+        assert_eq!(err.source.kind(), io::ErrorKind::TimedOut);
         server.await.unwrap();
     }
 
