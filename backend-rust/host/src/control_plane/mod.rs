@@ -1,6 +1,9 @@
 #[path = "../../../../shared/cfnext_panel.rs"]
 mod cfnext_panel;
 mod checks;
+mod backup;
+#[path = "../../../../shared/config_backup.rs"]
+mod portable;
 #[path = "../../../../shared/node_ip.rs"]
 mod node_ip;
 #[path = "../../../../shared/node_uri.rs"]
@@ -289,12 +292,40 @@ impl ControlPlane {
         let method = req.method().clone();
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
-        let body = match Limited::new(req.into_body(), 2 << 20).collect().await {
+        let max = if path.starts_with("/api/backup/") {
+            portable::MAX_BODY
+        } else {
+            2 << 20
+        };
+        let body = match Limited::new(req.into_body(), max).collect().await {
             Ok(collected) => collected.to_bytes(),
             Err(_) => return text_resp(StatusCode::BAD_REQUEST, "body too large\n"),
         };
 
         match (method, path.as_str()) {
+            (
+                Method::POST,
+                "/api/backup/export" | "/api/backup/preview" | "/api/backup/restore",
+            ) => {
+                let state = self.state.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let request: Value = serde_json::from_slice(&body)
+                        .map_err(|_| anyhow::anyhow!("备份请求格式无效"))?;
+                    let action = path.rsplit('/').next().unwrap();
+                    let mut st = state.blocking_lock();
+                    let value = backup::handle(&mut st, action, &request)?;
+                    if action == "restore" {
+                        smartvpn_engine::adaptive::changed();
+                    }
+                    Ok::<_, anyhow::Error>(value)
+                })
+                .await;
+                match result {
+                    Ok(Ok(value)) => json_resp(StatusCode::OK, value),
+                    Ok(Err(e)) => text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                    Err(_) => text_resp(StatusCode::INTERNAL_SERVER_ERROR, "恢复任务异常中断"),
+                }
+            }
             (Method::GET, "/api/state/watch") => {
                 let rev = query_param(&query, "since")
                     .and_then(|s| s.parse().ok())
@@ -361,7 +392,9 @@ impl ControlPlane {
                 if let Err(e) = tunnel::stop_tun(&mut st).await {
                     return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
                 }
-                let _ = st.save();
+                if let Err(e) = st.save() {
+                    return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+                }
                 json_resp(StatusCode::OK, json!({"ok": true}))
             }
             (Method::POST, "/api/direct/refresh") => {
@@ -833,6 +866,9 @@ impl ControlPlane {
             Ok((text, _)) => match subs::parse_catalog(&text) {
                 Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
                     let mut st = self.state.lock().await;
+                    if st.persisted.subscription_url != url {
+                        return text_resp(StatusCode::CONFLICT, "下载期间订阅已更改");
+                    }
                     if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.url == url)
                     {
                         sub.raw_proxies = proxies.clone();
@@ -852,7 +888,9 @@ impl ControlPlane {
                             st.persisted.selected_node = first.to_owned();
                         }
                     }
-                    let _ = st.save();
+                    if let Err(e) = st.save() {
+                        return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+                    }
                     json_resp(StatusCode::OK, self.nodes_payload(&st))
                 }
                 Err(e) => text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n")),
@@ -1052,7 +1090,9 @@ impl ControlPlane {
         let name = query_param(query, "name").unwrap_or_default();
         let mut st = self.state.lock().await;
         st.persisted.manual_nodes.retain(|m| m.name != name);
-        let _ = st.save();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1336,7 +1376,9 @@ impl ControlPlane {
             st.push_event("probe", "测速失败", &format!("{key}: {error}"), false);
         }
         st.chain_probes.insert(key, row.clone());
-        let _ = st.save();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, row)
     }
 
@@ -1430,10 +1472,13 @@ impl ControlPlane {
         let now = chrono::Utc::now().timestamp();
         let id = format!("sub-{}", chrono::Utc::now().timestamp_millis());
         let mut st = self.state.lock().await;
+        if st.persisted.subscriptions.iter().any(|sub| sub.url == url) {
+            return text_resp(StatusCode::CONFLICT, "订阅链接已存在");
+        }
         st.persisted.subscriptions.push(SavedSubscription {
             id,
             label,
-            prefix: String::new(),
+            prefix: val["prefix"].as_str().unwrap_or_default().trim().to_owned(),
             url,
             sealed_url: String::new(),
             enabled: val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -1449,7 +1494,9 @@ impl ControlPlane {
             rule_providers,
             rules,
         });
-        let _ = st.save();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1459,19 +1506,66 @@ impl ControlPlane {
         };
         let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let mut st = self.state.lock().await;
-        let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) else {
-            return text_resp(StatusCode::NOT_FOUND, "subscription not found\n");
+        let Some(index) = st.persisted.subscriptions.iter().position(|s| s.id == id) else {
+            return text_resp(StatusCode::NOT_FOUND, "找不到待编辑的订阅");
         };
-        if let Some(label) = val.get("label").or_else(|| val.get("name")).and_then(|v| v.as_str()) {
-            sub.label = label.trim().to_owned();
+        let prior = &st.persisted.subscriptions[index];
+        let follows =
+            prior.active || (!prior.url.is_empty() && prior.url == st.persisted.subscription_url);
+        let mut updated = prior.clone();
+        if let Some(label) = val
+            .get("label")
+            .or_else(|| val.get("name"))
+            .and_then(Value::as_str)
+        {
+            if label.trim().is_empty() {
+                return text_resp(StatusCode::BAD_REQUEST, "名称不能为空");
+            }
+            updated.label = label.trim().to_owned();
         }
-        if let Some(url) = val.get("url").and_then(|v| v.as_str()) {
-            sub.url = url.trim().to_owned();
+        if let Some(prefix) = val.get("prefix").and_then(Value::as_str) {
+            if prefix.chars().any(char::is_control) {
+                return text_resp(StatusCode::BAD_REQUEST, "前缀无效");
+            }
+            updated.prefix = prefix.trim().to_owned();
         }
-        if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
-            sub.enabled = enabled;
+        let mut follow_url = None;
+        if let Some(url) = val.get("url").and_then(Value::as_str) {
+            let link = url.trim();
+            if link != prior.url {
+                if !portable::valid_link(link) && subs::parse_catalog(link).is_err() {
+                    return text_resp(StatusCode::BAD_REQUEST, "请填写有效的订阅地址或节点链接");
+                }
+                if st
+                    .persisted
+                    .subscriptions
+                    .iter()
+                    .any(|s| s.id != id && s.url == link)
+                {
+                    return text_resp(StatusCode::CONFLICT, "订阅链接已存在");
+                }
+                updated.url = link.to_owned();
+                updated.sealed_url.clear();
+                updated.user_info = None;
+                updated.quota_updated_at = 0;
+                updated.quota_error.clear();
+                updated.last_error.clear();
+                if follows {
+                    follow_url = Some(link.to_owned());
+                }
+            }
         }
-        let _ = st.save();
+        if let Some(enabled) = val["enabled"].as_bool() {
+            updated.enabled = enabled;
+        }
+        st.persisted.subscriptions[index] = updated;
+        if let Some(url) = follow_url {
+            st.persisted.subscription_url = url;
+            st.persisted.sealed_subscription_url.clear();
+        }
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1479,7 +1573,9 @@ impl ControlPlane {
         let id = query_param(query, "id").unwrap_or_default();
         let mut st = self.state.lock().await;
         st.persisted.subscriptions.retain(|s| s.id != id);
-        let _ = st.save();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1497,8 +1593,13 @@ impl ControlPlane {
             st.persisted.subscription_url = "__merged__".to_owned();
             st.persisted.merged_proxies =
                 subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
-            let _ = st.save();
+            if let Err(e) = st.save() {
+                return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+            }
             return json_resp(StatusCode::OK, json!({"ok": true}));
+        }
+        if !st.persisted.subscriptions.iter().any(|s| s.id == id) {
+            return text_resp(StatusCode::NOT_FOUND, "订阅不存在");
         }
         let mut found_proxies = None;
         let mut found_url = None;
@@ -1516,7 +1617,9 @@ impl ControlPlane {
         if let Some(u) = found_url {
             st.persisted.subscription_url = u;
         }
-        let _ = st.save();
+        if let Err(e) = st.save() {
+            return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
@@ -1694,6 +1797,14 @@ impl ControlPlane {
                 Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
                     let now = chrono::Utc::now().timestamp();
                     let mut st = self.state.lock().await;
+                    if !st
+                        .persisted
+                        .subscriptions
+                        .iter()
+                        .any(|s| s.id == id && s.url == url)
+                    {
+                        return text_resp(StatusCode::CONFLICT, "下载期间订阅已更改");
+                    }
                     let mut updated_sub = None;
                     if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
                         sub.node_count = proxies.len();
@@ -1710,12 +1821,20 @@ impl ControlPlane {
                         }
                         updated_sub = Some(sub.clone());
                     }
-                    let merged = subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
-                    if !merged.is_empty() {
-                        st.persisted.merged_proxies = merged;
+                    if st.persisted.subscription_url == "__merged__" {
+                        st.persisted.merged_proxies =
+                            subs::merge_enabled_subscriptions(&st.persisted.subscriptions);
+                    } else if st.persisted.subscription_url == url {
+                        st.persisted.merged_proxies =
+                            updated_sub.as_ref().unwrap().raw_proxies.clone();
                     }
-                    let _ = st.save();
-                    json_resp(StatusCode::OK, json!({"ok": true, "subscription": updated_sub}))
+                    if let Err(e) = st.save() {
+                        return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+                    }
+                    json_resp(
+                        StatusCode::OK,
+                        json!({"ok": true, "subscription": updated_sub}),
+                    )
                 }
                 Err(e) => text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n")),
             },
@@ -1971,6 +2090,62 @@ fn json_resp(status: StatusCode, val: Value) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use state::NoopBridge;
+
+    #[tokio::test]
+    async fn editing_subscriptions_keeps_id_and_rolls_back_on_error() {
+        let home =
+            std::env::temp_dir().join(format!("smartvpn-test-links-{}", rand::random::<u64>()));
+        let cp = ControlPlane::start(home.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+        let input = json!({"label":"A","prefix":"P-","url":"socks5://127.0.0.1:9001#fixture","enabled":true});
+        assert_eq!(
+            cp.handle_sub_add(input.to_string().as_bytes())
+                .await
+                .status(),
+            200
+        );
+        let sub = cp.state.lock().await.persisted.subscriptions[0].clone();
+        assert_eq!(sub.prefix, "P-");
+        assert_eq!(
+            subs::merge_enabled_subscriptions(&[sub.clone()])[0]["name"],
+            "P-fixture"
+        );
+        cp.handle_sub_activate(json!({"id":sub.id}).to_string().as_bytes())
+            .await;
+        let patch =
+            json!({"id":sub.id,"label":"B","prefix":"B-","url":"https://example.invalid/feed"});
+        assert_eq!(
+            cp.handle_sub_update(patch.to_string().as_bytes())
+                .await
+                .status(),
+            200
+        );
+        std::fs::create_dir(home.join("rust_host_state.json.tmp")).unwrap();
+        let failed = json!({"id":sub.id,"label":"C","url":"https://example.invalid/fail"});
+        assert_eq!(
+            cp.handle_sub_update(failed.to_string().as_bytes())
+                .await
+                .status(),
+            500
+        );
+        {
+            let st = cp.state.lock().await;
+            let new = &st.persisted.subscriptions[0];
+            assert_eq!(
+                (&new.id, &new.prefix, &new.label),
+                (&sub.id, &"B-".to_owned(), &"B".to_owned())
+            );
+            assert_eq!(new.url, st.persisted.subscription_url);
+            assert_eq!(new.url, "https://example.invalid/feed");
+            assert_eq!(new.raw_proxies.len(), 1);
+        }
+        std::fs::remove_dir(home.join("rust_host_state.json.tmp")).unwrap();
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn mixed_proxy_settings_validate_before_mutating_and_persist() {

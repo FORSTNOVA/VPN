@@ -1,8 +1,18 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+
+// Version 0.5.4-dev.51 established the current test distribution identity.
+// Never let Gradle silently substitute a newly generated local certificate.
+val smartvpnParallel = providers.gradleProperty("smartvpnParallel").orNull == "true"
+val smartvpnSigningStore = providers.environmentVariable("SMARTVPN_SIGNING_STORE").orNull
+val smartvpnSigner = "d9786fcc67494c7e958726da3c18930ec1fa34c45b35e3b2701b284482cdb6d4"
 
 // The Go rollback package supplies an explicit false value.
 val smartvpnRustCoreEnabled = providers.gradleProperty("smartvpnRustCoreEnabled")
@@ -28,7 +38,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.smartvpn.client"
+        applicationId = if (smartvpnParallel) "com.smartvpn.client.parallel" else "com.smartvpn.client"
+        manifestPlaceholders["appLabel"] = if (smartvpnParallel) "SmartVPN 并行版" else "SmartVPN"
         buildConfigField("boolean", "SMARTVPN_RUST_CORE_ENABLED", smartvpnRustCoreEnabled.get().toString())
         // The kernel is built against API 26 (see the arm64 build of
         // libsmartvpn.so), and 26 is also where the notification channel and
@@ -56,15 +67,45 @@ android {
         }
     }
 
+    if (smartvpnSigningStore != null) {
+        signingConfigs.create("distribution") {
+            storeFile = file(smartvpnSigningStore)
+            storePassword = providers.environmentVariable("SMARTVPN_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("SMARTVPN_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("SMARTVPN_KEY_PASSWORD").get()
+        }
+    }
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (smartvpnSigningStore == null) "debug" else "distribution")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }
+
+
+val verifySmartVpnSigner = tasks.register("verifySmartVpnSigner") {
+    val profile = android.buildTypes.getByName("release").signingConfig!!
+    val source = profile.storeFile
+    val alias = profile.keyAlias
+    val secret = profile.storePassword
+    doLast {
+        val file = requireNotNull(source) { "Missing SmartVPN signing store" }
+        require(file.isFile) { "Previous signing store unavailable. Restore it before publishing." }
+        val password = requireNotNull(secret).toCharArray()
+        try {
+            val keys = KeyStore.getInstance(file, password)
+            require(keys.isKeyEntry(alias)) { "Missing signing key" }
+            val actual = MessageDigest.getInstance("SHA-256")
+                .digest(keys.getCertificate(alias).encoded).joinToString("") { "%02x".format(it) }
+            require(actual == smartvpnSigner) { "Signing certificate mismatch. Refusing an incompatible update." }
+        } finally {
+            password.fill('\u0000')
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" || it.name == "packageRelease" }
+    .configureEach { dependsOn(verifySmartVpnSigner) }
 
 kotlin {
     compilerOptions {

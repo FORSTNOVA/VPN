@@ -304,7 +304,7 @@ pub fn active_rules(state: &super::state::PersistedState) -> impl Iterator<Item 
             if state.subscription_url == "__merged__" {
                 s.enabled
             } else {
-                s.url == state.subscription_url
+                s.active || (!s.url.is_empty() && s.url == state.subscription_url)
             }
         })
         .flat_map(|s| &s.rules)
@@ -387,7 +387,7 @@ pub(super) fn merged_subscription_nodes(
         .flat_map(|sub| sub.raw_proxies.iter().map(move |proxy| (sub, proxy)))
         .filter_map(move |(sub, proxy)| {
             let name = proxy["name"].as_str()?;
-            let unique = unique_node_name(&mut seen, name, &sub.label);
+            let unique = unique_node_name(&mut seen, &format!("{}{name}", sub.prefix), &sub.label);
             Some((unique, sub, proxy))
         })
 }

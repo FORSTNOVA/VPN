@@ -83,7 +83,7 @@ extension _AdaptiveRouting on _HomePageState {
                   Text(
                       switch (mode) {
                         'fixed' => _chainEnabled
-                            ? '保留最后一跳，只测试前置候选。切换前核对出口 IP，无法确认一致时保留原路径。'
+                            ? '保留最后一跳，比较整链的延迟和稳定性。首选前置核验失败时，同轮最多核对 3 条备用路径，出口 IP 一致才切换。'
                             : '锁定已选节点。启用代理链并为前置跳添加候选后，可以自动优化前置路径。',
                         'fallback' => '当前路径连续失败后，按配置顺序尝试可用候选。恢复后遵守冷却期。',
                         'auto' => '按实测延迟、成功率、抖动和历史表现选路。代理链只使用已配置的候选组合。',
@@ -215,6 +215,10 @@ extension _AdaptiveRouting on _HomePageState {
         Text(
             '延迟 ${last["latencyMs"]} ms  ·  抖动 ${last["jitterMs"]} ms  ·  连续失败 ${last["failures"]} 次',
             style: Tokens.small),
+        if (last['verificationAttempts'] is num &&
+            last['verificationAttempts'] > 0)
+          Text('本轮核验了 ${last["verificationAttempts"]} 条备用路径',
+              style: Tokens.small),
         if (last['speedKiBs'] is num)
           Text('下载采样 ${(last["speedKiBs"] as num).round()} KiB/s'),
         if (last['failedHop'] != null) Text('最近异常可能位于第 ${last["failedHop"]} 跳'),

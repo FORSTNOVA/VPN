@@ -1006,6 +1006,40 @@ void FlutterWindow::HandleLifecycleCall(
     return;
   }
 
+  if (method == "saveBackupPath" || method == "openBackupPath") {
+    const bool save = method == "saveBackupPath";
+    std::vector<wchar_t> path(32768);
+    if (save) {
+      wcscpy_s(path.data(), path.size(), L"SmartVPN.svpn");
+    }
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = GetHandle();
+    dialog.lpstrFilter = L"SmartVPN 加密备份 (*.svpn)\0*.svpn\0";
+    dialog.lpstrTitle = save ? L"保存加密备份" : L"选择加密备份";
+    dialog.lpstrDefExt = L"svpn";
+    dialog.lpstrFile = path.data();
+    dialog.nMaxFile = static_cast<DWORD>(path.size());
+    dialog.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
+                   OFN_DONTADDTORECENT | OFN_HIDEREADONLY |
+                   (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (!(save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog))) {
+      if (CommDlgExtendedError() == 0) {
+        result->Success();
+      } else {
+        result->Error("picker", "无法打开文件选择器");
+      }
+      return;
+    }
+    const std::filesystem::path selected(path.data());
+    if (_wcsicmp(selected.extension().c_str(), L".svpn") != 0) {
+      result->Error("extension", "请选择 .svpn 加密备份文件");
+    } else {
+      result->Success(flutter::EncodableValue(selected.u8string()));
+    }
+    return;
+  }
+
   if (method == "pickGame") {
     std::vector<wchar_t> path(32768);
     OPENFILENAMEW dialog{};

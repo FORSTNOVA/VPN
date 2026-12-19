@@ -1,5 +1,6 @@
 import 'dart:developer' as developer;
 import 'ui/app_groups_dialog.dart';
+import 'ui/backup_center.dart';
 import 'ui/site_routes_dialog.dart';
 import 'ui/startup_tile.dart';
 import 'ui/chain_editor.dart';
@@ -754,11 +755,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final port = _port;
     final token = _token;
     if (port == null || token == null) throw Exception('本地服务尚未启动');
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..findProxy = (_) => 'DIRECT';
     if (route.startsWith('/api/state/watch?')) _watchClient = client;
     try {
       final request = await client.openUrl(
           method, Uri.parse('http://127.0.0.1:$port$route'));
+      request.followRedirects = false;
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
       if (body != null) {
         request.headers.contentType = ContentType.json;
@@ -1888,7 +1892,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _deleteSubscription(SavedSubscription entry) async {
-    final active = entry.url == _savedSubscriptionUrl;
+    final active = entry.url.isNotEmpty && entry.url == _savedSubscriptionUrl;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -2159,6 +2163,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _editSubscription(SavedSubscription entry) async {
     final nameController = TextEditingController(text: entry.label);
     final prefixController = TextEditingController(text: entry.prefix);
+    final linkController = TextEditingController(text: entry.url);
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -2186,6 +2191,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   prefixIcon: Icon(Icons.tag, size: 18),
                 ),
               ),
+              const SizedBox(height:12),
+              TextField(
+                controller: linkController,
+                obscureText: true,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                decoration: InputDecoration(
+                  labelText: entry.url.isEmpty ? '补回订阅原始链接' : '订阅地址或节点链接',
+                  helperText: '保留原订阅 ID。地址更新后请刷新，前缀在重新合并后生效。',
+                  helperMaxLines: 3,
+                  prefixIcon: const Icon(Icons.link, size: 18),
+                ),
+              ),
             ],
           ),
         ),
@@ -2204,19 +2223,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
     final label = nameController.text.trim();
     final prefix = prefixController.text.trim();
+    final link = linkController.text.trim();
+    linkController.dispose();
     nameController.dispose();
     prefixController.dispose();
 
     if (confirmed != true) return;
-    if (label.isEmpty && prefix == entry.prefix) return;
+    if (label.isEmpty && prefix == entry.prefix && link == entry.url) return;
 
     try {
       await _request('POST', '/api/subscriptions/update', body: {
         'id': entry.id,
         'label': label.isNotEmpty ? label : entry.label,
         'prefix': prefix,
+        if (link != entry.url) 'url': link,
       });
-      await _loadSubscriptions();
+      await _loadState();
     } catch (e) {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));

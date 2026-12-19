@@ -266,7 +266,7 @@ impl Store {
             })
             .context("unknown subscription")?)
     }
-    fn cached(&self, id: &str) -> Result<Option<Catalog>> {
+    pub(crate) fn cached(&self, id: &str) -> Result<Option<Catalog>> {
         let raw: Option<String> = self
             .db
             .query_row("SELECT doc FROM catalogs WHERE id=?", [id], |r| r.get(0))

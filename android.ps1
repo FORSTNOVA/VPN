@@ -1,20 +1,15 @@
 ﻿<#
 .SYNOPSIS
-  Builds the Android app: the kernel library first, then the package around it.
+  Builds the Android Rust libraries and packages the Flutter app.
 
 .DESCRIPTION
-  The Android half is two builds that have to happen in this order, because the
-  application contains the service rather than starting it. The Go library —
-  kernel, scheduling and local API — is compiled for the device's architecture
-  and placed among the app's native libraries, and only then is the Flutter
-  application built and packaged around it.
-
-  The library is the reason this is not "flutter build apk" alone: nothing in
-  the Flutter build knows how to produce it, and a package built without it
-  installs and then fails at the first call.
+  The Rust host, engine, core and store are built for the selected ABIs before
+  running Flutter. Use -ParallelBuild for the dev.50 migration app. Both
+  distribution variants check the release signing certificate before packaging.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File android.ps1
+  powershell -ExecutionPolicy Bypass -File android.ps1 -Release
+  powershell -ExecutionPolicy Bypass -File android.ps1 -Release -ParallelBuild
   powershell -ExecutionPolicy Bypass -File android.ps1 -Abi arm64-v8a,x86_64
 #>
 [CmdletBinding()]
@@ -23,7 +18,9 @@ param(
   [string]$NdkVersion = '27.2.12479018',
   [string]$ApiLevel = '26',
   [switch]$NoPub,
-  [switch]$Release
+  [switch]$Release,
+  [switch]$ParallelBuild,
+  [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,7 +67,7 @@ foreach ($oneAbi in $Abi) {
   New-Item -ItemType Directory -Path $out -Force | Out-Null
   $env:CC = Join-Path $ndkBin ($clang + $ApiLevel + '-clang.cmd')
 
-  & "$root/backend-rust/build-distribution.ps1" -Destination $out -Platform $oneAbi -Compiler $env:CC
+  & "$root/backend-rust/build-distribution.ps1" -Destination $out -Platform $oneAbi -Compiler $env:CC -Offline:$Offline
   Remove-Item -LiteralPath (Join-Path $out 'libsmartvpn.so') -Force -ErrorAction SilentlyContinue
 }
 
@@ -88,6 +85,7 @@ try {
              "--android-project-arg=smartvpnAndroidAbi=$($Abi -join ',')",
              "--android-project-arg=smartvpnRustCoreEnabled=true",
              "--android-project-arg=disable-abi-filtering=true")
+  if($ParallelBuild){$options+="--android-project-arg=smartvpnParallel=true"}
   if($NoPub){$options+='--no-pub'}
   & (Join-Path $tools 'flutter/bin/flutter.bat') build apk $mode "--target-platform=$targetPlatforms" @options
   if ($LASTEXITCODE -ne 0) { throw 'the Flutter build failed' }
@@ -103,6 +101,7 @@ if($LASTEXITCODE){throw 'APK backend/ABI verification failed'}
 $version=(Select-String -Path "$frontend/pubspec.yaml" -Pattern '^version:\s*([\w.-]+)').Matches[0].Groups[1].Value
 $out=Join-Path $root 'dist/android'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$dest=Join-Path $out "SmartVPN-$version-$variant-$($Abi -join '_').apk"
+$variantName = if($ParallelBuild){"$variant-parallel"}else{$variant}
+$dest=Join-Path $out "SmartVPN-$version-$variantName-$($Abi -join '_').apk"
 Copy-Item -LiteralPath $apk.FullName -Destination $dest -Force
 Write-Output "package: $dest"

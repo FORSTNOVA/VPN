@@ -172,7 +172,7 @@ public class SmartVpnService extends VpnService {
      */
     private String establish() {
         Builder builder = new Builder();
-        builder.setSession("SmartVPN");
+        builder.setSession(getApplicationInfo().loadLabel(getPackageManager()).toString());
         builder.setMtu(1500);
         try {
             builder.addAddress(TUN_ADDRESS, TUN_PREFIX);

@@ -5856,6 +5856,7 @@ dependencies = [
  "ipnet",
  "percent-encoding",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -5866,6 +5867,7 @@ dependencies = [
  "ureq",
  "url",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]
