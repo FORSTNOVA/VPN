@@ -403,6 +403,8 @@ impl Store {
 }
 
 pub mod traffic;
+#[path = "../../shared/traffic_archive.rs"]
+pub mod traffic_archive;
 
 pub mod raw;
 pub mod raw_traffic;

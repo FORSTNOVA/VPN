@@ -1,4 +1,8 @@
-use crate::{dialer::{BoxedStream, TargetAddr}, router::Router, rule::RuleAction};
+use crate::{
+    dialer::{BoxedStream, TargetAddr},
+    router::Router,
+    rule::RuleAction,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -26,15 +30,52 @@ pub struct FlowCounters {
     pub closed: AtomicBool,
 }
 
+/// Counters for the built-in stability test only. Separate TUN, mixed proxy
+/// and direct rule traffic, including flows already retired from the meter.
+#[derive(Default)]
+struct CheckBytes {
+    up: AtomicU64,
+    down: AtomicU64,
+}
+impl CheckBytes {
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({"up":self.up.load(Relaxed),"down":self.down.load(Relaxed)})
+    }
+}
 #[derive(Default)]
 pub struct Traffic {
+    session: std::sync::OnceLock<uuid::Uuid>,
+    tun_test: Arc<CheckBytes>,
+    proxy_test: Arc<CheckBytes>,
+    direct_test: Arc<CheckBytes>,
     enabled: AtomicBool,
     next: AtomicU64,
+    retired_up: AtomicU64,
+    retired_down: AtomicU64,
     flows: Mutex<BTreeMap<u64, Arc<FlowCounters>>>,
 }
 impl Traffic {
+    pub fn transfer_report(&self) -> serde_json::Value {
+        serde_json::json!({"session":self.session.get_or_init(uuid::Uuid::new_v4).to_string(),
+            "tun":self.tun_test.snapshot(),"proxy":self.proxy_test.snapshot(),"direct":self.direct_test.snapshot()})
+    }
     pub fn enable(&self) {
         self.enabled.store(true, Relaxed);
+    }
+    pub(crate) fn totals(&self) -> (u64, u64, usize) {
+        let flows = self.flows.lock().unwrap();
+        let retired = (
+            self.retired_up.load(Relaxed),
+            self.retired_down.load(Relaxed),
+            0,
+        );
+        flows.values().fold(retired, |(u, d, n), f| {
+            (
+                u.saturating_add(f.upload.load(Relaxed)),
+                d.saturating_add(f.download.load(Relaxed)),
+                n + usize::from(!f.closed.load(Relaxed)),
+            )
+        })
     }
     pub fn snapshot(&self) -> Vec<Arc<FlowCounters>> {
         self.flows.lock().unwrap().values().cloned().collect()
@@ -42,12 +83,17 @@ impl Traffic {
     pub fn acknowledge(&self, completed: &[u64]) {
         let mut flows = self.flows.lock().unwrap();
         for id in completed {
-            flows.remove(id);
+            if let Some(flow) = flows.remove(id) {
+                self.retired_up
+                    .fetch_add(flow.upload.load(Relaxed), Relaxed);
+                self.retired_down
+                    .fetch_add(flow.download.load(Relaxed), Relaxed);
+            }
         }
     }
 }
 
-pub(crate) struct Meter(Option<Arc<FlowCounters>>);
+pub(crate) struct Meter(Option<Arc<FlowCounters>>, Option<Arc<CheckBytes>>);
 impl Meter {
     pub fn open(
         router: &Router,
@@ -57,9 +103,35 @@ impl Meter {
         target: TargetAddr,
         action: &RuleAction,
     ) -> io::Result<Self> {
+        Self::open_source(router, src, dst, udp, target, action, false)
+    }
+    pub(crate) fn open_source(
+        router: &Router,
+        src: SocketAddr,
+        dst: SocketAddr,
+        udp: bool,
+        target: TargetAddr,
+        action: &RuleAction,
+        mixed: bool,
+    ) -> io::Result<Self> {
         if !router.traffic.enabled.load(Relaxed) {
-            return Ok(Self(None));
+            return Ok(Self(None, None));
         }
+        let counter = match &target {
+            TargetAddr::Domain(h, 443)
+                if h.trim_end_matches('.')
+                    .eq_ignore_ascii_case("speed.cloudflare.com") =>
+            {
+                Some(if matches!(action, RuleAction::Direct) {
+                    router.traffic.direct_test.clone()
+                } else if mixed {
+                    router.traffic.proxy_test.clone()
+                } else {
+                    router.traffic.tun_test.clone()
+                })
+            }
+            _ => None,
+        };
         let app = match &router.process_resolver {
             Some(resolver) => resolver.try_resolve(src, dst, udp)?,
             None => None,
@@ -87,14 +159,20 @@ impl Meter {
             .lock()
             .unwrap()
             .insert(id, flow.clone());
-        Ok(Self(Some(flow)))
+        Ok(Self(Some(flow), counter))
     }
     pub fn up(&self, n: usize) {
+        if let Some(c) = &self.1 {
+            c.up.fetch_add(n as u64, Relaxed);
+        }
         if let Some(flow) = &self.0 {
             flow.upload.fetch_add(n as u64, Relaxed);
         }
     }
     pub fn down(&self, n: usize) {
+        if let Some(c) = &self.1 {
+            c.down.fetch_add(n as u64, Relaxed);
+        }
         if let Some(flow) = &self.0 {
             flow.download.fetch_add(n as u64, Relaxed);
         }

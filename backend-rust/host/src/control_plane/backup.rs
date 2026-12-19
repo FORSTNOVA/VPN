@@ -97,6 +97,7 @@ fn parse(config: &Value) -> Result<PersistedState> {
     let mut parsed: PersistedState = serde_json::from_value(config.clone())
         .map_err(|_| anyhow::anyhow!("备份格式与 Android 客户端不兼容"))?;
     parsed.connection_mode = "vpn".into();
+    parsed.tuning = smartvpn_engine::adaptive::Tuning::parse(json!(parsed.tuning))?;
     parsed.sealed_subscription_url.clear();
     parsed.events.clear();
     parsed.regions.clear();

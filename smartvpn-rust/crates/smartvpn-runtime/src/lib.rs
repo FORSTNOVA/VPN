@@ -20,6 +20,13 @@ mod site_routes;
 pub mod config;
 mod direct;
 mod history;
+mod background;
+#[path = "../../../../shared/traffic_archive.rs"]
+mod traffic_archive;
+#[path = "../../../../shared/traffic_api.rs"]
+mod traffic_api;
+#[path = "../../../../shared/tasks.rs"]
+mod tasks;
 mod http;
 mod metrics;
 mod monitor;
@@ -242,6 +249,9 @@ impl Runtime {
             let sampling_plane = plane.clone();
             let sampling_error = Arc::new(Mutex::new(None));
             let last_error = sampling_error.clone();
+            let have_db = sampler.is_some();
+            let tasks = tasks::Tasks::default();
+            let mut history_check: Option<std::time::Instant> = None;
             let sampler = sampler.map(|mut db| {
                 thread::spawn(move || -> Result<()> {
                     #[cfg(feature = "smartvpn-engine")]
@@ -303,6 +313,15 @@ impl Runtime {
             loop {
                 if maintenance.elapsed() >= Duration::from_secs(1) {
                     maintenance = std::time::Instant::now();
+                    if have_db
+                        && history_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
+                    {
+                        history_check = Some(maintenance);
+                        let dir = store.dir.clone();
+                        thread::spawn(move || {
+                            let _ = traffic_api::maintain(&dir, false);
+                        });
+                    }
                     // Background housekeeping must not own the lifetime of the
                     // loopback API. A failed status/read is retried next tick.
                     let result = (|| -> Result<()> {
@@ -411,17 +430,54 @@ impl Runtime {
                     }
                     continue;
                 }
-                if req.method().as_str() == "POST"
+                let authorized = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth);
+                if authorized
                     && matches!(
-                        req.url().split('?').next(),
-                        Some("/api/cfnext/optimize" | "/api/cfnext/ingress" | "/api/nodes/cdn" | "/api/nodes/warp" | "/api/nodes/chain/stage" | "/api/nodes/chain/probe" | "/api/nodes/chain/speed" | "/api/nodes/ip" | "/api/nodes/capabilities" | "/api/nodes/platforms")
+                        (req.method().as_str(), req.url()),
+                        ("GET", "/api/tasks") | ("POST", "/api/tasks/cancel")
                     )
-                    && req
-                        .headers()
-                        .iter()
-                        .any(|h| h.field.equiv("Authorization") && h.value.as_str() == auth)
                 {
-                    let task = prepare_probe(&mut req, &store, &plane);
+                    let value = if req.method().as_str() == "GET" {
+                        tasks.list()
+                    } else {
+                        let id = serde_json::from_reader::<_, Value>(req.as_reader().take(1024))
+                            .ok()
+                            .and_then(|v| v["id"].as_u64())
+                            .unwrap_or(0);
+                        tasks.cancel(id)
+                    };
+                    respond(req, 200, serde_json::to_vec(&value)?);
+                    continue;
+                }
+                let background = have_db && background::handles(req.method().as_str(), req.url());
+                if (background
+                    || (req.method().as_str() == "POST"
+                        && matches!(
+                            req.url().split('?').next(),
+                            Some(
+                                "/api/cfnext/optimize"
+                                    | "/api/cfnext/ingress"
+                                    | "/api/nodes/cdn"
+                                    | "/api/nodes/warp"
+                                    | "/api/nodes/chain/stage"
+                                    | "/api/nodes/chain/probe"
+                                    | "/api/nodes/chain/speed"
+                                    | "/api/nodes/ip"
+                                    | "/api/nodes/capabilities"
+                                    | "/api/nodes/platforms"
+                            )
+                        )))
+                    && authorized
+                {
+                    let task = if background {
+                        let last = sampling_error.lock().unwrap().clone();
+                        background::prepare(&mut req, &store, &plane, &tasks, last)
+                    } else {
+                        prepare_probe(&mut req, &store, &plane)
+                    };
                     match task {
                         Ok(job) => match pending.try_send((req, job)) {
                             Ok(()) => (),
@@ -700,6 +756,25 @@ fn prepare_probe<P: TunnelDataPlane>(
             smartvpn_engine_core::default_latency_target(node).to_owned(),
         _ => target,
     };
+    #[cfg(feature = "smartvpn-engine")]
+    let retry = if args.get("url").is_none() {
+        let alternate = match target.as_str() {
+            smartvpn_engine_core::DEFAULT_LATENCY_URL => {
+                Some(smartvpn_engine_core::CDN_LATENCY_URL)
+            }
+            smartvpn_engine_core::CDN_LATENCY_URL => Some("https://www.google.com/generate_204"),
+            _ => None,
+        };
+        alternate.and_then(|url| {
+            let nodes = chain.as_ref().ok()?.clone();
+            Some((
+                url,
+                plane.lock().unwrap().probe_job(nodes, url.into()).ok()?,
+            ))
+        })
+    } else {
+        None
+    };
     let job = chain.and_then(|nodes| plane.lock().unwrap().probe_job(nodes, target.clone()));
     let db = store::existing_connection(&store.dir, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     Ok(Box::new(move || {
@@ -710,6 +785,27 @@ fn prepare_probe<P: TunnelDataPlane>(
             json!([hops, backups])
         };
         let mut row = json!({"hops":hops,"backups":backups,"measured":measured,"target":target});
+        #[cfg(feature = "smartvpn-engine")]
+        let result = match (result, retry) {
+            (Err(e), Some((url, run)))
+                if e.downcast_ref::<smartvpn_engine_core::LatencyError>()
+                    .is_some_and(|e| {
+                        e.first_ms().is_none()
+                            && !matches!(e.stage, "准备代理路径" | "校验测速网址")
+                    }) =>
+            {
+                row["primaryTarget"] = json!(target);
+                row["target"] = json!(url);
+                row["primaryFailureStage"] = json!(
+                    e.downcast_ref::<smartvpn_engine_core::LatencyError>()
+                        .unwrap()
+                        .stage
+                );
+                row["primaryError"] = json!(http::redact(&e.to_string()));
+                run()
+            }
+            (result, _) => result,
+        };
         match result {
             Ok((first, warm)) => {
                 row["delay"] = json!(first);
@@ -719,6 +815,14 @@ fn prepare_probe<P: TunnelDataPlane>(
                 row["error"] = json!(http::redact(&e.to_string()));
                 #[cfg(feature = "smartvpn-engine")]
                 {
+                    if let Some(first) = e
+                        .downcast_ref::<smartvpn_engine_core::LatencyError>()
+                        .and_then(|e| e.first_ms())
+                    {
+                        row["delay"] = json!(first);
+                        row["warmError"] = row["error"].take();
+                        row["warmDelay"] = Value::Null;
+                    }
                     row["failureStage"] = json!(e.downcast_ref::<smartvpn_engine_core::LatencyError>()
                         .map_or("准备代理路径", |failure| failure.stage));
                 }
@@ -1083,7 +1187,9 @@ fn connect_saved(plane: &mut impl TunnelDataPlane, store: &mut Store, mixed_port
     let profile = {
         let mut config = profile;
         config["tun"] = json!(wintun.is_some());
-        json!({"directory":store.dir,"config":config,"wintunPath":wintun})
+        let strict = store.pref("tuning")?["strictExit"] == true
+            && store.pref("adaptive")?["mode"] == "fixed";
+        json!({"directory":store.dir,"config":config,"wintunPath":wintun,"strictStart":strict})
     };
     store.direct.mounted = if use_downloaded
         && (settings["domesticWeb"] == true
@@ -1317,6 +1423,35 @@ fn route<P: TunnelDataPlane>(
     }
     match (method.as_str(), path.as_str()) {
         #[cfg(feature = "smartvpn-engine")]
+        ("GET", "/api/diagnostics/transfer") => json_reply(
+            200,
+            plane
+                .adaptive_router()
+                .map(|(r, _)| r.traffic.transfer_report())
+                .unwrap_or_else(|| json!({"disconnected":true})),
+        ),
+        #[cfg(feature = "smartvpn-engine")]
+        ("GET", "/api/diagnostics/replay") => json_reply(
+            200,
+            plane
+                .tunnel_health()
+                .map(|h| h.replay())
+                .unwrap_or_else(|| json!({"captures":[]})),
+        ),
+        #[cfg(feature = "smartvpn-engine")]
+        ("GET", "/api/tuning") => json_reply(
+            200,
+            json!(smartvpn_engine_core::adaptive::Tuning::parse(
+                store.pref("tuning")?
+            )?),
+        ),
+        #[cfg(feature = "smartvpn-engine")]
+        ("PUT", "/api/tuning") => {
+            let value = json!(smartvpn_engine_core::adaptive::Tuning::parse(data()?)?);
+            adaptive::update(&*plane, store, "tuning", &value)?;
+            json_reply(200, value)
+        }
+        #[cfg(feature = "smartvpn-engine")]
         ("PUT", "/api/adaptive") => {
             let policy = smartvpn_engine_core::adaptive::Policy::parse(data()?)?;
             adaptive::update(&*plane, store, "adaptive", &json!(policy))?;
@@ -1345,6 +1480,7 @@ fn route<P: TunnelDataPlane>(
                     state["tunnelHealth"] = health.report();
                 }
                 state["adaptive"] = store.pref("adaptive")?;
+                state["tuning"] = store.pref("tuning")?;
                 if let Some((r, _)) = plane.adaptive_router() {
                     state["routing"] = r.adaptive.report();
                     state["dnsStats"] = r.dns_report();
@@ -2355,6 +2491,32 @@ mod tests {
         }
         mock.join().unwrap();
         runtime.stop()
+    }
+
+    #[test]
+    fn maintenance_rejects_vacuum_while_connected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let plane = OnlinePlane(Controller {
+            port: 0,
+            secret: String::new(),
+        });
+        // Exercise the production worker path, including the on-disk sampler.
+        let service = Runtime::start(Arc::new(Mutex::new(plane)), dir.path())?;
+        let response = http::agent()
+            .post(&format!(
+                "http://{}/api/traffic/storage",
+                service.bootstrap.address
+            ))
+            .set(
+                "Authorization",
+                &format!("Bearer {}", service.bootstrap.token),
+            )
+            .send_json(json!({"confirm":true,"compact":true}));
+        let Err(ureq::Error::Status(400, reply)) = response else {
+            panic!("live database compaction was not refused");
+        };
+        assert!(reply.into_string()?.contains("断开 VPN"));
+        service.stop()
     }
 
     #[test]

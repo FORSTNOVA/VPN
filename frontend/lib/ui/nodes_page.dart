@@ -608,6 +608,8 @@ extension _NodesPage on _HomePageState {
 
     final measurements = Wrap(children: [
       PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
+      TextButton(onPressed:()=>_compareNode(node.name),child:const Text('分段诊断')),
+      TextButton(onPressed:()=>_editRate(node.name),child:Text('倍率 ×${_nodeRate(node.name)}')),
       PathSpeedButton(book: _speeds, hops: [node.name]),
       if (node.network == 'ws' && (node.tls || node.type == 'trojan') &&
           const {'vless', 'vmess', 'trojan'}.contains(node.type))

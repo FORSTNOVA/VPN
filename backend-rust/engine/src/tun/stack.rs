@@ -352,7 +352,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
         sniff(&mut stream, &mut prefix).await?
     };
     match router
-        .dial_tcp(flow.src, &TargetAddr::Ip(flow.dst), host.as_deref())
+        .dial_metered(flow.src, &TargetAddr::Ip(flow.dst), host.as_deref(), None)
         .await?
     {
         RouteResult::Reject => Err(io::Error::new(

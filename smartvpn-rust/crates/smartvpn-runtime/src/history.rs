@@ -90,7 +90,7 @@ pub fn query(
         _ => anyhow::bail!("invalid group"),
     };
     ensure!((1..=1000).contains(&limit), "invalid limit");
-    let filter = "WHERE substr(hour,1,length(?1))=?1 AND (?2 IS NULL OR app=?2)";
+    let filter = "WHERE hour>=?1 AND hour<(?1 || '~') AND (?2 IS NULL OR app=?2)";
     let (up,down,count,rows):(i64,i64,i64,i64)=s.db.query_row(&format!("SELECT coalesce(sum(upload),0),coalesce(sum(download),0),count(distinct id),count(distinct {key}) FROM traffic_history {filter}"),params![date,app],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let details = if group == "app" {
         "'','','',''"

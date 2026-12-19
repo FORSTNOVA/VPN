@@ -20,6 +20,7 @@ extension _SubscriptionPage on _HomePageState {
     final enabledCount = _savedSubscriptions.where((s) => s.enabled).length;
 
     return _PageBody(children: [
+      ..._quotaWarnings(),
       // 1. Multi-Subscription Management & Merge
       _SectionHeader(
         title: '多订阅管理与合并',
@@ -46,7 +47,7 @@ extension _SubscriptionPage on _HomePageState {
                 label: const Text('切回合并主源'),
               ),
             FilledButton.icon(
-              onPressed: (_busy || enabledCount == 0)
+              onPressed: (_busy || _subscriptionBusy || enabledCount == 0)
                   ? null
                   : _mergeAllSubscriptions,
               icon: const Icon(Icons.merge_type_rounded, size: 16),
@@ -169,7 +170,7 @@ extension _SubscriptionPage on _HomePageState {
               ),
               OutlinedButton.icon(
                 onPressed:
-                    _busy ? null : (_connected ? _refreshNodes : _fetchNodes),
+                    _busy || _subscriptionBusy ? null : (_connected ? _refreshNodes : _fetchNodes),
                 icon: const Icon(Icons.cloud_download_outlined, size: 16),
                 label: Text(_hasFetchedNodes ? '重新获取节点' : '获取节点'),
               ),

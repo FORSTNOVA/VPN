@@ -24,10 +24,15 @@ import 'package:flutter/services.dart';
 
 import 'models.dart';
 import 'tokens.dart';
+import 'stability_run.dart';
 
 export 'models.dart';
 
 part 'ui/checks_page.dart';
+part 'ui/quality.dart';
+part 'ui/ledger.dart';
+part 'ui/diagnostic_tools.dart';
+part 'ui/stability.dart';
 part 'ui/tunnel_health.dart';
 part 'ui/adaptive.dart';
 part 'ui/connect_page.dart';
@@ -145,6 +150,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _foreground = true;
   bool _refreshingState = false;
   bool _pathLoading = false;
+  StabilityRun? _lastTransfer;
+  final _foregroundChecks=<String>{};
+  bool get _subscriptionBusy=>_foregroundChecks.contains('subscription');
+  Map<String,dynamic> _tuning=const {};
   Map<String, dynamic> _adaptive = const {};
   Map<String, dynamic> _routing = const {};
   Map<String, dynamic> _dnsStats = const {};
@@ -183,6 +192,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _localFailure = null;
     _serviceExit = null;
     _tunnelHealth = state['tunnelHealth'] as Map<String, dynamic>? ?? const {};
+    _tuning=state['tuning'] as Map<String,dynamic>? ?? const {};
     _adaptive = state['adaptive'] as Map<String, dynamic>? ?? const {};
     _routing = state['routing'] as Map<String, dynamic>? ?? const {};
     _dnsStats = state['dnsStats'] as Map<String, dynamic>? ?? const {};
@@ -1238,12 +1248,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshNodes() async {
+    if (_subscriptionBusy) return;
     setState(() {
-      _busy = true;
       _error = null;
     });
     try {
-      final value = await _request('POST', '/api/nodes/refresh');
+      final value = await _observed('subscription','/api/nodes/refresh');
       if (mounted) {
         _applyNodes(value);
         await _loadProbes();
@@ -1252,19 +1262,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _fetchNodes() async {
+    if (_subscriptionBusy) return;
     setState(() {
-      _busy = true;
       _error = null;
     });
     try {
       await _saveSettings();
-      final value = await _request('POST', '/api/nodes/fetch');
+      final value = await _observed('subscription','/api/nodes/fetch');
       if (mounted) {
         _applyNodes(value);
         await _loadProbes();
@@ -1283,8 +1291,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           _error = e.toString().replaceFirst('Exception: ', '');
         });
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1616,7 +1622,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _error = null;
     });
     try {
-      final value = await _request('POST', '/api/diagnose');
+      final value = await _observed('diagnose','/api/diagnose');
       if (!mounted) return;
       setState(() => _diagnose = DiagnoseReport.fromJson(value));
     } catch (e) {
@@ -1638,7 +1644,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _speed = null;
     });
     try {
-      final value = await _request('POST', '/api/speedtest',
+      final value = await _observed('speedtest','/api/speedtest',
           body: {'megaBytes': _speedMegaBytes});
       if (!mounted) return;
       final speed = value['speed'] as Map<String, dynamic>? ?? const {};
@@ -1975,12 +1981,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _mergeAllSubscriptions() async {
+    if (_subscriptionBusy) return;
     setState(() {
-      _busy = true;
       _error = null;
     });
     try {
-      final value = await _request('POST', '/api/subscriptions/merge');
+      final value = await _observed('subscription','/api/subscriptions/merge');
       final nodes = (value['nodes'] as num?)?.toInt() ?? 0;
       final warnings = value['warnings'] as List? ?? const [];
       _savedSubscriptionUrl = '__merged__';
@@ -1997,8 +2003,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -2044,12 +2048,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshSingleSubscription(SavedSubscription entry) async {
+    if (_subscriptionBusy) return;
     setState(() {
-      _busy = true;
       _error = null;
     });
     try {
-      final res = await _request('POST', '/api/subscriptions/refresh', body: {
+      final res = await _observed('subscription','/api/subscriptions/refresh', body: {
         'id': entry.id,
       });
       if (_isMergedSubscription) await _loadNodes();
@@ -2069,8 +2073,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (mounted) {
         setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -2078,7 +2080,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_quotaRefreshingId != null) return;
     setState(() => _quotaRefreshingId = entry.id);
     try {
-      await _request('POST', '/api/subscriptions/quota', body: {
+      await _observed('subscription','/api/subscriptions/quota', body: {
         'id': entry.id,
       });
       await _loadSubscriptions();
@@ -3393,6 +3395,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       ),
       const Divider(height: 1),
+      if (_foregroundChecks.isNotEmpty)
+        _CheckStrip(request:_request, kinds:Set.of(_foregroundChecks)),
       if (_connectionIssue case final issue?)
         Padding(
           padding: EdgeInsets.fromLTRB(narrow ? 14 : 28, 12, narrow ? 14 : 28, 0),

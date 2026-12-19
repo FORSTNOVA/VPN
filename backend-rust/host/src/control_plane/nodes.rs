@@ -38,8 +38,8 @@ fn latency_row(target: &str, result: Result<(i64, i64), smartvpn_engine::Latency
     }
 }
 
-// Only the single-node diagnostic can retry another HTTPS target. A chain must
-// describe its own measured path, and a successful first request is never lost.
+// Built-in targets may fail independently of the route. Keep the exact
+// outbound and preserve any successful first request (even if reuse failed).
 pub(super) async fn probe_path(
     router: &smartvpn_engine::router::Router,
     target: &str,
@@ -50,7 +50,14 @@ pub(super) async fn probe_path(
         // Cloudflare-hosted relays need an independent service even on retry.
         _ => "https://www.google.com/generate_204",
     };
-    probe_endpoints(router, target, single.then_some(alternate)).await
+    let builtin = matches!(
+        target,
+        smartvpn_engine::DEFAULT_LATENCY_URL | smartvpn_engine::CDN_LATENCY_URL
+    );
+    if single || !builtin {
+        return probe_endpoints(router, target, builtin.then_some(alternate)).await;
+    }
+    probe_with_budget(router, target, Some(alternate), 9000, 12000).await
 }
 
 async fn probe_endpoints(
@@ -58,8 +65,23 @@ async fn probe_endpoints(
     target: &str,
     alternate: Option<&str>,
 ) -> Value {
+    probe_with_budget(
+        router,
+        target,
+        alternate,
+        if alternate.is_some() { 6000 } else { 12000 },
+        8000,
+    )
+    .await
+}
+async fn probe_with_budget(
+    router: &smartvpn_engine::router::Router,
+    target: &str,
+    alternate: Option<&str>,
+    first_budget: u64,
+    total: u64,
+) -> Value {
     let started = tokio::time::Instant::now();
-    let first_budget = if alternate.is_some() { 6000 } else { 12000 };
     let first = measure(router, first_budget, target).await;
     let Some(backup) = alternate else {
         return latency_row(target, first);
@@ -70,9 +92,9 @@ async fn probe_endpoints(
         }
         other => return latency_row(target, other),
     };
-    // At most 8 s in total, including a single new connection to the second
+    // Respect the total deadline, including a single new connection to the second
     // endpoint. Both requests still use the same named outbound.
-    let remaining = 8000_u64.saturating_sub(started.elapsed().as_millis() as u64);
+    let remaining = total.saturating_sub(started.elapsed().as_millis() as u64);
     if remaining == 0 {
         return latency_row(target, Err(err));
     }

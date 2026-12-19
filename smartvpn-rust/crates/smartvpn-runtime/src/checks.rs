@@ -1,3 +1,4 @@
+use crate::tasks::Progress;
 use crate::{store::web_url, Controller, PlaneStatus};
 use anyhow::{ensure, Context, Result};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -94,6 +95,18 @@ pub fn site(agent: &ureq::Agent, name: &str, url: &str) -> Value {
     }
 }
 pub fn diagnose(c: &Controller, status: PlaneStatus, dir: &std::path::Path) -> Result<Value> {
+    diagnosis(c, status, dir, None)
+}
+pub fn diagnosis(
+    c: &Controller,
+    status: PlaneStatus,
+    dir: &std::path::Path,
+    progress: Option<&Progress>,
+) -> Result<Value> {
+    if let Some(p) = progress {
+        p.check()?;
+        p.begin("核对出口", 0);
+    }
     let agent = through_mixed(status.mixed_port)?;
     let egress = (|| -> Result<Value> {
         let r = agent
@@ -113,6 +126,10 @@ pub fn diagnose(c: &Controller, status: PlaneStatus, dir: &std::path::Path) -> R
             json!({"ipv6":addr})
         })
     })();
+    if let Some(p) = progress {
+        p.check()?;
+        p.begin("站点连通性", 0);
+    }
     Ok(
         json!({"node":c.active_leaf()?,"temporary":false,"egress":match egress{Ok(v)=>v,Err(e)=>json!({"error":e.to_string()})},
         "sites":[site(&agent,"YouTube",&target(dir)?)]}),
@@ -129,7 +146,20 @@ pub fn download_speed(dir: &std::path::Path, port: u16, mb: u64) -> Result<Value
 }
 
 fn download(agent: &ureq::Agent, origin: &str, mb: u64, window: Duration) -> Result<Value> {
+    observed_download(agent, origin, mb, window, None)
+}
+fn observed_download(
+    agent: &ureq::Agent,
+    origin: &str,
+    mb: u64,
+    window: Duration,
+    stats: Option<&Progress>,
+) -> Result<Value> {
     use std::io::Read;
+    if let Some(p) = stats {
+        p.check()?;
+        p.begin("下载", mb * 1_000_000);
+    }
     ensure!(matches!(mb, 10 | 30 | 100), "invalid speed test size");
     let quota = mb * 1_000_000 / 2;
     let url = format!("{origin}/__down?bytes={quota}");
@@ -150,11 +180,17 @@ fn download(agent: &ureq::Agent, origin: &str, mb: u64, window: Duration) -> Res
                 .take(quota);
             let mut buf = [0; 32768];
             while Instant::now() < deadline {
+                if let Some(p) = stats {
+                    p.check()?;
+                }
                 let count = reader.read(&mut buf)?;
                 if count == 0 {
                     break;
                 }
                 received += count as u64;
+                if let Some(p) = stats {
+                    p.add(count as u64);
+                }
             }
             Ok(())
         })();
@@ -177,18 +213,45 @@ fn download(agent: &ureq::Agent, origin: &str, mb: u64, window: Duration) -> Res
 }
 
 pub fn speed(dir: &std::path::Path, port: u16, mb: u64) -> Result<Value> {
+    observed_speed(dir, port, mb, None)
+}
+pub fn observed_speed(
+    dir: &std::path::Path,
+    port: u16,
+    mb: u64,
+    stats: Option<&Progress>,
+) -> Result<Value> {
     use std::io::{self, Read};
+    struct Body<'a>(Option<&'a Progress>);
+    impl Read for Body<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(p) = self.0 {
+                p.check()?;
+                p.add(out.len() as u64);
+            }
+            out.fill(0);
+            Ok(out.len())
+        }
+    }
+    ensure!(matches!(mb, 10 | 30 | 100), "invalid speed test size");
     let origin = endpoint(dir, "speed-origin.txt", "https://speed.cloudflare.com")?;
     let origin = origin.trim_end_matches('/');
     let agent = through_mixed(port)?;
-    let mut sample = download(&agent, origin, mb, SPEED_WINDOW)?;
+    let mut sample = observed_download(&agent, origin, mb, SPEED_WINDOW, stats)?;
     let up = mb * 1_000_000 / 3;
+    if let Some(p) = stats {
+        p.check()?;
+        p.begin("上传", up);
+    }
     let start = Instant::now();
     let result = agent
         .post(&format!("{origin}/__up"))
         .timeout(SPEED_WINDOW)
         .set("Content-Length", &up.to_string())
-        .send(io::repeat(0).take(up));
+        .send(Body(stats).take(up));
+    if let Some(p) = stats {
+        p.check()?;
+    }
     let up_time = start.elapsed();
     let confirmed = match result {
         Ok(_) => up,

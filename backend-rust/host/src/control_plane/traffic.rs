@@ -1,10 +1,7 @@
-use super::{query_param, state::RuntimeState};
+use super::state::RuntimeState;
 use serde_json::{json, Value};
 use smartvpn_engine::traffic::Traffic;
-use smartvpn_store::{
-    traffic::{TrafficHistoryReport, TrafficSample},
-    Store,
-};
+use smartvpn_store::{traffic::TrafficSample, Store};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::Instant,
@@ -80,11 +77,15 @@ impl Monitor {
         }
         let now = chrono::Local::now();
         self.db
-            .record_traffic(
+            .record_traffic_snapshot(
                 &session.key,
                 &samples,
                 &now.format("%Y-%m-%dT%H").to_string(),
                 now.timestamp(),
+                &finished
+                    .iter()
+                    .map(|id| format!("{}:{id}", session.key))
+                    .collect::<Vec<_>>(),
             )
             .map_err(|e| e.to_string())?;
         session.source.acknowledge(&finished);
@@ -101,50 +102,6 @@ impl Monitor {
         self.sample()?;
         self.session = None;
         Ok(())
-    }
-    pub(super) fn history(&self, query: &str) -> Result<Value, String> {
-        let period = query_param(query, "period").unwrap_or_else(|| "day".into());
-        let (fmt, suffix) = match period.as_str() {
-            "hour" => ("%Y-%m-%dT%H", ":00"),
-            "day" => ("%Y-%m-%d", "T00:00"),
-            "month" => ("%Y-%m", "-01T00:00"),
-            "year" => ("%Y", "-01-01T00:00"),
-            _ => return Err("invalid period".into()),
-        };
-        let date = query_param(query, "date")
-            .unwrap_or_else(|| chrono::Local::now().format(fmt).to_string());
-        chrono::NaiveDateTime::parse_from_str(&format!("{date}{suffix}"), "%Y-%m-%dT%H:%M")
-            .map_err(|e| e.to_string())?;
-        let group = query_param(query, "group").unwrap_or_else(|| "app".into());
-        let number = |key, default| {
-            query_param(query, key)
-                .map(|s| s.parse::<i64>())
-                .transpose()
-                .map(|n| n.unwrap_or(default))
-                .map_err(|e| e.to_string())
-        };
-        let offset = number("offset", 0)?;
-        let limit = number("limit", 100)?;
-        if !matches!(group.as_str(), "app" | "connection")
-            || offset < 0
-            || !(1..=200).contains(&limit)
-        {
-            return Err("invalid history group or page".into());
-        }
-        let report = TrafficHistoryReport {
-            period,
-            date,
-            group,
-            timezone: "local".into(),
-            offset,
-            limit,
-            ..Default::default()
-        };
-        let result = self
-            .db
-            .read_traffic_history(report, &query_param(query, "app").unwrap_or_default())
-            .map_err(|e| e.to_string())?;
-        Ok(json!(result))
     }
 }
 

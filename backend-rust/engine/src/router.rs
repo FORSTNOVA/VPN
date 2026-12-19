@@ -390,9 +390,42 @@ impl Router {
         sniffed_host: Option<&str>,
         listener: Option<SocketAddr>,
     ) -> io::Result<RouteResult> {
+        self.dial_inner(src, target, sniffed_host, listener, false)
+            .await
+    }
+    pub(crate) async fn dial_metered(
+        &self,
+        src: SocketAddr,
+        target: &TargetAddr,
+        sniffed_host: Option<&str>,
+        listener: Option<SocketAddr>,
+    ) -> io::Result<RouteResult> {
+        self.dial_inner(src, target, sniffed_host, listener, true)
+            .await
+    }
+    async fn dial_inner(
+        &self,
+        src: SocketAddr,
+        target: &TargetAddr,
+        sniffed_host: Option<&str>,
+        listener: Option<SocketAddr>,
+        metered: bool,
+    ) -> io::Result<RouteResult> {
         let (action, destination) = self
             .route(src, target, sniffed_host, listener, false)
             .await?;
+        if metered {
+            if let RuleAction::Proxy(tag) = action {
+                if let Some(ticket) = self.adaptive.pin(tag)? {
+                    let result = ticket.dialer.dial_tcp(&destination).await;
+                    self.adaptive.outcome(&ticket, result.is_ok());
+                    return Ok(RouteResult::Connected {
+                        action: RuleAction::Proxy(ticket.label()),
+                        stream: result?,
+                    });
+                }
+            }
+        }
         let outbound: &dyn OutboundDialer = match action {
             RuleAction::Reject => return Ok(RouteResult::Reject),
             RuleAction::Direct => &DirectDialer,

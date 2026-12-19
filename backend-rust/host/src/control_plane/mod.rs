@@ -11,6 +11,11 @@ mod node_uri;
 mod china;
 mod regions;
 mod traffic;
+use smartvpn_store::traffic_archive;
+#[path = "../../../../shared/traffic_api.rs"]
+mod traffic_api;
+#[path = "../../../../shared/tasks.rs"]
+mod tasks;
 pub mod nodes;
 #[path = "../../../../shared/game_migration.rs"]
 mod game_migration;
@@ -87,12 +92,19 @@ fn original_node_share(state: &RuntimeState, name: &str) -> anyhow::Result<subs:
     inline_original(&sub.url)
 }
 
+enum MergeRequest<'a> {
+    Scheduled,
+    Subscriptions(&'a tasks::Progress),
+    Nodes(&'a tasks::Progress),
+}
+
 pub struct ControlPlane {
     pub port: u16,
     pub token: String,
     pub state: Arc<Mutex<RuntimeState>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     merge_lock: Mutex<()>,
+    tasks: tasks::Tasks,
 }
 
 impl ControlPlane {
@@ -123,6 +135,7 @@ impl ControlPlane {
             state,
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             merge_lock: Mutex::new(()),
+            tasks: Default::default(),
         });
 
         let state_ref = Arc::downgrade(&cp.state);
@@ -147,9 +160,17 @@ impl ControlPlane {
         tokio::spawn(async move {
             let mut last_check = std::time::Instant::now();
             let mut last_merge_attempt = 0;
+            let mut maintenance: Option<std::time::Instant> = None;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 let Some(cp) = weak.upgrade() else { break };
+                if maintenance.is_none_or(|at| at.elapsed().as_secs() >= 3600) {
+                    maintenance = Some(std::time::Instant::now());
+                    let dir = cp.state.lock().await.home.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = traffic_api::maintain(&dir, true);
+                    });
+                }
                 let (merge, check) = {
                     let st = cp.state.lock().await;
                     let hours = st.persisted.auto_merge_hours;
@@ -169,7 +190,7 @@ impl ControlPlane {
                 };
                 if merge {
                     last_merge_attempt = chrono::Utc::now().timestamp();
-                    let res = cp.handle_sub_merge(true).await;
+                    let res = cp.handle_sub_merge(MergeRequest::Scheduled).await;
                     if !res.status().is_success() {
                         cp.state.lock().await.push_event(
                             "subscription",
@@ -291,7 +312,7 @@ impl ControlPlane {
             Err(_) => return text_resp(StatusCode::BAD_REQUEST, "body too large\n"),
         };
 
-        match (method, path.as_str()) {
+        match (method.clone(), path.as_str()) {
             (
                 Method::POST,
                 "/api/backup/export" | "/api/backup/preview" | "/api/backup/restore",
@@ -327,6 +348,7 @@ impl ControlPlane {
                 let mut report = st.state_json();
                 report["tunnelHealth"] = st.tunnel_health.report();
                 report["adaptive"] = json!(st.persisted.adaptive);
+                report["tuning"] = json!(st.persisted.tuning);
                 if let Some(router) = st
                     .tun_handle
                     .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
@@ -345,6 +367,26 @@ impl ControlPlane {
                     }
                 }
                 json_resp(StatusCode::OK, report)
+            }
+            (Method::GET, "/api/tuning") => json_resp(
+                StatusCode::OK,
+                json!(self.state.lock().await.persisted.tuning),
+            ),
+            (Method::PUT, "/api/tuning") => {
+                let tuning = match serde_json::from_slice(&body)
+                    .map_err(std::io::Error::from)
+                    .and_then(smartvpn_engine::adaptive::Tuning::parse)
+                {
+                    Ok(v) => v,
+                    Err(e) => return text_resp(StatusCode::BAD_REQUEST, &e.to_string()),
+                };
+                let mut st = self.state.lock().await;
+                let previous = st.persisted.clone();
+                st.persisted.tuning = tuning;
+                if let Err(e) = tunnel::commit_routing(&mut st, previous) {
+                    return text_resp(StatusCode::CONFLICT, &e);
+                }
+                json_resp(StatusCode::OK, json!(st.persisted.tuning))
             }
             (Method::PUT, "/api/adaptive") => {
                 let policy = match serde_json::from_slice(&body)
@@ -414,9 +456,6 @@ impl ControlPlane {
             (Method::GET, "/api/nodes") => {
                 let st = self.state.lock().await;
                 json_resp(StatusCode::OK, self.nodes_payload(&st))
-            }
-            (Method::POST, "/api/nodes/refresh") | (Method::POST, "/api/nodes/fetch") => {
-                self.handle_nodes_fetch().await
             }
             (Method::PUT, "/api/nodes/select") => self.handle_select_node(&body).await,
             (Method::POST, "/api/nodes/share") => self.handle_share_node(&body).await,
@@ -518,8 +557,71 @@ impl ControlPlane {
                 let results: Vec<Value> = st.chain_probes.values().cloned().collect();
                 json_resp(StatusCode::OK, json!({"results": results}))
             }
-            (Method::POST, "/api/speedtest") => self.handle_speedtest(&body).await,
-            (Method::POST, "/api/diagnose") => self.handle_diagnose().await,
+            (Method::GET, "/api/diagnostics/transfer") => match self.active_router().await {
+                Ok(r) => json_resp(StatusCode::OK, r.traffic.transfer_report()),
+                Err(_) => json_resp(StatusCode::OK, json!({"disconnected":true})),
+            },
+            (Method::GET, "/api/diagnostics/replay") => json_resp(
+                StatusCode::OK,
+                self.state.lock().await.tunnel_health.replay(),
+            ),
+            (Method::GET, "/api/tasks") => json_resp(StatusCode::OK, self.tasks.list()),
+            (Method::POST, "/api/tasks/cancel") => {
+                let id = serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .and_then(|v| v["id"].as_u64())
+                    .unwrap_or_default();
+                json_resp(StatusCode::OK, self.tasks.cancel(id))
+            }
+            (
+                Method::POST,
+                "/api/speedtest"
+                | "/api/diagnose"
+                | "/api/subscriptions/refresh"
+                | "/api/subscriptions/quota"
+                | "/api/subscriptions/merge"
+                | "/api/nodes/fetch"
+                | "/api/nodes/refresh",
+            ) => {
+                let kind = match path.as_str() {
+                    "/api/speedtest" => "speedtest",
+                    "/api/diagnose" => "diagnose",
+                    _ => "subscription",
+                };
+                let job = match self.tasks.start(kind) {
+                    Ok(job) => job,
+                    Err(error) => return text_resp(StatusCode::TOO_MANY_REQUESTS, error),
+                };
+                let progress = &job.0;
+                progress.begin(
+                    match path.as_str() {
+                        "/api/subscriptions/quota" => "获取额度",
+                        "/api/subscriptions/merge" => "准备合并",
+                        _ if kind == "subscription" => "刷新订阅",
+                        _ => "正在连接",
+                    },
+                    0,
+                );
+                let run = async {
+                    match path.as_str() {
+                        "/api/speedtest" => self.handle_speedtest(&body, progress).await,
+                        "/api/diagnose" => self.handle_diagnose(progress).await,
+                        "/api/subscriptions/quota" => self.handle_sub_quota(&body).await,
+                        "/api/subscriptions/merge" => {
+                            self.handle_sub_merge(MergeRequest::Subscriptions(progress))
+                                .await
+                        }
+                        "/api/nodes/refresh" | "/api/nodes/fetch" => {
+                            self.handle_nodes_fetch(progress).await
+                        }
+                        _ => self.handle_sub_refresh(&body).await,
+                    }
+                };
+                tokio::select! {
+                 result=run=>result,
+                 _=async{while progress.check().is_ok(){tokio::time::sleep(std::time::Duration::from_millis(100)).await;}}=>text_resp(StatusCode::CONFLICT,"任务已取消"),
+                }
+            }
             (Method::GET, "/api/subscriptions") => {
                 let st = self.state.lock().await;
                 json_resp(
@@ -535,10 +637,7 @@ impl ControlPlane {
             (Method::POST, "/api/subscriptions/update") => self.handle_sub_update(&body).await,
             (Method::DELETE, "/api/subscriptions") => self.handle_sub_delete(&query).await,
             (Method::POST, "/api/subscriptions/activate") => self.handle_sub_activate(&body).await,
-            (Method::POST, "/api/subscriptions/merge") => self.handle_sub_merge(false).await,
             (Method::POST, "/api/subscriptions/auto-merge") => self.handle_sub_auto_merge(&body).await,
-            (Method::POST, "/api/subscriptions/refresh") => self.handle_sub_refresh(&body).await,
-            (Method::POST, "/api/subscriptions/quota") => self.handle_sub_quota(&body).await,
             (Method::GET, "/api/diagnostics/subscription") => {
                 self.handle_sub_diagnostics().await
             }
@@ -629,10 +728,40 @@ impl ControlPlane {
                 }
                 json_resp(StatusCode::OK, st.traffic_snapshot.clone())
             }
-            (Method::GET, "/api/traffic/history") => {
-                match self.state.lock().await.traffic.history(&query) {
-                    Ok(report) => json_resp(StatusCode::OK, report),
-                    Err(error) => text_resp(StatusCode::BAD_REQUEST, &error),
+            (
+                Method::GET,
+                "/api/traffic/history" | "/api/traffic/usage" | "/api/traffic/storage",
+            )
+            | (Method::POST, "/api/traffic/storage") => {
+                let op = path.rsplit('/').next().unwrap().to_owned();
+                let input = (method == Method::POST)
+                    .then(|| serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+                let dir = {
+                    let st = self.state.lock().await;
+                    if st.connected && input.as_ref().is_some_and(|v| v["compact"] == true) {
+                        return text_resp(StatusCode::CONFLICT, "请断开 VPN 后再压缩数据库");
+                    }
+                    st.home.clone()
+                };
+                static QUERIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+                let Ok(permit) = QUERIES.try_acquire() else {
+                    return text_resp(StatusCode::TOO_MANY_REQUESTS, "历史查询繁忙");
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    traffic_api::request(
+                        &dir,
+                        true,
+                        &op,
+                        |k| query_param(&query, k),
+                        input.as_ref(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(report)) => json_resp(StatusCode::OK, report),
+                    Ok(Err(error)) => text_resp(StatusCode::BAD_REQUEST, &error),
+                    Err(_) => text_resp(StatusCode::INTERNAL_SERVER_ERROR, "历史查询失败"),
                 }
             }
             (Method::GET, "/api/events") => {
@@ -844,13 +973,13 @@ impl ControlPlane {
         })
     }
 
-    async fn handle_nodes_fetch(&self) -> Response<Full<Bytes>> {
+    async fn handle_nodes_fetch(&self, progress: &tasks::Progress) -> Response<Full<Bytes>> {
         let (url, tunnel) = {
             let st = self.state.lock().await;
             (st.persisted.subscription_url.clone(), st.tun_handle)
         };
         if url.trim().is_empty() || url == "__merged__" {
-            return self.handle_sub_merge(false).await;
+            return self.handle_sub_merge(MergeRequest::Nodes(progress)).await;
         }
         match subs::fetch_subscription_text(&url, tunnel).await {
             Ok((text, _)) => match subs::parse_catalog(&text) {
@@ -1372,7 +1501,11 @@ impl ControlPlane {
         json_resp(StatusCode::OK, row)
     }
 
-    async fn handle_speedtest(&self, body: &[u8]) -> Response<Full<Bytes>> {
+    async fn handle_speedtest(
+        &self,
+        body: &[u8],
+        stats: &Arc<tasks::Progress>,
+    ) -> Response<Full<Bytes>> {
         let mb = match serde_json::from_slice::<Value>(body)
             .ok()
             .and_then(|v| v["megaBytes"].as_u64())
@@ -1390,7 +1523,7 @@ impl ControlPlane {
             Err(error) => return text_resp(StatusCode::CONFLICT, &error),
         };
         let before = router.adaptive.report();
-        match checks::speed(&router, mb).await {
+        match checks::speed(&router, mb, stats).await {
             Ok(speed) => {
                 router.adaptive.speed_result(&before, &speed);
                 json_resp(StatusCode::OK, speed)
@@ -1404,7 +1537,7 @@ impl ControlPlane {
         smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())
     }
 
-    async fn handle_diagnose(&self) -> Response<Full<Bytes>> {
+    async fn handle_diagnose(&self, stats: &tasks::Progress) -> Response<Full<Bytes>> {
         let router = match self.active_router().await {
             Ok(router) => router,
             Err(e) => return text_resp(StatusCode::CONFLICT, &e),
@@ -1413,11 +1546,13 @@ impl ControlPlane {
             Some(label) => json!(label),
             None => self.state.lock().await.state_json()["activeNode"].clone(),
         };
+        stats.begin("核对出口", 0);
         let egress = match checks::egress(&router).await {
             Ok(std::net::IpAddr::V4(addr)) => json!({"ipv4":addr}),
             Ok(std::net::IpAddr::V6(addr)) => json!({"ipv6":addr}),
             Err(e) => json!({"error":e.to_string()}),
         };
+        stats.begin("站点连通性", 0);
         let site = checks::site(&router, "YouTube", "https://www.youtube.com/generate_204").await;
         json_resp(
             StatusCode::OK,
@@ -1613,9 +1748,13 @@ impl ControlPlane {
         json_resp(StatusCode::OK, json!({"ok": true}))
     }
 
-    async fn handle_sub_merge(&self, scheduled: bool) -> Response<Full<Bytes>> {
+    async fn handle_sub_merge(&self, request: MergeRequest<'_>) -> Response<Full<Bytes>> {
         let _merge = self.merge_lock.lock().await;
-        let (targets, tunnel) = {
+        let progress = match request {
+            MergeRequest::Scheduled => None,
+            MergeRequest::Subscriptions(job) | MergeRequest::Nodes(job) => Some(job),
+        };
+        let (targets, tunnel, selection) = {
             let st = self.state.lock().await;
             let targets: Vec<(String, String)> = st
                 .persisted
@@ -1624,30 +1763,44 @@ impl ControlPlane {
                 .filter(|s| s.enabled && !s.url.trim().is_empty())
                 .map(|s| (s.id.clone(), s.url.clone()))
                 .collect();
-            (targets, st.tun_handle)
+            (
+                targets,
+                st.tun_handle,
+                st.persisted.subscription_url.clone(),
+            )
         };
 
         if targets.is_empty() {
             return text_resp(StatusCode::BAD_REQUEST, "没有启用的订阅");
         }
-        let mut tasks = tokio::task::JoinSet::new();
-        for (id, url) in targets.iter().cloned() {
-            tasks.spawn(async move {
-                let res = match tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    subs::fetch_subscription_text(&url, tunnel),
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(_) => Err("subscription fetch timeout".to_owned()),
-                };
-                (id, res)
-            });
+        if let Some(job) = progress {
+            job.begin("刷新订阅", targets.len() as u64);
         }
-
-        let mut fetched = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
+        // Bound the concurrent downloads. Dropping this join set cancels
+        // pending network requests without publishing a partial catalog.
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut queue = targets.iter().cloned();
+        let mut fetched = Vec::with_capacity(targets.len());
+        loop {
+            while tasks.len() < 4 {
+                let Some((id, url)) = queue.next() else { break };
+                tasks.spawn(async move {
+                    let res = match tokio::time::timeout(
+                        std::time::Duration::from_secs(25),
+                        subs::fetch_subscription_text(&url, tunnel),
+                    )
+                    .await
+                    {
+                        Ok(Ok((text, quota))) => subs::parse_catalog(&text).map(|doc| (doc, quota)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err("subscription fetch timeout".to_owned()),
+                    };
+                    (id, res)
+                });
+            }
+            let Some(joined) = tasks.join_next().await else {
+                break;
+            };
             match joined {
                 Ok(item) => fetched.push(item),
                 Err(e) => {
@@ -1657,8 +1810,13 @@ impl ControlPlane {
                     )
                 }
             }
+            if let Some(job) = progress {
+                job.add(1);
+            }
         }
-
+        if let Some(job) = progress {
+            job.begin("合并节点", 0);
+        }
         let now = chrono::Utc::now().timestamp();
         let mut st = self.state.lock().await;
         let active: Vec<_> = st
@@ -1668,8 +1826,12 @@ impl ControlPlane {
             .filter(|s| s.enabled && !s.url.trim().is_empty())
             .map(|s| (s.id.clone(), s.url.clone()))
             .collect();
+        if progress.is_some_and(|job| job.check().is_err()) {
+            return text_resp(StatusCode::CONFLICT, "任务已取消");
+        }
         if targets != active
-            || (scheduled
+            || st.persisted.subscription_url != selection
+            || (matches!(request, MergeRequest::Scheduled)
                 && (st.persisted.subscription_url != "__merged__"
                     || st.persisted.auto_merge_hours == 0))
         {
@@ -1679,26 +1841,29 @@ impl ControlPlane {
         for (id, res) in fetched {
             if let Some(sub) = st.persisted.subscriptions.iter_mut().find(|s| s.id == id) {
                 match res {
-                    Ok((text, uinfo)) => match subs::parse_catalog(&text) {
-                        Ok(subs::Catalog { proxies, rules, rule_providers, originals, .. }) => {
-                            sub.rules = rules;
-                            sub.rule_providers = rule_providers;
-                            sub.originals = originals;
-                            sub.node_count = proxies.len();
-                            sub.raw_proxies = proxies;
-                            sub.updated_at = now;
-                            sub.last_error.clear();
-                            if uinfo.is_some() {
-                                sub.user_info = uinfo;
-                                sub.quota_updated_at = now;
-                                sub.quota_error.clear();
-                            }
+                    Ok((
+                        subs::Catalog {
+                            proxies,
+                            rules,
+                            rule_providers,
+                            originals,
+                            ..
+                        },
+                        uinfo,
+                    )) => {
+                        sub.rules = rules;
+                        sub.rule_providers = rule_providers;
+                        sub.originals = originals;
+                        sub.node_count = proxies.len();
+                        sub.raw_proxies = proxies;
+                        sub.updated_at = now;
+                        sub.last_error.clear();
+                        if uinfo.is_some() {
+                            sub.user_info = uinfo;
+                            sub.quota_updated_at = now;
+                            sub.quota_error.clear();
                         }
-                        Err(e) => {
-                            warnings.push(json!({"id":id,"error":e}));
-                            sub.last_error = e;
-                        }
-                    },
+                    }
                     Err(e) => {
                         warnings.push(json!({"id":id,"error":e}));
                         sub.last_error = e;
@@ -1739,6 +1904,9 @@ impl ControlPlane {
         }
         if let Err(e) = st.save() {
             return text_resp(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+        if matches!(request, MergeRequest::Nodes(_)) {
+            return json_resp(StatusCode::OK, self.nodes_payload(&st));
         }
         json_resp(
             StatusCode::OK,
@@ -2131,6 +2299,53 @@ mod tests {
             assert_eq!(new.raw_proxies.len(), 1);
         }
         std::fs::remove_dir(home.join("rust_host_state.json.tmp")).unwrap();
+        cp.shutdown().await;
+        drop(cp);
+        tokio::task::yield_now().await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn merged_refresh_returns_nodes_and_preserves_the_merge_count_response() {
+        let home =
+            std::env::temp_dir().join(format!("smartvpn-merged-refresh-{}", rand::random::<u64>()));
+        let cp = ControlPlane::start(home.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+        // Exercise more sources than the concurrency limit using local inline nodes.
+        for n in 1..=6 {
+            let input = json!({"label":format!("fixture-{n}"),"url":format!("socks5://127.0.0.1:900{n}#node-{n}"),"enabled":true});
+            assert_eq!(
+                cp.handle_sub_add(input.to_string().as_bytes())
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        let job = cp.tasks.start("subscription").unwrap();
+        let merged = cp
+            .handle_sub_merge(MergeRequest::Subscriptions(&job.0))
+            .await;
+        assert_eq!(merged.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&merged.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(data["nodes"], 6);
+        let refreshed = cp.handle_nodes_fetch(&job.0).await;
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        let data: Value =
+            serde_json::from_slice(&refreshed.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(data["nodes"].as_array().unwrap().len(), 6);
+        assert!(
+            cp.tasks
+                .cancel(cp.tasks.list()["tasks"][0]["id"].as_u64().unwrap())["cancelled"]
+                == true
+        );
+        assert_eq!(
+            cp.handle_nodes_fetch(&job.0).await.status(),
+            StatusCode::CONFLICT
+        );
         cp.shutdown().await;
         drop(cp);
         tokio::task::yield_now().await;

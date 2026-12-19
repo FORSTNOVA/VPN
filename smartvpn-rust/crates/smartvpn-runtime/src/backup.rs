@@ -32,6 +32,7 @@ impl Store {
             ("paths", "pathChecks"),
             ("lockedRegion", "lockedRegion"),
             ("adaptive", "adaptive"),
+            ("tuning", "tuning"),
             ("mergeHours", "autoMergeHours"),
             ("mergeAt", "lastMergeAt"),
         ] {
@@ -351,6 +352,13 @@ fn replace(db: &Connection, c: &Value, windows: bool) -> Result<Value> {
     }
     #[cfg(feature = "smartvpn-engine")]
     smartvpn_engine_core::adaptive::Policy::parse(c["adaptive"].clone())?;
+    let tuning = c.get("tuning").cloned().unwrap_or_else(|| json!({}));
+    #[cfg(feature = "smartvpn-engine")]
+    smartvpn_engine_core::adaptive::Tuning::parse(tuning.clone())?;
+    db.execute(
+        "UPDATE preferences SET doc=? WHERE key='tuning'",
+        [tuning.to_string()],
+    )?;
     for (key, src) in [
         ("health", "healthParams"),
         ("paths", "pathChecks"),

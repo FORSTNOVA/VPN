@@ -9,6 +9,10 @@ extension _TrafficPage on _HomePageState {
     final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
 
     return _PageBody(children: [
+      Wrap(spacing:10,runSpacing:8,children:[
+        OutlinedButton.icon(onPressed:()=>_openLedger(false),icon:const Icon(Icons.pie_chart_outline,size:18),label:const Text('前置用量与额度')),
+        OutlinedButton.icon(onPressed:()=>_openLedger(true),icon:const Icon(Icons.inventory_2_outlined,size:18),label:const Text('历史存储与整理')),
+      ]),const SizedBox(height:14),
       _historySection(narrow: narrow),
       const SizedBox(height: 28),
       _liveTrafficSection(narrow: narrow),
@@ -256,6 +260,8 @@ extension _TrafficPage on _HomePageState {
 
               // Summary Stats (only when data available and no error)
               if (_historyData != null && _historyError == null) ...[
+                if(_historyData!.archived) Text(_historyGroup==TrafficHistoryGroup.app?'含归档用量，归档连接数按小时累计。':'此时段部分或全部明细已归档。此处仅统计保留的明细，完整用量请看应用汇总。',style:Tokens.hint),
+                if(_historyData!.cached)const Text('已使用历史汇总缓存',style:Tokens.small),
                 _Stats(items: [
                   ('累计上传', byteLabel(_historyData!.uploadTotal)),
                   ('累计下载', byteLabel(_historyData!.downloadTotal)),

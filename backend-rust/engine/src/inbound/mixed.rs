@@ -333,7 +333,7 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
         }
     }
     let result = router
-        .dial(
+        .dial_metered(
             src,
             &req.target,
             req.host.as_deref(),
@@ -342,8 +342,14 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
         .await;
     let routed = match result {
         Ok(RouteResult::Connected { stream, action }) => {
-            let meter = crate::traffic::Meter::open(
-                router, src, client.local_addr()?, false, req.target, &action,
+            let meter = crate::traffic::Meter::open_source(
+                router,
+                src,
+                client.local_addr()?,
+                false,
+                req.target,
+                &action,
+                true,
             )?;
             Ok(crate::traffic::MeteredStream(stream, meter))
         }

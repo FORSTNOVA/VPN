@@ -36,7 +36,17 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "parallelBuild" -> result.success(packageName == BackupFiles.PARALLEL)
-                    "saveEncryptedBackup", "openEncryptedBackup", "readDev50" ->
+                    "stabilityBrowser" -> try {
+                        val uri = android.net.Uri.parse(call.arguments as String)
+                        require(uri.scheme == "http" && uri.host == "127.0.0.1" &&
+                            uri.port in 1024..65535 && uri.path.orEmpty().matches(Regex("/[0-9a-f]{48}")) &&
+                            uri.query == null && uri.fragment == null && uri.userInfo == null)
+                        startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.error("browser", "请先安装能打开本机测试页的浏览器", null)
+                    }
+                    "saveReplay", "saveEncryptedBackup", "openEncryptedBackup", "readDev50" ->
                         backupFiles.handle(call.method, call.arguments, result)
                     "privateTransfer" -> {
                         val flag = android.view.WindowManager.LayoutParams.FLAG_SECURE

@@ -2,15 +2,15 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可以导入多个订阅，为网站或应用分组指定直连、单个节点或 2–8 跳代理链。Windows 支持系统代理和 TUN，Android 通过系统 VPN 接管流量。
 
-## 下载 v0.5.4-dev.55（预发布）
+## 下载 v0.5.4-dev.56（预发布）
 
 | 当前环境 | 下载 | 安装方法 |
 |---|---|---|
-| Android ARM64，已安装 dev.50 或并行版 | [并行版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-android-arm64-parallel.apk) | 已装并行版可直接升级。可保留 dev.50 并申请 Root 只读迁移 |
-| Android ARM64，新安装或使用 dev.51–54 | [普通版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-android-arm64.apk) | 同签名时可直接升级。不能直接覆盖 dev.50 |
-| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，运行 `smartvpn_windows.exe` |
+| Android ARM64，已安装 dev.50 或并行版 | [并行版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64-parallel.apk) | 已装并行版可直接升级。可保留 dev.50 并申请 Root 只读迁移 |
+| Android ARM64，新安装或使用 dev.51–55 | [普通版 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64.apk) | 同签名时可直接升级。不能直接覆盖 dev.50 |
+| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，运行 `smartvpn_windows.exe` |
 
-[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.55/SmartVPN-0.5.4-dev.55-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.55) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.55/CHANGELOG.md)
+[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.56/CHANGELOG.md)
 
 ### 从 dev.50 迁移到并行版
 
@@ -26,10 +26,11 @@ Root 入口仅识别当前 Android 用户下官方发布的 `com.smartvpn.client
 
 在 Windows 或 Android 的「工具 → 备份与迁移」选择导出或恢复 `.svpn` 文件。恢复前会预览来源和内容，确认后替换本机配置。仅保留最近一次恢复前的加密副本，使用该次恢复口令。请把日常备份另存到安全位置，口令丢失无法找回。跨平台恢复后请核对应用分组、连接模式和局域网共享，应用包名和 Windows 进程名不会自动转换。
 
-Android 普通版、并行版的版本码均为 114，沿用 dev.51–54 的调试签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
+Android 普通版、并行版的版本码均为 115，沿用 dev.51–55 的调试签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
 
 ### 近期更新
 
+- **选路、传输与诊断（dev.56）**　在「诊断与工具」测试大文件上传、下载和双向并发，查看故障前后的流量曲线并导出脱敏报告。在「线路」查看固定出口双源核验结果和节点分段诊断，在「流量」核对前置用量和历史占用。严格拦截、经济优先和历史自动整理默认关闭。测速、诊断与订阅更新支持查看进度和取消。
 - **上传与断线恢复（dev.55）**　修复持续上传时可能导致隧道退出的 TCP 窗口计算错误。单条连接异常会被隔离。遇到隧道读写故障时，沿用当前路由和 DNS 设置，依次等待 1、2、4 秒再试，手动断开可取消。可在「诊断与工具 → 连接诊断记录」查看故障类别、恢复次数和系统错误码。
 - **备份与更新（dev.54）**　新增跨端加密备份、恢复预览和回滚。写盘失败会报告错误。发布前核验包名、版本和签名。订阅支持原位更换链接，保留 ID 和缓存，前缀在重新合并后生效。
 - **固定出口（dev.54）**　首选备用前置的出口核验失败后，本轮会继续比较符合条件的候选，最多核验 3 条。工具页显示核验次数与切换原因。
@@ -106,7 +107,7 @@ Android 普通版、并行版的版本码均为 114，沿用 dev.51–54 的调�
 
 ## 构建与测试
 
-要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.55 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.55)。在仓库根目录的 PowerShell 中执行：
+要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.56 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.56)。在仓库根目录的 PowerShell 中执行：
 
 ```powershell
 # Rust 单元测试
@@ -114,6 +115,8 @@ Android 普通版、并行版的版本码均为 114，沿用 dev.51–54 的调�
 cargo test --locked --manifest-path smartvpn-rust/Cargo.toml -p smartvpn-native-windows -p smartvpn-runtime --no-default-features --features smartvpn-runtime/smartvpn-engine
 cargo test --manifest-path backend-rust/engine/Cargo.toml
 cargo test --manifest-path backend-rust/host/Cargo.toml
+cargo test --manifest-path backend-rust/Cargo.toml
+cargo test --manifest-path backend-rust-store/Cargo.toml
 
 # 打包 Windows x64 纯 Rust 便携 ZIP 与 Android arm64-v8a Release APK
 powershell -ExecutionPolicy Bypass -File smartvpn-rust\package-native-windows.ps1
@@ -126,10 +129,10 @@ cd frontend; & ..\.tools\flutter\bin\flutter.bat test
 
 发布构建会检查 APK 的签名指纹。维护者请单独备份并保护原始签名文件。可用环境变量 `SMARTVPN_SIGNING_STORE`、`SMARTVPN_STORE_PASSWORD`、`SMARTVPN_KEY_ALIAS`、`SMARTVPN_KEY_PASSWORD` 指向同一把签名密钥。缺失或不匹配时请停止分发。独立开发可使用 Debug 构建。
 
-将三个安装包按下载表中的名称放在 `dist` 目录后，执行以下命令核对版本、签名、应用 ID、原生库、备份接口与包内文件并生成 SHA-256 清单。上个同签名普通版 APK 用于检查版本递增。
+将三个安装包按下载表中的名称放在 `dist` 目录后，执行以下命令核对版本、签名、应用 ID、原生库、备份与诊断等接口和包内文件并生成 SHA-256 清单。上个同签名普通版 APK 用于检查版本递增。
 
 ```powershell
-python backend-rust/verify_release.py --build-tools "$env:ANDROID_HOME\build-tools\36.0.0" --previous-apk dist/SmartVPN-0.5.4-dev.53-android-arm64.apk
+python backend-rust/verify_release.py --build-tools "$env:ANDROID_HOME\build-tools\36.0.0" --previous-apk dist/SmartVPN-0.5.4-dev.55-android-arm64.apk
 ```
 
 ---
