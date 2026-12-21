@@ -362,6 +362,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
         RouteResult::Connected {
             stream: remote,
             action,
+            app,
         } => {
             let destination = host.or_else(|| {
                 router
@@ -373,8 +374,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
                 || TargetAddr::Ip(flow.dst),
                 |h| TargetAddr::domain(h, flow.dst.port()),
             );
-            let meter =
-                crate::traffic::Meter::open(router, flow.src, flow.dst, false, target, &action)?;
+            let meter = crate::traffic::Meter::open(router, flow.src, app, false, target, &action);
             let mut remote = crate::traffic::MeteredStream(remote, meter);
             remote.write_all(&prefix).await?;
             // The client may wait for a reply before writing another byte.

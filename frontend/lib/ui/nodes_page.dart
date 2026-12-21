@@ -1,10 +1,11 @@
 part of '../main.dart';
 
-/// The Rhodes Island Route Matrix (线路 / 节点).
 /// Search, group by region/line/source, measure all node latencies, and select routes.
 extension _NodesPage on _HomePageState {
   Widget _nodesPage() {
-    final narrow = MediaQuery.sizeOf(context).width < 1100;
+    final size = MediaQuery.sizeOf(context);
+    final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final narrow = size.width < 1100 || scale > 1.1;
     final visible = _nodes
         .where((node) => nodeMatchesQuery(node, _nodeQuery))
         .toList(growable: false);
@@ -14,6 +15,9 @@ extension _NodesPage on _HomePageState {
       grouping: _nodeGrouping,
     );
 
+    final activeRoute = _protectedNow && _connectionChange == null
+        ? (_livePath.isEmpty ? [_activeNode] : _livePath)
+        : const <String>[];
     final items = <_NodeListItem>[];
     for (final group in groups) {
       items.add(_NodeListItem.group(group.label, group.nodes.length));
@@ -28,207 +32,230 @@ extension _NodesPage on _HomePageState {
       }
     }
 
-    final mobile = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint ||
-        (Platform.isAndroid &&
-            MediaQuery.sizeOf(context).shortestSide < Tokens.mobileBreakpoint);
-    return Column(children: [
-      if (mobile) ...[
-        Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            child: Row(children: [
-              Expanded(child: _nodeSearchField()),
-              IconButton(
-                  tooltip: "线路工具",
-                  icon: const Icon(Icons.tune),
-                  onPressed: _mobileRouteTools)
-            ])),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: OutlinedButtonTheme(
-            data: OutlinedButtonThemeData(
-              style: OutlinedButtonTheme.of(context).style!.copyWith(
-                padding: const WidgetStatePropertyAll(
-                    EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
-                minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
+    final mobile = size.width < Tokens.mobileBreakpoint ||
+        (_androidOverview && size.shortestSide < Tokens.mobileBreakpoint);
+    final toolbar = Material(
+      color: Tokens.background,
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        if (mobile) ...[
+          Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Row(children: [
+                Expanded(child: _nodeSearchField(visible.length)),
+                IconButton(
+                    tooltip: "线路工具",
+                    icon: const Icon(TerminalIcons.settings),
+                    onPressed: _mobileRouteTools)
+              ])),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: OutlinedButtonTheme(
+              data: OutlinedButtonThemeData(
+                style: OutlinedButtonTheme.of(context).style!.copyWith(
+                      padding: const WidgetStatePropertyAll(
+                          EdgeInsets.symmetric(horizontal: 10, vertical: 4)),
+                      minimumSize: const WidgetStatePropertyAll(Size(0, 34)),
+                    ),
+              ),
+              child: Row(spacing: 6, children: [
+                _measureAllNodesButton(label: '测全部延迟'),
+                _chainShortcut(),
+                _adaptiveButton(),
+                OutlinedButton.icon(
+                  onPressed: _openPolicy,
+                  icon: const Icon(Icons.rule_folder_outlined, size: 16),
+                  label: const Text('订阅分流'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _openCfPanels,
+                  icon: const Icon(Icons.cloud_sync_outlined, size: 16),
+                  label: const Text('CFNext 面板'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : () => _showWarp(),
+                  icon: const Icon(Icons.cloud_outlined, size: 16),
+                  label: const Text('生成 WARP'),
+                ),
+              ]),
+            ),
+          ),
+        ] else
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              narrow ? 14 : 28,
+              narrow ? 12 : 20,
+              narrow ? 14 : 28,
+              14,
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints:
+                    const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Top Search and Grouping Controls
+                    if (narrow) ...[
+                      _nodeSearchField(visible.length),
+                      const SizedBox(height: 10),
+                      Row(children: [
+                        Expanded(child: _groupingSegmentedButton()),
+                      ]),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _measureAllNodesButton(),
+                          _reloadNodesButton(),
+                          _addNodeButton(),
+                        ],
+                      ),
+                    ] else
+                      Row(children: [
+                        _groupingSegmentedButton(),
+                        const SizedBox(width: 14),
+                        Expanded(child: _nodeSearchField(visible.length)),
+                        const SizedBox(width: 10),
+                        _measureAllNodesButton(),
+                        const SizedBox(width: 8),
+                        _reloadNodesButton(),
+                        const SizedBox(width: 8),
+                        _addNodeButton(),
+                      ]),
+                    const SizedBox(height: 14),
+
+                    // Mode Selection and Lock Hint
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (!mobile)
+                          OutlinedButton.icon(
+                            onPressed: _busy ? null : () => _showWarp(),
+                            icon: const Icon(Icons.cloud_outlined, size: 16),
+                            label: const Text('生成 WARP 节点'),
+                          ),
+                        OutlinedButton(
+                            onPressed: _openCfPanels,
+                            child: const Text('CFNext 面板')),
+                        const Text('选择模式', style: Tokens.hint),
+                        _adaptiveButton(),
+                        if (!_chainEnabled) ...[
+                          _ModeChip(
+                            label: '自动选择',
+                            selected: _routeMode == 'auto',
+                            onTap: () => unawaited(
+                                _saveAdaptive({..._adaptive, 'mode': 'auto'})),
+                          ),
+                          _ModeChip(
+                            label: '故障转移',
+                            selected: _routeMode == 'fallback',
+                            onTap: () => unawaited(_saveAdaptive(
+                                {..._adaptive, 'mode': 'fallback'})),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        OutlinedButton.icon(
+                          onPressed:
+                              _busy ? null : () => unawaited(_editChain()),
+                          icon: const Icon(Icons.link, size: 16),
+                          label: const Text('代理链'),
+                        ),
+                        if (_chainEnabled)
+                          Text(_chainName.isEmpty
+                              ? _displayPath(_chainHops.join(' → '))
+                              : _chainName),
+                        TextButton(
+                            onPressed: _openPolicy,
+                            child: const Text('订阅分组与分流')),
+                        _lockHint(),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
-            child: Row(spacing: 6, children: [
-              _measureAllNodesButton(label: '测全部延迟'),
-              _chainShortcut(),
-              _adaptiveButton(),
-              OutlinedButton.icon(
-                onPressed: _openPolicy,
-                icon: const Icon(Icons.rule_folder_outlined, size: 16),
-                label: const Text('订阅分流'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _openCfPanels,
-                icon: const Icon(Icons.cloud_sync_outlined, size: 16),
-                label: const Text('CFNext 面板'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _busy ? null : () => _showWarp(),
-                icon: const Icon(Icons.cloud_outlined, size: 16),
-                label: const Text('生成 WARP'),
-              ),
-            ]),
           ),
-        ),
-      ] else
-        Padding(
-          padding: EdgeInsets.fromLTRB(
-            narrow ? 14 : 28,
-            narrow ? 12 : 20,
-            narrow ? 14 : 28,
-            14,
-          ),
-          child: Center(
-            child: ConstrainedBox(
+        const Divider(height: 1),
+      ]),
+    );
+    final results = groups.isEmpty
+        ? SliverToBoxAdapter(
+            child: Center(
+                child: ConstrainedBox(
               constraints:
                   const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Top Search and Grouping Controls
-                  if (narrow) ...[
-                    _nodeSearchField(),
-                    const SizedBox(height: 10),
-                    Row(children: [
-                      Expanded(child: _groupingSegmentedButton()),
-                    ]),
-                    const SizedBox(height: 10),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        _measureAllNodesButton(),
-                        _reloadNodesButton(),
-                        _addNodeButton(),
-                      ],
+              child: _nodes.isEmpty
+                  ? _EmptyState(
+                      text: '尚未检索到可选节点。先前往「订阅」页面获取或合并节点。',
+                      actionLabel: '前往获取节点',
+                      onAction: () => _goTo(_AppPage.subscription),
+                      secondaryActionLabel: '手动添加节点',
+                      onSecondaryAction: () => unawaited(_showAddNodeDialog()),
+                    )
+                  : _EmptyState(
+                      text: '没有名称匹配「$_nodeQuery」的节点。',
+                      actionLabel: '清除搜索条件',
+                      onAction: () => _refresh(() {
+                        _nodeSearch.clear();
+                        _nodeQuery = '';
+                      }),
                     ),
-                  ] else
-                    Row(children: [
-                      _groupingSegmentedButton(),
-                      const SizedBox(width: 14),
-                      Expanded(child: _nodeSearchField()),
-                      const SizedBox(width: 10),
-                      _measureAllNodesButton(),
-                      const SizedBox(width: 8),
-                      _reloadNodesButton(),
-                      const SizedBox(width: 8),
-                      _addNodeButton(),
-                    ]),
-                  const SizedBox(height: 14),
-
-                  // Mode Selection and Lock Hint
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (!mobile)
-                        OutlinedButton.icon(
-                          onPressed: _busy ? null : () => _showWarp(),
-                          icon: const Icon(Icons.cloud_outlined, size: 16),
-                          label: const Text('生成 WARP 节点'),
+            )),
+          )
+        : SliverPadding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            sliver: SliverList.builder(
+              itemCount: items.length,
+              itemBuilder: (context, index) {
+                final item = items[index];
+                return Center(
+                  child: ConstrainedBox(
+                    constraints:
+                        const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
+                    child: switch (item) {
+                      _GroupRow(:final label, :final count) =>
+                        _nodeGrouping == NodeGrouping.source &&
+                                groups.length > 1 &&
+                                _nodeQuery.trim().isEmpty
+                            ? InkWell(
+                                onTap: () => _refresh(() {
+                                      if (!_expandedSources.remove(label)) {
+                                        _expandedSources.add(label);
+                                      }
+                                    }),
+                                child: Row(children: [
+                                  Icon(_expandedSources.contains(label)
+                                      ? Icons.expand_more
+                                      : Icons.chevron_right),
+                                  Expanded(child: _groupRow(label, count))
+                                ]))
+                            : _groupRow(label, count),
+                      _EntryRow(:final node) => KeyedSubtree(
+                          key: ValueKey(node.name),
+                          child: _nodeRow(node, activeRoute),
                         ),
-                      OutlinedButton(onPressed: _openCfPanels, child: const Text('CFNext 面板')),
-                      const Text('选择模式', style: Tokens.hint),
-                      _adaptiveButton(),
-                      if (!_chainEnabled) ...[
-                        _ModeChip(
-                          label: '自动选择',
-                          selected: _routeMode == 'auto',
-                          onTap: () => unawaited(_saveAdaptive({..._adaptive, 'mode': 'auto'})),
-                        ),
-                        _ModeChip(
-                          label: '故障转移',
-                          selected: _routeMode == 'fallback',
-                          onTap: () => unawaited(_saveAdaptive({..._adaptive, 'mode': 'fallback'})),
-                        ),
-                        const SizedBox(width: 4),
-                      ],
-                      OutlinedButton.icon(
-                        onPressed: _busy ? null : () => unawaited(_editChain()),
-                        icon: const Icon(Icons.link, size: 16),
-                        label: const Text('代理链'),
-                      ),
-                      if (_chainEnabled)
-                        Text(_chainName.isEmpty
-                            ? _displayPath(_chainHops.join(' → '))
-                            : _chainName),
-                      TextButton(
-                          onPressed: _openPolicy, child: const Text('订阅分组与分流')),
-                      _lockHint(),
-                    ],
+                    },
                   ),
-                ],
-              ),
+                );
+              },
             ),
-          ),
-        ),
-      const Divider(height: 1),
-      Expanded(
-        child: groups.isEmpty
-            ? SingleChildScrollView(
-                child: ConstrainedBox(
-                  constraints:
-                      const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-                  child: _nodes.isEmpty
-                      ? _EmptyState(
-                          text: '尚未检索到可选节点。先前往「订阅」页面获取或合并节点。',
-                          actionLabel: '前往获取节点',
-                          onAction: () => _goTo(_AppPage.subscription),
-                          secondaryActionLabel: '手动添加节点',
-                          onSecondaryAction: () =>
-                              unawaited(_showAddNodeDialog()),
-                        )
-                      : _EmptyState(
-                          text: '没有名称匹配「$_nodeQuery」的节点。',
-                          actionLabel: '清除搜索条件',
-                          onAction: () => _refresh(() {
-                            _nodeSearch.clear();
-                            _nodeQuery = '';
-                          }),
-                        ),
-                ),
-              )
-            : ListView.builder(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                itemCount: items.length,
-                itemBuilder: (context, index) {
-                  final item = items[index];
-                  return Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                          maxWidth: Tokens.contentMaxWidth),
-                      child: switch (item) {
-                        _GroupRow(:final label, :final count) =>
-                          _nodeGrouping == NodeGrouping.source &&
-                                  groups.length > 1 &&
-                                  _nodeQuery.trim().isEmpty
-                              ? InkWell(
-                                  onTap: () => _refresh(() {
-                                        if (!_expandedSources.remove(label)) {
-                                          _expandedSources.add(label);
-                                        }
-                                      }),
-                                  child: Row(children: [
-                                    Icon(_expandedSources.contains(label)
-                                        ? Icons.expand_more
-                                        : Icons.chevron_right),
-                                    Expanded(child: _groupRow(label, count))
-                                  ]))
-                              : _groupRow(label, count),
-                        _EntryRow(:final node) => _nodeRow(node),
-                      },
-                    ),
-                  );
-                },
-              ),
-      ),
-    ]);
+          );
+    // On a short window the controls and list share one scrollable viewport.
+    // This also accounts for the space taken by the on-screen keyboard.
+    return LayoutBuilder(builder: (context, constraints) {
+      final pin = constraints.maxHeight >= (mobile ? 300 : 510) * scale;
+      return CustomScrollView(slivers: [
+        if (pin)
+          PinnedHeaderSliver(child: toolbar)
+        else
+          SliverToBoxAdapter(child: toolbar),
+        results,
+      ]);
+    });
   }
 
   Future<void> _mobileRouteTools() async {
@@ -366,11 +393,10 @@ extension _NodesPage on _HomePageState {
           const SizedBox(width: 6),
           Flexible(child: Text(label, style: Tokens.section)),
           const SizedBox(width: 8),
-          _Badge(
-            label: '$count',
-            color: Tokens.inkMuted,
-            tint: Tokens.idleTint,
-          ),
+          Text('$count', style: Tokens.terminal.copyWith(fontSize: 14)),
+          const SizedBox(width: 12),
+          const SizedBox(width: 32,
+              child: _AkStripes(height: 7, color: Tokens.hairlineBright)),
         ]),
       );
 
@@ -552,7 +578,8 @@ extension _NodesPage on _HomePageState {
       )),
     );
     if (action == null) return;
-    while (action != null && mounted) {
+    while (action != null) {
+      if (!mounted) return;
       final choosing = action['action'] == 'choose';
       final operation = _request('POST', '/api/nodes/warp', body: action);
       action = await showDialog<Map<String, dynamic>>(
@@ -597,33 +624,55 @@ extension _NodesPage on _HomePageState {
       post: (route, body) => _request('POST', route, body: body), onSaved: _loadNodes));
   }
 
-  Widget _nodeRow(ProxyNode node) {
+  Widget _nodeRow(ProxyNode node, List<String> activeRoute) {
     final health = _nodeHealth[node.name];
     final region = _regionByName[node.name];
     final selected = node.name == _selectedNode;
-    final active = node.name == _activeNode;
+    final hop = activeRoute.indexOf(node.name);
+    final active = hop >= 0;
     final country =
         (region != null && region.country.isNotEmpty) ? region.country : '—';
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    final narrow = MediaQuery.sizeOf(context).width < 1100 ||
+        MediaQuery.textScalerOf(context).scale(14) > 15.4;
+    final protocol = nodeTransportProtocol(node);
+    final network = node.network.toUpperCase();
 
-    final measurements = Wrap(children: [
-      PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
-      TextButton(onPressed:()=>_compareNode(node.name),child:const Text('分段诊断')),
-      TextButton(onPressed:()=>_editRate(node.name),child:Text('倍率 ×${_nodeRate(node.name)}')),
-      PathSpeedButton(book: _speeds, hops: [node.name]),
-      if (node.network == 'ws' && (node.tls || node.type == 'trojan') &&
-          const {'vless', 'vmess', 'trojan'}.contains(node.type))
-        TextButton(onPressed: _busy ? null : () => _openCdn(node), child: const Text('CDN 入口优选')),
-      if (node.type.toLowerCase() == 'warp')
+    final measurements = _NodeActions(
+      primary: [
+        PathProbeButton(book: _probes, hops: [node.name], title: '测单节点'),
+        PathSpeedButton(book: _speeds, hops: [node.name]),
         TextButton(
-          onPressed: _busy ? null : () => _showWarp(node),
-          child: const Text('WARP IP 优选'),
+          onPressed: () => _compareNode(node.name),
+          child: const Text('分段诊断'),
         ),
-      PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
-      TextButton(onPressed: () => _showCapabilities(node.name), child: const Text('能力检测')),
-      TextButton(onPressed: () => _showNodeIp(node.name), child: const Text('IP 检测')),
-      TextButton(onPressed: () => _shareNode(node), child: const Text('分享节点')),
-    ]);
+      ],
+      details: () => [
+        TextButton(
+          onPressed: () => _editRate(node.name),
+          child: Text('倍率 ×${_nodeRate(node.name)}'),
+        ),
+        if (node.network == 'ws' &&
+            (node.tls || node.type == 'trojan') &&
+            const {'vless', 'vmess', 'trojan'}.contains(node.type))
+          TextButton(
+              onPressed: _busy ? null : () => _openCdn(node),
+              child: const Text('CDN 入口优选')),
+        if (node.type.toLowerCase() == 'warp')
+          TextButton(
+            onPressed: _busy ? null : () => _showWarp(node),
+            child: const Text('WARP IP 优选'),
+          ),
+        PlatformCheckButton(hops: [node.name], request: _checkPlatforms),
+        TextButton(
+            onPressed: () => _showCapabilities(node.name),
+            child: const Text('能力检测')),
+        TextButton(
+            onPressed: () => _showNodeIp(node.name),
+            child: const Text('IP 检测')),
+        TextButton(
+            onPressed: () => _shareNode(node), child: const Text('分享节点')),
+      ],
+    );
 
     final updated = health?.updatedAt;
     final hasPatrol = updated != null && updated.year > 1;
@@ -633,27 +682,31 @@ extension _NodesPage on _HomePageState {
       children: [
         _Badge(
           label: hasPatrol ? nodeHealthLabel(health?.state) : '待巡检',
-          color: nodeHealthDot(hasPatrol ? health?.state : null),
+          color: hasPatrol ? nodeHealthDot(health?.state) : Tokens.inkMuted,
           tint: Tokens.idleTint,
+          showDot: hasPatrol,
         ),
         if (hasPatrol)
-          Text('巡检 ${formatHistoryTimestamp(updated.millisecondsSinceEpoch ~/ 1000).substring(5, 16)}',
+          Text(
+              '巡检 ${formatHistoryTimestamp(updated.millisecondsSinceEpoch ~/ 1000).substring(5, 16)}',
               style: Tokens.hint),
       ],
     );
 
     final markBadge = active
-        ? const _Badge(
-            label: '使用中',
-            color: Tokens.ok,
-            tint: Tokens.okTint,
+        ? _Badge(
+            label: activeRoute.length == 1
+                ? '使用中'
+                : (hop == activeRoute.length - 1 ? '出口' : '前置 ${hop + 1}'),
+            color: Tokens.background,
+            tint: Tokens.ok,
             showDot: true,
           )
         : (selected
             ? const _Badge(
                 label: '已选',
-                color: Tokens.yellow,
-                tint: Tokens.yellowTint,
+                color: Tokens.background,
+                tint: Tokens.yellow,
                 showDot: true,
               )
             : const SizedBox.shrink());
@@ -663,17 +716,18 @@ extension _NodesPage on _HomePageState {
       runSpacing: 4,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
+        if (narrow) healthBadge,
         if (country != '—')
           Text(country, style: Tokens.hint.copyWith(color: Tokens.inkMuted)),
         Text(node.type, style: Tokens.hint),
         _Badge(
-          label: nodeTransportProtocol(node),
-          color: nodeTransportProtocol(node) == 'TCP' ? Tokens.cyan : Tokens.yellow,
-          tint: nodeTransportProtocol(node) == 'TCP'
-              ? Tokens.cyanTint
-              : Tokens.yellowTint,
+          label: protocol,
+          color: protocol == 'TCP' ? Tokens.cyan : Tokens.yellow,
+          tint: protocol == 'TCP' ? Tokens.cyanTint : Tokens.yellowTint,
         ),
-        if (node.network.isNotEmpty && node.network != '—')
+        if (network.isNotEmpty &&
+            network != '—' &&
+            !protocol.split('/').contains(network))
           Text(node.network, style: Tokens.hint),
         if (node.tls)
           const Text('TLS', style: TextStyle(fontSize: 11, color: Tokens.cyan)),
@@ -710,40 +764,42 @@ extension _NodesPage on _HomePageState {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          _StatusDot(color: nodeHealthDot(health?.state), size: 8),
-          const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  node.displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight:
-                        active || selected ? FontWeight.w700 : FontWeight.w500,
-                    color: active ? Tokens.ok : Tokens.ink,
+                Row(children: [
+                  Expanded(
+                    child: Tooltip(
+                      message: node.displayName,
+                      child: Text(
+                        node.displayName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: active || selected
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: Tokens.ink,
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  if (narrow && (active || selected)) ...[
+                    const SizedBox(width: 8),
+                    markBadge,
+                  ],
+                ]),
                 const SizedBox(height: 3),
                 meta,
                 if (narrow) ...[
-                  const SizedBox(height: 6),
-                  Wrap(
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        measurements,
-                        const SizedBox(width: 8),
-                        healthBadge,
-                        if (active || selected) ...[
-                          const SizedBox(width: 8),
-                          markBadge,
-                        ],
-                        if (deleteButton != null) deleteButton,
-                      ]),
+                  const SizedBox(height: 4),
+                  Row(children: [
+                    Expanded(child: measurements),
+                    if (deleteButton != null) deleteButton,
+                  ]),
                 ],
               ],
             ),
@@ -751,7 +807,7 @@ extension _NodesPage on _HomePageState {
           if (!narrow) ...[
             const SizedBox(width: 12),
             if (deleteButton != null) deleteButton,
-            Flexible(child: measurements),
+            Expanded(flex: 2, child: measurements),
             const SizedBox(width: 10),
             SizedBox(
               width: 120,
@@ -760,7 +816,7 @@ extension _NodesPage on _HomePageState {
             ),
             const SizedBox(width: 6),
             SizedBox(
-              width: 64,
+              width: 78,
               child: Align(alignment: Alignment.centerRight, child: markBadge),
             ),
           ],
@@ -769,14 +825,19 @@ extension _NodesPage on _HomePageState {
     );
   }
 
-  Widget _nodeSearchField() => TextField(
+  Widget _nodeSearchField(int matches) => TextField(
+        key: _nodeSearchKey,
         controller: _nodeSearch,
         onChanged: (value) => _refresh(() => _nodeQuery = value),
         decoration: InputDecoration(
           hintText: '搜索节点名称',
-          prefixIcon: const Icon(Icons.search_rounded, size: 18),
+          prefixIcon: const Icon(TerminalIcons.search, size: 18),
+          suffixText:
+              _nodeQuery.trim().isEmpty ? null : '$matches / ${_nodes.length}',
+          suffixStyle: Tokens.hint.copyWith(color: Tokens.cyan),
           suffixIcon: _nodeQuery.isNotEmpty
               ? IconButton(
+                  tooltip: '清除搜索',
                   icon: const Icon(Icons.clear_rounded, size: 16),
                   onPressed: () => _refresh(() {
                     _nodeSearch.clear();
@@ -792,16 +853,19 @@ extension _NodesPage on _HomePageState {
         style: _chainEnabled
             ? OutlinedButton.styleFrom(
                 foregroundColor: Tokens.yellow,
-                side: const BorderSide(color: Tokens.yellow),
+                iconColor: Tokens.yellow,
+                backgroundColor: const Color(0xFF35332B),
+                side: BorderSide.none,
               )
             : null,
-        icon: const Icon(Icons.account_tree_outlined, size: 16),
+        icon: const Icon(TerminalIcons.chain, size: 18),
         label: Text(_chainEnabled ? '代理链 (${_chainHops.length}跳)' : '代理链'),
       );
 
-  Widget _measureAllNodesButton({String label = '测全部节点'}) => OutlinedButton.icon(
+  Widget _measureAllNodesButton({String label = '测全部节点'}) =>
+      OutlinedButton.icon(
         onPressed: _measuringNodes || _nodes.isEmpty ? null : _measureAllNodes,
-        icon: const Icon(Icons.speed_rounded, size: 16),
+        icon: const Icon(TerminalIcons.latency, size: 18),
         label: Text(_measuringNodes ? '已测 $_probeDone/$_probeTotal' : label),
       );
 
@@ -824,6 +888,79 @@ extension _NodesPage on _HomePageState {
         style: Tokens.hint,
         overflow: TextOverflow.ellipsis,
       );
+}
+
+/// Expanding tools only rebuilds this row. Name keys keep expanded state
+/// from being attached to another node after filtering the list.
+class _NodeActions extends StatefulWidget {
+  const _NodeActions({required this.primary, required this.details});
+
+  final List<Widget> primary;
+  final List<Widget> Function() details;
+
+  @override
+  State<_NodeActions> createState() => _NodeActionsState();
+}
+
+class _NodeActionsState extends State<_NodeActions> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    const duration = Duration(milliseconds: 180);
+    final details = expanded
+        ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            const Divider(height: 8),
+            Wrap(children: widget.details()),
+          ])
+        : const SizedBox.shrink();
+    return TextButtonTheme(
+      data: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: Tokens.cyanNeon,
+          padding: const EdgeInsets.symmetric(horizontal: 7),
+          minimumSize: const Size(44, 40),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(children: [
+            Expanded(
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: widget.primary,
+              ),
+            ),
+            Semantics(
+              expanded: expanded,
+              child: IconButton(
+                tooltip: expanded ? '收起节点工具' : '更多节点工具',
+                onPressed: () => setState(() => expanded = !expanded),
+                icon: AnimatedRotation(
+                  turns: expanded ? 0.5 : 0,
+                  duration: reduced ? Duration.zero : duration,
+                  curve: Curves.easeOutCubic,
+                  child: const Icon(Icons.keyboard_arrow_down_rounded),
+                ),
+              ),
+            ),
+          ]),
+          if (reduced)
+            details
+          else
+            AnimatedSize(
+              alignment: Alignment.topLeft,
+              duration: duration,
+              curve: Curves.easeOutCubic,
+              child: details,
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 sealed class _NodeListItem {

@@ -112,8 +112,8 @@ pub(super) async fn run(
         let answer = dns_server::answer(&query, pool, &router.rules, upstream).await;
         return reply(flow, &answer, &tx).await;
     }
-    let (action, target) = router
-        .route(flow.src, &TargetAddr::Ip(flow.dst), None, None, true)
+    let (action, target, app) = router
+        .route(flow.src, &TargetAddr::Ip(flow.dst), None, None, true, true)
         .await?;
     let mut route = action.clone();
     let session = match action {
@@ -170,8 +170,7 @@ pub(super) async fn run(
             Session::Proxy(dialer.dial_udp().await?)
         }
     };
-    let meter =
-        crate::traffic::Meter::open(router, flow.src, flow.dst, true, target.clone(), &route)?;
+    let meter = crate::traffic::Meter::open(router, flow.src, app, true, target.clone(), &route);
     relay_session(flow, session, target, incoming, tx, meter).await
 }
 
@@ -269,6 +268,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socks_control_close_stops_relay_during_continuous_upload() {
+        use crate::dialer::{DirectDialer, OutboundUdpDialer};
+        use crate::socks5::SocksOutbound;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let outbound = SocksOutbound {
+            server: TargetAddr::Ip(tcp.local_addr().unwrap()),
+            credentials: None,
+            first_hop: true,
+            underlay: Arc::new(DirectDialer),
+        };
+        let accept = async {
+            let mut control = tcp.accept().await.unwrap().0;
+            let mut header = [0; 3];
+            control.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, [5, 1, 0]);
+            control.write_all(&[5, 0]).await.unwrap();
+            control.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, [5, 3, 0]);
+            TargetAddr::read_socks_addr(&mut control).await.unwrap();
+            let mut response = vec![5, 0, 0];
+            TargetAddr::Ip(relay.local_addr().unwrap())
+                .write_socks_addr(&mut response)
+                .unwrap();
+            control.write_all(&response).await.unwrap();
+            control
+        };
+        let (session, control) = tokio::join!(outbound.dial_udp(), accept);
+        let flow = Flow {
+            src: "10.0.0.2:51001".parse().unwrap(),
+            dst: "192.0.2.2:443".parse().unwrap(),
+            tcp: false,
+        };
+        let target = TargetAddr::Ip(flow.dst);
+        let router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            Default::default(),
+        );
+        let meter = Meter::open(
+            &router,
+            flow.src,
+            None,
+            true,
+            target.clone(),
+            &RuleAction::Direct,
+        );
+        let (input, incoming) = mpsc::channel(32);
+        let (tx, _replies) = mpsc::channel(1);
+        let worker = tokio::spawn(relay_session(
+            flow,
+            Session::Proxy(session.unwrap()),
+            target,
+            incoming,
+            tx,
+            meter,
+        ));
+        let writer =
+            tokio::spawn(async move { while input.send(b"data".to_vec()).await.is_ok() {} });
+        let mut packet = [0; 64];
+        let (n, _) = timeout(Duration::from_secs(2), relay.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&packet[10..n], b"data");
+        drop(control);
+        let error = timeout(Duration::from_millis(100), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(error
+            .get_ref()
+            .unwrap()
+            .is::<crate::socks5::ControlFailure>());
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn uplink_preserves_partially_read_udp_frames() {
         let flow = Flow {
             src: "10.0.0.2:51000".parse().unwrap(),
@@ -283,12 +364,11 @@ mod tests {
         let meter = Meter::open(
             &router,
             flow.src,
-            flow.dst,
+            None,
             true,
             target.clone(),
             &RuleAction::Direct,
-        )
-        .unwrap();
+        );
         let (stream, mut peer) = tokio::io::duplex(256);
         let header_read = Arc::new(Notify::new());
         let (sent, mut observed) = mpsc::channel(1);

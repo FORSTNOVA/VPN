@@ -341,16 +341,14 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
         )
         .await;
     let routed = match result {
-        Ok(RouteResult::Connected { stream, action }) => {
+        Ok(RouteResult::Connected {
+            stream,
+            action,
+            app,
+        }) => {
             let meter = crate::traffic::Meter::open_source(
-                router,
-                src,
-                client.local_addr()?,
-                false,
-                req.target,
-                &action,
-                true,
-            )?;
+                router, src, app, false, req.target, &action, true,
+            );
             Ok(crate::traffic::MeteredStream(stream, meter))
         }
         Ok(RouteResult::Reject) => Err((

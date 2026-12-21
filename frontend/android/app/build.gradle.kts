@@ -10,9 +10,12 @@ plugins {
 
 // Version 0.5.4-dev.51 established the current test distribution identity.
 // Never let Gradle silently substitute a newly generated local certificate.
-val smartvpnParallel = providers.gradleProperty("smartvpnParallel").orNull == "true"
+val smartvpnParallel = providers.gradleProperty("smartvpnParallel").map { it.toBooleanStrict() }.getOrElse(false)
+val smartvpnDev50Upgrade = providers.gradleProperty("smartvpnDev50Upgrade").map { it.toBooleanStrict() }.getOrElse(false)
+require(!(smartvpnDev50Upgrade && smartvpnParallel)) { "The dev.50 upgrade must use the original application ID." }
 val smartvpnSigningStore = providers.environmentVariable("SMARTVPN_SIGNING_STORE").orNull
 val smartvpnSigner = "d9786fcc67494c7e958726da3c18930ec1fa34c45b35e3b2701b284482cdb6d4"
+val smartvpnDev50Signer = "6b1f5a9eb54a297b5f0074969696b4d4ead62e41e63ca61b5217b873e60ed061"
 
 // The Go rollback package supplies an explicit false value.
 val smartvpnRustCoreEnabled = providers.gradleProperty("smartvpnRustCoreEnabled")
@@ -86,6 +89,7 @@ android {
 
 val verifySmartVpnSigner = tasks.register("verifySmartVpnSigner") {
     val profile = android.buildTypes.getByName("release").signingConfig!!
+    val expected = if (smartvpnDev50Upgrade) smartvpnDev50Signer else smartvpnSigner
     val source = profile.storeFile
     val alias = profile.keyAlias
     val secret = profile.storePassword
@@ -98,7 +102,7 @@ val verifySmartVpnSigner = tasks.register("verifySmartVpnSigner") {
             require(keys.isKeyEntry(alias)) { "Missing signing key" }
             val actual = MessageDigest.getInstance("SHA-256")
                 .digest(keys.getCertificate(alias).encoded).joinToString("") { "%02x".format(it) }
-            require(actual == smartvpnSigner) { "Signing certificate mismatch. Refusing an incompatible update." }
+            require(actual == expected) { "Signing certificate mismatch. Refusing an incompatible update." }
         } finally {
             password.fill('\u0000')
         }

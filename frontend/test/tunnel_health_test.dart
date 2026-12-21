@@ -17,6 +17,11 @@ void main() {
         'events': [
           for (final code in [
             'remote_refused',
+            'socks_udp_closed',
+            'owner_denied',
+            'owner_conflict',
+            'owner_exited',
+            'owner_lookup_failed',
             'service_failed',
             'tunnel_io',
             'retrying',
@@ -42,6 +47,11 @@ void main() {
     await tester.pumpAndSettle();
     for (final text in [
       '远端拒绝连接',
+      'SOCKS5 控制连接已关闭，已释放对应 UDP 会话',
+      'Windows 拒绝访问应用信息，无法判断连接归属',
+      '多个进程匹配同一套接字，已停止该连接',
+      '查询期间进程已退出或变化，已停止该连接',
+      'Windows 查询连接归属失败',
       '本地服务异常退出',
       '隧道读写中断',
       '正在恢复隧道',

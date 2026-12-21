@@ -1,4 +1,4 @@
-"""Check the three distribution files before producing their SHA-256 manifest."""
+"""Check Windows and the selected Android signing tracks before writing SHA-256 sums."""
 import argparse
 import hashlib
 import os
@@ -64,17 +64,37 @@ def main():
     parser.add_argument("--build-tools", type=Path, required=True,
                         help="Android SDK build-tools directory containing apksigner and aapt")
     parser.add_argument("--previous-apk", type=Path, help="previous same-signer standard release")
+    parser.add_argument("--android-track", choices=("current", "dev50", "both"), default="current",
+                        help="current checks the standard and parallel APKs, dev50 checks the original signing track")
+    parser.add_argument("--previous-dev50-apk", type=Path, action="append",
+                        help="reference APK for the dev.50 signing track, repeat to check multiple upgrades")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
+    if args.android_track == "dev50" and args.previous_apk:
+        parser.error("--previous-apk is for the current signing track")
+    if args.android_track == "current" and args.previous_dev50_apk:
+        parser.error("--previous-dev50-apk requires --android-track dev50 or both")
+    if args.android_track in ("dev50", "both") and not args.previous_dev50_apk:
+        parser.error("provide --previous-dev50-apk to verify the in-place upgrade")
     pubspec = (ROOT / "frontend/pubspec.yaml").read_text(encoding="utf-8")
     version, count = re.search(r"(?m)^version:\s*([\w.-]+)\+(\d+)", pubspec).groups()
     require((ROOT / "smartvpn-rust/WINDOWS_VERSION").read_text().strip() == version,
             "Windows version must match pubspec.yaml")
     gradle = (ROOT / "frontend/android/app/build.gradle.kts").read_text(encoding="utf-8")
     signer = re.search(r'val smartvpnSigner = "([a-f0-9]{64})"', gradle)[1]
+    dev50_signer = re.search(r'val smartvpnDev50Signer = "([a-f0-9]{64})"', gradle)[1]
+    require(signer != dev50_signer, "Android signing tracks must use distinct certificates")
     base = "SmartVPN-" + version + "-"
-    files = [args.dist / (base + suffix) for suffix in (
-        "windows-x64.zip", "android-arm64.apk", "android-arm64-parallel.apk")]
+    files = [args.dist / (base + "windows-x64.zip")]
+    variants = []
+    if args.android_track in ("current", "both"):
+        variants.extend([("android-arm64.apk", STANDARD, signer),
+                         ("android-arm64-parallel.apk", STANDARD + ".parallel", signer)])
+    if args.android_track in ("dev50", "both"):
+        variants.append(("android-arm64-dev50-upgrade.apk", STANDARD, dev50_signer))
+        for previous in args.previous_dev50_apk:
+            old, code, _ = android_metadata(previous, args.build_tools, dev50_signer)
+            require(old == STANDARD and int(count) > code, f"not a dev.50 track upgrade from {previous.name}")
     if args.previous_apk:
         old, code, _ = android_metadata(args.previous_apk, args.build_tools, signer)
         require(old == STANDARD and int(count) > code, "not an Android upgrade")
@@ -86,8 +106,9 @@ def main():
         require(version.encode() in win.read("smartvpn-service-current.exe"),
                 "Windows backend version mismatch")
         required_endpoints(win, ("data/app.so", "smartvpn-service-current.exe"))
-    for apk, package in zip(files[1:], (STANDARD, STANDARD + ".parallel")):
-        require(android_metadata(apk, args.build_tools, signer) == (package, int(count), version),
+    for suffix, package, expected_signer in variants:
+        apk = args.dist / (base + suffix)
+        require(android_metadata(apk, args.build_tools, expected_signer) == (package, int(count), version),
                 f"incorrect application ID or version: {apk.name}")
         verify_apk(apk, "Rust", ["arm64-v8a"])
         subprocess.run([str(args.build_tools / ("zipalign.exe" if os.name == "nt" else "zipalign")),
@@ -95,6 +116,7 @@ def main():
         with zipfile.ZipFile(apk) as android:
             inspect_archive(android)
             required_endpoints(android, ("lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libsmartvpn_host.so"))
+        files.append(apk)
     manifest = "".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in files)
     (args.dist / (base + "SHA256SUMS.txt")).write_bytes(manifest.encode("ascii"))
     print(manifest, end="")

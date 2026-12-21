@@ -1399,10 +1399,8 @@ String closeChoiceAction(CloseChoice choice) => switch (choice) {
       CloseChoice.cancel => 'cancel',
     };
 
-String trayTooltip({required bool connected, required String node}) {
-  if (!connected) return 'SmartVPN · 未连接';
-  return node.isEmpty ? 'SmartVPN · 已连接' : 'SmartVPN · 已连接 · $node';
-}
+String trayTooltip({required String status, required String node}) =>
+    node.isEmpty ? 'SmartVPN · $status' : 'SmartVPN · $status · $node';
 
 String uriCountLabel(dynamic raw) {
   if (raw is! Map) return '0';

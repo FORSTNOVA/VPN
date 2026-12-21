@@ -5,12 +5,13 @@ use std::{io, sync::Arc};
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 
+use super::vless::{ProxyTransport, VlessSecurity};
 use crate::{
     dialer::{
         BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
         UdpPacketSocket,
     },
-    transport::tls::{connect_tls, TlsConfig},
+    transport::tls::TlsConfig,
 };
 
 #[derive(Clone, Debug)]
@@ -22,9 +23,8 @@ pub struct TrojanConfig {
 }
 
 pub struct TrojanDialer {
-    cfg: TrojanConfig,
     password_hex: String,
-    underlay: Arc<dyn OutboundDialer>,
+    transport: ProxyTransport,
 }
 
 impl TrojanDialer {
@@ -36,17 +36,18 @@ impl TrojanDialer {
         let digest = Sha224::digest(cfg.password.as_bytes());
         let password_hex = digest.iter().map(|b| format!("{b:02x}")).collect();
         Self {
-            cfg,
             password_hex,
-            underlay,
+            transport: ProxyTransport::new(
+                cfg.server,
+                underlay,
+                VlessSecurity::Tls(cfg.tls),
+                cfg.network,
+            ),
         }
     }
 
     async fn open_cmd(&self, cmd: u8, target: &TargetAddr) -> io::Result<BoxedStream> {
-        let raw = self.underlay.dial_tcp(&self.cfg.server).await?;
-        let host = self.cfg.server.host();
-        let tls = connect_tls(raw, &host, &self.cfg.tls).await?;
-        let mut stream = self.cfg.network.wrap(tls, &host).await?;
+        let mut stream = self.transport.open(&[], None).await?;
         write_request(&mut stream, &self.password_hex, cmd, target).await?;
         Ok(stream)
     }

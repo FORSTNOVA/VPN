@@ -3,6 +3,7 @@ import 'ui/app_groups_dialog.dart';
 import 'ui/backup_center.dart';
 import 'ui/site_routes_dialog.dart';
 import 'ui/startup_tile.dart';
+import 'ui/terminal_icons.dart';
 import 'ui/chain_editor.dart';
 import 'ui/cdn_dialog.dart';
 import 'ui/cfnext_dialog.dart';
@@ -18,7 +19,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -36,14 +38,29 @@ part 'ui/stability.dart';
 part 'ui/tunnel_health.dart';
 part 'ui/adaptive.dart';
 part 'ui/connect_page.dart';
+part 'ui/connection_visuals.dart';
 part 'ui/nodes_page.dart';
 part 'ui/region_page.dart';
 part 'ui/subscription_page.dart';
 part 'ui/traffic_page.dart';
 part 'ui/widgets.dart';
+part 'ui/terminal_shell.dart';
 
-void main(List<String> args) => runApp(SmartVpnApp(
-    startupConnect: Platform.isWindows && args.contains('--startup-connect')));
+void main(List<String> args) {
+  // Loaded on demand when the user opens the license page.
+  LicenseRegistry.addLicense(() async* {
+    for (final (name, asset) in const [
+      ('Barlow Condensed', 'assets/licenses/Barlow-OFL.txt'),
+      ('Tabler Icons', 'assets/licenses/Tabler-MIT.txt'),
+    ]) {
+      yield LicenseEntryWithLineBreaks(
+          [name], await rootBundle.loadString(asset));
+    }
+  });
+  runApp(SmartVpnApp(
+      startupConnect:
+          Platform.isWindows && args.contains('--startup-connect')));
+}
 
 List<String> rankLanIpv4Addresses(Iterable<String> addresses) {
   final candidates = addresses.where((ip) =>
@@ -80,7 +97,7 @@ extension on _AppPage {
 
   String get englishCode => switch (this) {
         _AppPage.connect => 'OVERVIEW',
-        _AppPage.nodes => 'ROUTE_MATRIX',
+        _AppPage.nodes => 'ROUTES',
         _AppPage.subscription => 'SUBSCRIPTIONS',
         _AppPage.traffic => 'TELEMETRY',
         _AppPage.region => 'PROTECTION',
@@ -89,13 +106,13 @@ extension on _AppPage {
       };
 
   IconData get icon => switch (this) {
-        _AppPage.connect => Icons.dashboard_rounded,
-        _AppPage.nodes => Icons.alt_route_rounded,
-        _AppPage.subscription => Icons.cloud_sync_rounded,
-        _AppPage.traffic => Icons.monitor_heart_outlined,
-        _AppPage.region => Icons.security_rounded,
-        _AppPage.checks => Icons.construction_rounded,
-        _AppPage.logs => Icons.receipt_long_rounded,
+        _AppPage.connect => TerminalIcons.dashboard,
+        _AppPage.nodes => TerminalIcons.route,
+        _AppPage.subscription => TerminalIcons.subscriptions,
+        _AppPage.traffic => TerminalIcons.traffic,
+        _AppPage.region => TerminalIcons.protection,
+        _AppPage.checks => TerminalIcons.tools,
+        _AppPage.logs => TerminalIcons.logs,
       };
 }
 
@@ -135,6 +152,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _mihomo = TextEditingController();
   final _wintun = TextEditingController();
   final _nodeSearch = TextEditingController();
+  // Preserve focus if the keyboard changes which header layout fits.
+  final _nodeSearchKey = GlobalKey();
   late final _cfPanels = PanelWorkspace(
       (change) => _request(change == null ? 'GET' : 'POST', '/api/cfnext/panels', body: change),
       (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}),
@@ -159,8 +178,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Map<String, dynamic> _dnsStats = const {};
   String get _routeMode => _adaptive['mode'] as String? ?? 'manual';
   String get _energy => _adaptive['energy'] as String? ?? 'balanced';
-  List<String> get _livePath =>
-      (_routing['active'] as List? ?? const []).whereType<String>().toList();
+  List<String> _livePath = const [];
   Map<String, dynamic> _tunnelHealth = const {};
   String? _localFailure;
   int? _serviceExit;
@@ -195,6 +213,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _tuning=state['tuning'] as Map<String,dynamic>? ?? const {};
     _adaptive = state['adaptive'] as Map<String, dynamic>? ?? const {};
     _routing = state['routing'] as Map<String, dynamic>? ?? const {};
+    _livePath = List<String>.from(_routing['active'] as List? ?? const [],
+        growable: false);
     _dnsStats = state['dnsStats'] as Map<String, dynamic>? ?? const {};
   }
 
@@ -204,6 +224,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<String> _lanAddresses = const [];
   String get _proxyBindHost => _allowLan ? '0.0.0.0' : '127.0.0.1';
   bool _busy = false;
+  _ConnectionChange? _connectionChange;
   bool _hasFetchedNodes = false;
   String _savedSubscriptionUrl = '';
   String? _error;
@@ -218,10 +239,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String _chainName = '';
   List<String> _chainHops = const [];
 
-  Map<String, String> get _displayLabels => {
-    for (final node in _nodes)
-      if (node.displayName != node.name) node.name: node.displayName,
-  };
+  // Overview and tray refreshes can be frequent. Rebuild labels only when
+  // the service replaces the node list, keeping the original names as IDs.
+  Map<String, String> _displayLabels = const {};
+
+  void _replaceNodes(List<ProxyNode> nodes) {
+    _nodes = nodes;
+    _displayLabels = {for (final node in nodes) node.name: node.displayName};
+  }
+
   String _displayPath(String path) {
     final labels = _displayLabels;
     return path.split(' → ').map((hop) => labels[hop] ?? hop).join(' → ');
@@ -340,14 +366,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   HealthParams get _healthParams =>
       _health?.params ?? HealthParams.fromJson(const {});
 
-  /// Whether traffic is actually being protected right now: the system proxy in
-  /// one mode, the TUN adapter in the other.
   /// Whether traffic is actually being carried by the mode in use: the tunnel
   /// for TUN and for Android's VPN, the machine's proxy setting for the system
   /// proxy. A connection that is up but carrying nothing is the state this
   /// exists to tell apart, and on Android there is no setting to be out of step
   /// — the tunnel is the only thing that can be.
   bool get _protectedNow =>
+      _connected &&
+      !_blocked &&
       _connectionIssue == null &&
       (_connectionMode == 'system-proxy' ? _proxyEnabled : _tunActive);
 
@@ -516,7 +542,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _pushTrayStatus() async {
     await _invokeLifecycle('setStatus', {
-      'tooltip': trayTooltip(connected: _connected, node: _displayPath(_activeNode)),
+      'tooltip': trayTooltip(
+        status: _networkStatus.$1,
+        node: _protectedNow ? _displayPath(_activeNode) : '',
+      ),
       'connected': _connected,
     });
     await _pushDesktopPetStatus();
@@ -577,11 +606,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _pushDesktopPetStatus() async {
     if (!Platform.isWindows || !_desktopPetEnabled) return;
-    final status = _blocked
-        ? '流量已阻断'
-        : (_protectedNow ? '已连接' : (_connected ? '代理未启用' : '未连接'));
     await _invokeLifecycle('setPetStatus', {
-      'status': status,
+      'status': _networkStatus.$1,
       'connected': _connected,
       'node': _activeNode.isNotEmpty ? _activeNode : (_selectedNode ?? ''),
       'mode': _connectionMode,
@@ -1161,7 +1187,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     });
     if (effectiveUrl != _savedSubscriptionUrl) {
       _savedSubscriptionUrl = effectiveUrl;
-      _nodes = const [];
+      _replaceNodes(const []);
       _selectedNode = null;
       _hasFetchedNodes = false;
     }
@@ -1172,6 +1198,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Future<void> _toggleConnection() async {
     setState(() {
       _busy = true;
+      _connectionChange =
+          _connected ? _ConnectionChange.stop : _ConnectionChange.start;
       _error = null;
       _diagnose = null;
       _speed = null;
@@ -1210,9 +1238,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
       }
     } catch (e) {
+      if (!mounted) rethrow;
       setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _connectionChange = null;
+        });
+      }
     }
   }
 
@@ -1230,9 +1264,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         break;
       }
     }
-    if (!nodes.any((node) => node.name == selectedNode)) selectedNode = null;
     setState(() {
-      _nodes = nodes;
+      _replaceNodes(nodes);
+      if (!_displayLabels.containsKey(selectedNode)) selectedNode = null;
       _selectedNode = selectedNode;
     });
   }
@@ -1559,7 +1593,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (_connected && _livePath.isNotEmpty) return _livePath;
     if (_chainEnabled) return _chainHops;
     final node = _connected ? _activeNode : _selectedNode;
-    if (node == null || !_nodes.any((n) => n.name == node)) return const [];
+    if (node == null || !_displayLabels.containsKey(node)) return const [];
     return [node];
   }
 
@@ -2923,34 +2957,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               backgroundColor: Tokens.rail,
               foregroundColor: Tokens.ink,
               elevation: 0,
-              title: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 3.5,
-                    height: 14,
-                    color: Tokens.yellow,
-                  ),
-                  const SizedBox(width: 8),
-                  const Text('SmartVPN',
-                      style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.3)),
-                  const SizedBox(width: 6),
-                  Text('// PRTS',
-                      style: Tokens.akBilingualEn
-                          .copyWith(fontSize: 10, color: Tokens.yellow)),
-                ],
-              ),
-              bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(1.5),
-                child: Container(
-                  height: 1.5,
-                  color: _connected
-                      ? Tokens.yellow.withValues(alpha: 0.5)
-                      : Tokens.hairline,
-                ),
+              centerTitle: false,
+              toolbarHeight: 49,
+              scrolledUnderElevation: 0,
+              title: const _TerminalBrand(compact: true),
+              bottom: const PreferredSize(
+                preferredSize: Size.fromHeight(1),
+                child: Divider(),
               ),
               actions: [
                 Padding(
@@ -2993,7 +3006,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         selectedIndex: activeIndex,
         height: 62,
         backgroundColor: Colors.transparent,
-        indicatorColor: Tokens.yellow.withValues(alpha: 0.18),
+        animationDuration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 160),
+        elevation: 0,
+        surfaceTintColor: Colors.transparent,
+        indicatorColor: Tokens.yellow,
+        indicatorShape: const BeveledRectangleBorder(
+          borderRadius: BorderRadius.only(topRight: Radius.circular(7)),
+        ),
         onDestinationSelected: (index) {
           switch (index) {
             case 0:
@@ -3013,35 +3034,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               break;
           }
         },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.power_settings_new_rounded, size: 20),
-            selectedIcon: Icon(Icons.power_settings_new_rounded,
-                size: 20, color: Tokens.yellow),
-            label: '总览',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.hub_outlined, size: 20),
-            selectedIcon:
-                Icon(Icons.hub_rounded, size: 20, color: Tokens.yellow),
-            label: '线路',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.cloud_download_outlined, size: 20),
-            selectedIcon: Icon(Icons.cloud_download_rounded,
-                size: 20, color: Tokens.yellow),
-            label: '订阅',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.show_chart_rounded, size: 20),
-            selectedIcon:
-                Icon(Icons.show_chart_rounded, size: 20, color: Tokens.yellow),
-            label: '流量',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.more_horiz_rounded, size: 20),
-            selectedIcon:
-                Icon(Icons.more_horiz_rounded, size: 20, color: Tokens.yellow),
+        destinations: [
+          for (final page in const [
+            _AppPage.connect,
+            _AppPage.nodes,
+            _AppPage.subscription,
+            _AppPage.traffic,
+          ])
+            NavigationDestination(icon: Icon(page.icon), label: page.label),
+          const NavigationDestination(
+            icon: Icon(TerminalIcons.more),
             label: '更多',
           ),
         ],
@@ -3055,8 +3057,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Tokens.surfaceElevated,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      shape: const BeveledRectangleBorder(
+        borderRadius: BorderRadius.only(topRight: Radius.circular(12)),
       ),
       builder: (context) => SafeArea(
         child: SingleChildScrollView(
@@ -3076,16 +3078,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-              Row(
-                children: [
-                  Container(width: 3, height: 14, color: Tokens.yellow),
-                  const SizedBox(width: 8),
-                  const Text('更多功能与扩展',
-                      style:
-                          TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-                  const Spacer(),
-                  const Text('PRTS // EXTENSIONS', style: Tokens.akBilingualEn),
-                ],
+              const _SectionHeader(
+                title: '更多功能与扩展',
+                subtitle: 'EXTENSIONS',
+                icon: TerminalIcons.terminal,
               ),
               const SizedBox(height: 14),
               LayoutBuilder(builder: (context, constraints) {
@@ -3129,7 +3125,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                 ]);
               }),
-              if (Platform.isWindows) ...[
+              if (_windowsOverview) ...[
                 const Divider(height: 18),
                 SwitchListTile(
                   dense: true,
@@ -3199,60 +3195,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Row(
-                            children: [
-                              Container(
-                                width: 3.5,
-                                height: 16,
-                                decoration: BoxDecoration(
-                                  color: Tokens.yellow,
-                                  borderRadius: BorderRadius.circular(1.0),
+                          const _TerminalBrand(),
+                          const SizedBox(height: 15),
+                          Row(children: [
+                            _StatusDot(color: _connectionStatus.$2),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _connectionStatus.$1,
+                                style: Tokens.small.copyWith(
+                                  color: _connectionStatus.$2,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              const Expanded(
-                                child: Text('SmartVPN',
-                                    style: TextStyle(
-                                        fontSize: 16,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 0.5)),
-                              ),
-                              Text('// PRTS',
-                                  style: Tokens.akBilingualEn.copyWith(
-                                      fontSize: 10, color: Tokens.yellow)),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 9, vertical: 6),
-                            decoration: BoxDecoration(
-                              color: Tokens.surface,
-                              borderRadius:
-                                  BorderRadius.circular(Tokens.radiusBadge),
-                              border: Border.all(color: Tokens.hairline),
                             ),
-                            child: Row(children: [
-                              _StatusDot(
-                                  color: _blocked
-                                      ? Tokens.bad
-                                      : (_protectedNow
-                                          ? Tokens.ok
-                                          : (_connected
-                                              ? Tokens.warn
-                                              : Tokens.inkFaint))),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  _railStateLabel(),
-                                  style: const TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ]),
-                          ),
+                            const SizedBox(
+                                width: 45,
+                                child: _AkStripes(
+                                    height: 9, color: Tokens.hairlineBright)),
+                          ]),
                         ],
                       ),
                     ),
@@ -3260,7 +3221,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     const SizedBox(height: 8),
                     for (final page in _AppPage.values) _navItem(page),
                     const Spacer(),
-                    if (Platform.isWindows)
+                    if (_windowsOverview)
                       Padding(
                         padding: const EdgeInsets.symmetric(
                             horizontal: 10, vertical: 4),
@@ -3331,7 +3292,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
                       child: Text(
-                        _connected ? '内核运行中 · $_proxyBindHost:$_mixedPort' : '内核待命',
+                        _connected
+                            ? '内核运行中 · $_proxyBindHost:$_mixedPort'
+                            : '内核待命',
                         style: Tokens.hint.copyWith(fontSize: 10.5),
                       ),
                     ),
@@ -3343,20 +3306,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ),
       );
 
-  String _railStateLabel() {
-    if (_blocked) return '已阻断';
-    if (_protectedNow) return '已连接';
-    if (_connected) return '代理未生效';
-    return '未连接';
-  }
-
   Widget _navItem(_AppPage page) {
     final count = switch (page) {
       _AppPage.nodes => _nodes.isEmpty ? null : '${_nodes.length}',
       _AppPage.region => _lockedRegion.isEmpty ? null : '$_poolSize',
       _ => null,
     };
-    return _AkHoverNavItem(
+    return _TerminalNavItem(
       page: page,
       selected: page == _page,
       count: count,
@@ -3370,36 +3326,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
     return Column(children: [
       Padding(
-        padding: EdgeInsets.fromLTRB(narrow ? 14 : 28, narrow ? 12 : 20,
-            narrow ? 14 : 28, narrow ? 10 : 16),
+        padding: EdgeInsets.symmetric(
+            horizontal: narrow ? 14 : 28, vertical: narrow ? 10 : 18),
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-            child: Row(children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(_page.label, style: Tokens.pageTitle),
-                  const SizedBox(height: 2),
-                  Text('// PRTS · ${_page.englishCode}',
-                      style: Tokens.akBilingualEn),
-                ],
-              ),
-              if (!narrow) ...[
-                const Spacer(),
-                _statusBadge(),
-              ],
-            ]),
+            child: _TerminalHeading(
+              page: _page,
+              compact: narrow,
+              trailing: narrow ? null : _statusBadge(),
+            ),
           ),
         ),
       ),
       const Divider(height: 1),
       if (_foregroundChecks.isNotEmpty)
-        _CheckStrip(request:_request, kinds:Set.of(_foregroundChecks)),
+        _CheckStrip(request: _request, kinds: Set.of(_foregroundChecks)),
       if (_connectionIssue case final issue?)
         Padding(
-          padding: EdgeInsets.fromLTRB(narrow ? 14 : 28, 12, narrow ? 14 : 28, 0),
+          padding:
+              EdgeInsets.fromLTRB(narrow ? 14 : 28, 12, narrow ? 14 : 28, 0),
           child: _Notice(
             kind: _recovering ? _NoticeKind.warn : _NoticeKind.bad,
             text: issue,
@@ -3425,60 +3371,56 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         ),
       Expanded(
-        child: switch (_page) {
-          _AppPage.connect => _connectPage(),
-          _AppPage.traffic => _trafficPage(),
-          _AppPage.nodes => _nodesPage(),
-          _AppPage.region => _regionPage(),
-          _AppPage.checks => _checksPage(),
-          _AppPage.logs => LogsPage(
-              probes: _probes,
-              refreshTick: _logsRefreshTick,
-              fetchLogs: () => _request('GET', '/api/events?include=logs'),
-            ),
-          _AppPage.subscription => _subscriptionPage(),
-        },
+        child: _PageEntrance(
+          key: ValueKey(_page),
+          child: switch (_page) {
+            _AppPage.connect => _connectPage(),
+            _AppPage.traffic => _trafficPage(),
+            _AppPage.nodes => _nodesPage(),
+            _AppPage.region => _regionPage(),
+            _AppPage.checks => _checksPage(),
+            _AppPage.logs => LogsPage(
+                probes: _probes,
+                refreshTick: _logsRefreshTick,
+                fetchLogs: () => _request('GET', '/api/events?include=logs'),
+              ),
+            _AppPage.subscription => _subscriptionPage(),
+          },
+        ),
       ),
     ]);
   }
 
+  // Native status updates run after reading service state and can outlive
+  // a button operation. Only the foreground UI needs the transient label.
+  (String, Color, Color) get _networkStatus {
+    if (_recovering) return ('恢复中', Tokens.warn, Tokens.warnTint);
+    if (_connectionIssue != null) return ('已中断', Tokens.errorInk, Tokens.badTint);
+    if (!_connected) return ('未连接', Tokens.inkMuted, Tokens.idleTint);
+    if (_blocked) return ('已阻断', Tokens.errorInk, Tokens.badTint);
+    if (_protectedNow) return ('已连接', Tokens.ok, Tokens.okTint);
+    return ('代理未生效', Tokens.warn, Tokens.warnTint);
+  }
+
+  (String, Color, Color) get _connectionStatus => switch (_connectionChange) {
+        _ConnectionChange.start => ('正在连接', Tokens.yellow, Tokens.yellowTint),
+        _ConnectionChange.stop => ('正在断开', Tokens.yellow, Tokens.yellowTint),
+        null => _networkStatus,
+      };
+
   Widget _statusBadge() {
-    final (label, color, tint) =
-        _recovering ? ('恢复中', Tokens.warn, Tokens.warnTint) :
-        _connectionIssue != null ? ('已中断', Tokens.bad, Tokens.badTint) :
-        switch ((_connected, _blocked, _protectedNow)) {
-      (false, _, _) => ('未连接', Tokens.inkMuted, Tokens.idleTint),
-      (true, true, _) => ('已阻断', Tokens.bad, Tokens.badTint),
-      (true, false, true) => ('已连接', Tokens.ok, Tokens.okTint),
-      (true, false, false) => ('代理未生效', Tokens.warn, Tokens.warnTint),
-    };
+    final (label, color, tint) = _connectionStatus;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: ShapeDecoration(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
         color: tint,
-        shape: BeveledRectangleBorder(
-          borderRadius: const BorderRadius.all(Radius.circular(Tokens.akCutSm)),
-          side: BorderSide(color: color.withValues(alpha: 0.4), width: 0.9),
-        ),
+        border: Border(left: BorderSide(color: color, width: 2)),
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Transform.rotate(
-          angle: 0.785398,
-          child: Container(
-            width: 5,
-            height: 5,
-            color: color,
-          ),
-        ),
-        const SizedBox(width: 6),
-        Text(label,
-            style: TextStyle(
-                fontFamily: 'JetBrains Mono',
-                fontFamilyFallback: Tokens.fontMonoFallback,
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: color,
-                letterSpacing: 0.2)),
+        _StatusDot(color: color, size: 6),
+        const SizedBox(width: 7),
+        Text(label, style: Tokens.small.copyWith(
+            height: 1.15, fontWeight: FontWeight.w700, color: color)),
       ]),
     );
   }
@@ -3614,139 +3556,6 @@ class _AddNodeDialogState extends State<_AddNodeDialog> {
               child: Text(_busy ? '处理中…' : '添加')),
         ],
       );
-}
-
-class _AkHoverNavItem extends StatefulWidget {
-  const _AkHoverNavItem({
-    required this.page,
-    required this.selected,
-    required this.count,
-    required this.onTap,
-  });
-
-  final _AppPage page;
-  final bool selected;
-  final String? count;
-  final VoidCallback onTap;
-
-  @override
-  State<_AkHoverNavItem> createState() => _AkHoverNavItemState();
-}
-
-class _AkHoverNavItemState extends State<_AkHoverNavItem> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final primaryColor = widget.selected
-        ? Tokens.yellow
-        : (_hovered ? Tokens.yellow : Tokens.inkMuted);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: InkWell(
-        onTap: widget.onTap,
-        onHover: (hovered) {
-          if (_hovered != hovered) setState(() => _hovered = hovered);
-        },
-        borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-          decoration: BoxDecoration(
-            color: widget.selected
-                ? Tokens.yellowTint
-                : (_hovered
-                    ? Tokens.yellow.withValues(alpha: 0.06)
-                    : Colors.transparent),
-            border: Border(
-              left: BorderSide(
-                color: widget.selected
-                    ? Tokens.yellow
-                    : (_hovered
-                        ? Tokens.yellow.withValues(alpha: 0.6)
-                        : Colors.transparent),
-                width: 3.0,
-              ),
-            ),
-            borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-          ),
-          child: Row(
-            children: [
-              Icon(widget.page.icon, size: 16, color: primaryColor),
-              const SizedBox(width: 8),
-              Text(
-                '0${widget.page.index + 1}',
-                style: TextStyle(
-                  fontFamily: 'JetBrains Mono',
-                  fontFamilyFallback: Tokens.fontMonoFallback,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  color: widget.selected
-                      ? Tokens.yellow
-                      : Tokens.inkFaint.withValues(alpha: 0.7),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      widget.page.label,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight:
-                            widget.selected ? FontWeight.w700 : FontWeight.w500,
-                        color: widget.selected ? Tokens.yellow : Tokens.ink,
-                      ),
-                    ),
-                    Text(
-                      widget.page.englishCode,
-                      style: Tokens.akBilingualEn.copyWith(
-                        fontSize: 8.5,
-                        color: widget.selected
-                            ? Tokens.yellow.withValues(alpha: 0.8)
-                            : Tokens.inkFaint,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (widget.count != null)
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                  decoration: ShapeDecoration(
-                    color: widget.selected
-                        ? Tokens.yellow.withValues(alpha: 0.2)
-                        : Tokens.surface,
-                    shape: BeveledRectangleBorder(
-                      borderRadius: const BorderRadius.all(
-                          Radius.circular(Tokens.akCutSm)),
-                      side: BorderSide(
-                        color: widget.selected
-                            ? Tokens.yellow.withValues(alpha: 0.5)
-                            : Tokens.hairline,
-                        width: 0.8,
-                      ),
-                    ),
-                  ),
-                  child: Text(
-                    widget.count!,
-                    style: Tokens.number.copyWith(
-                      fontSize: 10,
-                      color: widget.selected ? Tokens.yellow : Tokens.inkMuted,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 /// Returns true for UDP/QUIC-based proxy protocols whose handshakes contend

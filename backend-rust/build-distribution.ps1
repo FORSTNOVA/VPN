@@ -36,9 +36,15 @@ try {
   foreach($lib in 'core','host','store','engine'){
     $manifest=switch($lib){'core'{"$PSScriptRoot/Cargo.toml"} 'host'{"$PSScriptRoot/host/Cargo.toml"} 'store'{"$root/backend-rust-store/Cargo.toml"} 'engine'{"$PSScriptRoot/engine/Cargo.toml"}}
     $file=if($android){"libsmartvpn_$lib.so"}elseif($lib -eq 'host'){'smartvpn-host.exe'}else{"smartvpn_$lib.dll"}
-    # The engine is both a host dependency and a standalone JNI library. Its
-    # independent lockfile/linker flags must not overwrite the host's rlib.
-    $libTarget=if($lib -eq 'engine'){Join-Path $targetDir 'standalone-engine'}elseif($android -and $lib -eq 'host'){Join-Path $targetDir 'android-host'}else{$targetDir}
+    # Standalone cdylib builds can overwrite the host's rlibs with versions
+    # built against a different Cargo.lock. Keep host artifacts separate.
+    $libTarget = if ($lib -eq 'engine') {
+      Join-Path $targetDir 'standalone-engine'
+    } elseif ($lib -eq 'host') {
+      Join-Path $targetDir $(if ($android) { 'android-host' } else { 'windows-host' })
+    } else {
+      $targetDir
+    }
     $libOutput=Join-Path $libTarget ($output.Substring($targetDir.Length).TrimStart('\','/'))
     $libOptions=$options+@('--target-dir',$libTarget)
     $cargoCache=if($env:CARGO_HOME){$env:CARGO_HOME}else{Join-Path $env:USERPROFILE '.cargo'}

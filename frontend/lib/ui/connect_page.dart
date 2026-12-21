@@ -1,8 +1,6 @@
 part of '../main.dart';
 
-/// The Rhodes Island Operations Terminal Overview (总览).
-/// Answers at a glance: connection state, route flow, real-time telemetry,
-/// and core proxy/routing mode controls.
+/// System protection state, selected route and traffic controls.
 extension _ConnectPage on _HomePageState {
   bool get _androidOverview => defaultTargetPlatform == TargetPlatform.android;
   bool get _windowsOverview => defaultTargetPlatform == TargetPlatform.windows;
@@ -62,30 +60,47 @@ extension _ConnectPage on _HomePageState {
 
   Widget _connectPage() => ListenableBuilder(listenable: Listenable.merge([_probes, _speeds]), builder: (_, __) => _overview());
 
+  IconData get _statusIcon {
+    if (_connectionChange != null || _recovering) return Icons.sync_rounded;
+    if (_connectionIssue != null || (_connected && _blocked)) {
+      return Icons.gpp_bad_outlined;
+    }
+    if (_protectedNow) return Icons.verified_user_outlined;
+    return _connected
+        ? Icons.pause_circle_outline
+        : Icons.power_settings_new_rounded;
+  }
+
   Widget _overview() {
     final hops = _homeProbeHops;
     final speedPath = _speeds.key(hops, _homeSpeedBackups);
     final tunMode = _connectionMode == 'tun';
     final hasNoNodes = _nodes.isEmpty && _savedSubscriptions.isEmpty;
 
+    final (brief, color, _) = _connectionStatus;
+    final changing = _connectionChange != null;
+    final effective = !changing && _protectedNow;
+    final labels = _displayLabels;
+    final List<String> path;
+    if (_connected && _livePath.isNotEmpty) {
+      path = _livePath;
+    } else if (_connected && _activeNode.isNotEmpty) {
+      path = labels.containsKey(_activeNode)
+          ? [_activeNode]
+          : _nodeLabel(_activeNode).split(' → ');
+    } else if (_chainEnabled && _chainHops.isNotEmpty) {
+      path = _chainHops;
+    } else {
+      path = [_connected ? '正在选择节点…' : (_selectedNode ?? '自动选择')];
+    }
     final route = _PathSurface(
-      stateLabel: _recovering ? '隧道恢复中' :
-          _connectionIssue != null ? '连接已中断' : protectionStateLabel(
-        connected: _connected,
-        blocked: _blocked,
-        mode: _connectionMode,
-        tunActive: _tunActive,
-        proxyEnabled: _proxyEnabled,
-      ),
-      nodeLabel: _connected
-          ? (_activeNode.isEmpty ? '正在选择节点…' : _displayPath(_activeNode))
-          : (_chainEnabled
-              ? _displayPath(_chainHops.join(' → '))
-              : _displayPath(_selectedNode ?? '自动选择')),
+      stateLabel: effective ? '当前线路' : '已选线路',
+      stateColor: color,
+      hops: [for (final node in path) labels[node] ?? node],
       regionLabel: _activeRegion.isNotEmpty
           ? _activeRegion
           : (_lockedRegion.isNotEmpty ? '锁定 $_lockedRegion' : '未锁定'),
-      connected: _protectedNow,
+      connected: effective,
       onTapNode: () => _goTo(_AppPage.nodes),
       onTapRegion: () => _goTo(_AppPage.region),
       stats: [
@@ -96,52 +111,94 @@ extension _ConnectPage on _HomePageState {
               ipv4Error: _diagnose?.egress.error ?? '')
         ),
         ('真连接延迟', _probes.label(hops) ?? '未测'),
-        ('下行带宽', _speeds.label(speedPath) ??
-            (_connectedSpeedPath == speedPath && _speed != null
-                ? speedLabel(_speed!.downMbps) : '未测')),
+        (
+          '下行带宽',
+          _speeds.label(speedPath) ??
+              (_connectedSpeedPath == speedPath && _speed != null
+                  ? speedLabel(_speed!.downMbps)
+                  : '未测')
+        ),
         ('锁定地区', _lockedRegion.isEmpty ? '未锁定' : _lockedRegion),
         ('候选节点', '$_poolSize'),
+        ('选路模式', _routeModeLabel),
       ],
     );
     final command = _PowerSwitchHero(
       connected: _connected,
+      effective: effective,
+      changing: changing,
+      stateColor: color,
+      stateLabel: changing || _connectionIssue != null
+          ? brief
+          : protectionStateLabel(
+              connected: _connected,
+              blocked: _blocked,
+              mode: _connectionMode,
+              tunActive: _tunActive,
+              proxyEnabled: _proxyEnabled,
+            ),
+      statusIcon: _statusIcon,
       busy: _busy,
-      port: _port,
-      probe: Wrap(children: [
-        hops.isEmpty ? const Tooltip(message: '选择具体节点或连接后可测当前路径', child: TextButton(onPressed: null, child: Text('测试真连接延迟'))) : PathProbeButton(book: _probes.forBackups(_homeSpeedBackups), hops: hops, title: '测试真连接延迟'),
-        PathSpeedButton(book: _speeds, hops: hops, backups: _homeSpeedBackups),
+      serviceReady: _port != null || widget.serviceRequest != null,
+      probe: _ControlGrid.actions(children: [
+        hops.isEmpty
+            ? Tooltip(
+                message: '选择具体节点或连接后可测当前路径',
+                child: TextButton.icon(
+                    onPressed: null,
+                    icon: const Icon(TerminalIcons.latency, size: 18),
+                    label: const Text('测试真连接延迟')),
+              )
+            : PathProbeButton(
+                book: _probes.forBackups(_homeSpeedBackups),
+                hops: hops,
+                title: '测试真连接延迟',
+                icon: const Icon(TerminalIcons.latency, size: 18),
+              ),
+        PathSpeedButton(
+          book: _speeds,
+          hops: hops,
+          backups: _homeSpeedBackups,
+          icon: const Icon(TerminalIcons.speed, size: 18),
+        ),
         _chainShortcut(),
         TextButton.icon(
           onPressed: () => _goTo(_AppPage.checks),
-          icon: const Icon(Icons.build_circle_outlined, size: 16),
+          icon: const Icon(TerminalIcons.tools, size: 18),
           label: const Text('诊断与工具'),
         ),
       ]),
       onToggle: _toggleConnection,
-      statusDetail: protectionStateDetail(
-        connected: _connected,
-        blocked: _blocked,
-        mode: _connectionMode,
-        tunActive: _tunActive,
-        proxyEnabled: _proxyEnabled,
-      ),
+      statusDetail: switch (_connectionChange) {
+        _ConnectionChange.start => '正在建立所选线路，完成后将更新接管状态。',
+        _ConnectionChange.stop => '正在释放连接并恢复网络设置。',
+        null when _recovering => '正在恢复隧道，可断开连接取消重试。',
+        null when _connectionIssue != null => '请查看连接诊断记录，确认故障原因后重新连接。',
+        null => protectionStateDetail(
+            connected: _connected,
+            blocked: _blocked,
+            mode: _connectionMode,
+            tunActive: _tunActive,
+            proxyEnabled: _proxyEnabled,
+          ),
+      },
     );
+    final sideBySide = MediaQuery.sizeOf(context).width >= 1100 &&
+        MediaQuery.textScalerOf(context).scale(14) <= 16;
     return _PageBody(children: [
-      LayoutBuilder(builder: (context, constraints) {
-        if (constraints.maxWidth < 760) {
-          return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [command, const SizedBox(height: 16), route]);
-        }
-        return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(flex: 5, child: command),
+      command,
+      const SizedBox(height: 16),
+      if (sideBySide)
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(flex: 56, child: route),
           const SizedBox(width: 16),
-          Expanded(flex: 6, child: route),
-        ]);
-      }),
-
-      if (_connected && _routeMode=='fixed') ...[
-        const SizedBox(height:12),_Panel(child:_exitDetails()),
+          Expanded(flex: 44, child: _quickControls(tunMode)),
+        ])
+      else
+        route,
+      if (_connected && _routeMode == 'fixed') ...[
+        const SizedBox(height: 12),
+        _Panel(child: _exitDetails()),
       ],
       ..._quotaWarnings(),
       // 3. Compact Real Telemetry Row (Shown when kernel is active or telemetry available)
@@ -235,14 +292,16 @@ extension _ConnectPage on _HomePageState {
         ),
       ],
 
-      const SizedBox(height: 22),
-
-      _quickControls(tunMode),
+      if (!sideBySide) ...[
+        const SizedBox(height: 16),
+        _quickControls(tunMode),
+      ],
       const SizedBox(height: 14),
       _Panel(
         padding: EdgeInsets.zero,
         child: ExpansionTile(
-            title: const Text('高级与系统设置'),
+            leading: const Icon(TerminalIcons.settings, size: 19),
+            title: const Text('高级与系统设置', style: Tokens.section),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             expandedCrossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -276,6 +335,15 @@ extension _ConnectPage on _HomePageState {
                 const SizedBox(height: 14),
                 _tunReadiness(),
               ],
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => showLicensePage(
+                      context: context, applicationName: 'SmartVPN'),
+                  icon: const Icon(TerminalIcons.logs, size: 16),
+                  label: const Text('开源许可'),
+                ),
+              ),
             ]),
       ),
       if (Platform.isAndroid)
@@ -346,12 +414,19 @@ extension _ConnectPage on _HomePageState {
     final groups = _appGroups;
     return _Panel(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Text('快捷控制与分流', style: Tokens.section),
-        if (_connected) const Text('断开连接后可切换模式或修改分流。', style: Tokens.hint),
-        const SizedBox(height: 10),
-        if (Platform.isWindows) ...[
+        const _SectionHeader(
+          title: '快捷控制与分流',
+          subtitle: 'CONTROLS',
+          icon: TerminalIcons.settings,
+        ),
+        if (_connected)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 8),
+            child: Text('断开连接后可切换模式或修改分流。', style: Tokens.hint),
+          ),
+        if (_windowsOverview) ...[
           SizedBox(
-            width: 320,
+            width: double.infinity,
             child: SegmentedButton<String>(
               segments: const [
                 ButtonSegment(
@@ -374,10 +449,10 @@ extension _ConnectPage on _HomePageState {
           ),
           const SizedBox(height: 8),
         ],
-        Wrap(spacing: 8, runSpacing: 4, children: [
+        _ControlGrid.routing(children: [
           if (_supportsLanProxy)
             FilterChip(
-              label: const Text('允许局域网'),
+              label: const Center(heightFactor: 1, child: Text('允许局域网')),
               tooltip: '允许局域网和热点设备通过本机代理端口（HTTP / SOCKS5）上网。',
               selected: _allowLan,
               onSelected: editable
@@ -386,7 +461,7 @@ extension _ConnectPage on _HomePageState {
             ),
           if (tunMode || _androidOverview) ...[
             FilterChip(
-              label: const Text('国内加速'),
+              label: const Center(heightFactor: 1, child: Text('国内加速')),
               tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',
               selected: _domesticWeb,
               onSelected: editable
@@ -394,15 +469,16 @@ extension _ConnectPage on _HomePageState {
                   : null,
             ),
             FilterChip(
-              label: const Text('WebRTC 防泄露'),
+              label: const Center(heightFactor: 1, child: Text('WebRTC 防泄露')),
               tooltip: '公网 UDP 经节点中继，节点不支持时阻断。',
               selected: _webRTCProtection,
               onSelected: editable
-                  ? (v) => _setConnectionMode(_connectionMode, webRTCProtection: v)
+                  ? (v) =>
+                      _setConnectionMode(_connectionMode, webRTCProtection: v)
                   : null,
             ),
             FilterChip(
-              label: const Text('DNS 防泄露'),
+              label: const Center(heightFactor: 1, child: Text('DNS 防泄露')),
               tooltip: '国内名单走国内加密 DNS，其他域名经节点加密解析。',
               selected: _dnsProtection,
               onSelected: editable
@@ -433,8 +509,10 @@ extension _ConnectPage on _HomePageState {
                 ? () async {
                     final result = await editAppGroups(context, groups,
                         _nodes.map((n) => n.name).toList(), Platform.isAndroid,
-                        probes: _probes, speeds: _speeds,
-                        nodeLabels: _displayLabels, chains: _appGroupChains);
+                        probes: _probes,
+                        speeds: _speeds,
+                        nodeLabels: _displayLabels,
+                        chains: _appGroupChains);
                     if (mounted && result != null) {
                       await _updateTunnelSettings({'appGroups': result});
                     }

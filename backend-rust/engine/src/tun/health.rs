@@ -27,6 +27,11 @@ pub enum Incident {
     FlowPanic,
     FlowCancelled,
     RemoteRefused,
+    SocksUdpClosed,
+    OwnerDenied,
+    OwnerConflict,
+    OwnerExited,
+    OwnerLookupFailed,
     ListenerError,
     ControllerError,
     MaintenanceError,
@@ -119,7 +124,36 @@ impl TunnelHealth {
     }
 
     pub fn remote_error(&self, e: &io::Error) {
-        if e.kind() == io::ErrorKind::ConnectionRefused {
+        #[cfg(windows)]
+        {
+            use crate::process_win::{lookup_failure, OwnerChange};
+            if let Some((_, code)) = lookup_failure(e) {
+                let event = match e.kind() {
+                    io::ErrorKind::PermissionDenied => Incident::OwnerDenied,
+                    io::ErrorKind::NotFound => Incident::OwnerExited,
+                    _ => Incident::OwnerLookupFailed,
+                };
+                self.note(event, Some(code), 0);
+                return;
+            }
+            if let Some(change) = e
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<OwnerChange>())
+            {
+                let event = match change {
+                    OwnerChange::Ambiguous => Incident::OwnerConflict,
+                    OwnerChange::Reused | OwnerChange::Missing => Incident::OwnerExited,
+                };
+                self.note(event, None, 0);
+                return;
+            }
+        }
+        if let Some(control) = e
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<crate::socks5::ControlFailure>())
+        {
+            self.note(Incident::SocksUdpClosed, control.0.raw_os_error(), 0);
+        } else if e.kind() == io::ErrorKind::ConnectionRefused {
             self.note(Incident::RemoteRefused, e.raw_os_error(), 0);
         }
     }
@@ -153,6 +187,11 @@ impl TunnelHealth {
         if matches!(
             code,
             RemoteRefused
+                | SocksUdpClosed
+                | OwnerDenied
+                | OwnerConflict
+                | OwnerExited
+                | OwnerLookupFailed
                 | ListenerError
                 | FlowPanic
                 | FlowCancelled
