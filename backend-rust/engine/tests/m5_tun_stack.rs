@@ -204,17 +204,22 @@ async fn tun_flushes_first_binary_request_before_waiting_for_more_data() {
     .unwrap();
 }
 impl ProcessResolver for Owner {
-    fn resolve(&self, src: SocketAddr, _: SocketAddr, udp: bool) -> Option<String> {
+    fn try_resolve(
+        &self,
+        src: SocketAddr,
+        _: SocketAddr,
+        udp: bool,
+    ) -> std::io::Result<Option<String>> {
         assert!(!udp);
         assert_eq!(src.ip().to_string(), "10.0.0.2");
-        Some(
+        Ok(Some(
             match src.port() {
                 41000 => "allowed.app",
                 41001 => "blocked.app",
                 _ => panic!("unexpected source port"),
             }
             .into(),
-        )
+        ))
     }
 }
 #[tokio::test]

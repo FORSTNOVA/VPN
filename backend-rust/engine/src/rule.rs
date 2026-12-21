@@ -5,7 +5,10 @@ pub enum Rule {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
-    IpCidr { addr: IpAddr, prefix: u8 },
+    IpCidr {
+        addr: IpAddr,
+        prefix: u8,
+    },
     ProcessName(String),
     #[cfg(windows)]
     ProcessPath(String),
@@ -31,6 +34,9 @@ pub struct RuleContext<'a> {
 #[derive(Clone)]
 pub struct RuleSet {
     rules: Vec<(Rule, RuleAction)>,
+    uses_process: bool,
+    #[cfg(windows)]
+    path_names: std::collections::HashSet<String>,
     pub(crate) china: std::sync::Arc<crate::domestic::Ranges>,
 }
 
@@ -125,30 +131,46 @@ impl RuleSet {
                 },
             ));
         }
+        // Decide which owner information is needed once per profile. Rule order
+        // and full path comparison still belong to match_rule.
+        let uses_process = rules.iter().any(|(rule, _)| match rule {
+            Rule::ProcessName(_) => true,
+            #[cfg(windows)]
+            Rule::ProcessPath(_) => true,
+            _ => false,
+        });
+        #[cfg(windows)]
+        let path_names = rules
+            .iter()
+            .filter_map(|(rule, _)| match rule {
+                Rule::ProcessPath(path) => {
+                    Some(path.rsplit('\\').next().unwrap().to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Self {
             rules,
+            uses_process,
+            #[cfg(windows)]
+            path_names,
             china: std::sync::Arc::new(china),
         })
     }
 
     #[cfg(windows)]
-    pub(crate) fn needs_process_path(&self) -> bool {
-        self.rules.iter().any(|(r, _)| matches!(r, Rule::ProcessPath(_)))
+    pub(crate) fn needs_process_path(&self, name: &str) -> bool {
+        !self.path_names.is_empty() && self.path_names.contains(&name.to_ascii_lowercase())
     }
 
     pub fn needs_country_lookup(&self) -> bool {
-        self.rules.iter().any(|(rule, _)| matches!(rule, Rule::CountryNoResolve(_)))
+        self.rules
+            .iter()
+            .any(|(rule, _)| matches!(rule, Rule::CountryNoResolve(_)))
     }
 
     pub(crate) fn needs_process_name(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|(rule, _)| match rule {
-                Rule::ProcessName(_) => true,
-                #[cfg(windows)]
-                Rule::ProcessPath(_) => true,
-                _ => false,
-            })
+        self.uses_process
     }
 
     pub(crate) fn resolve_actions(
@@ -203,7 +225,11 @@ impl RuleSet {
 
 fn process_matches(actual: &str, expected: &str) -> bool {
     if cfg!(windows) {
-        let a = actual.rsplit(['/', '\\']).next().unwrap().to_ascii_lowercase();
+        let a = actual
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
         let b = expected.to_ascii_lowercase();
         a.strip_suffix(".exe").unwrap_or(&a) == b.strip_suffix(".exe").unwrap_or(&b)
     } else {

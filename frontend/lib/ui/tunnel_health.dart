@@ -10,6 +10,11 @@ String _incidentLabel(String code) => switch (code) {
       'flow_panic' => '已隔离异常连接',
       'flow_cancelled' => '已清理取消的连接',
       'remote_refused' => '远端拒绝连接',
+      'socks_udp_closed' => 'SOCKS5 控制连接已关闭，已释放对应 UDP 会话',
+      'owner_denied' => 'Windows 拒绝访问应用信息，无法判断连接归属',
+      'owner_conflict' => '多个进程匹配同一套接字，已停止该连接',
+      'owner_exited' => '查询期间进程已退出或变化，已停止该连接',
+      'owner_lookup_failed' => 'Windows 查询连接归属失败',
       'listener_error' => '代理监听异常，正在重试',
       'controller_error' => '本地控制请求未完成',
       'maintenance_error' => '后台检查失败，本地服务继续运行',
@@ -88,7 +93,13 @@ class TunnelHealthCard extends StatelessWidget {
                               'exhausted' ||
                               'tunnel_panic' ||
                               'tunnel_io' =>
-                                Tokens.bad,
+                                Tokens.errorInk,
+                              'owner_denied' ||
+                              'owner_conflict' ||
+                              'owner_exited' ||
+                              'owner_lookup_failed' ||
+                              'socks_udp_closed' =>
+                                Tokens.warn,
                               'recovered' || 'tunnel_started' => Tokens.ok,
                               _ => null,
                             },

@@ -54,8 +54,9 @@ class PlatformCheckButton extends StatelessWidget {
                     FutureBuilder<List<String>>(
                         future: result,
                         builder: (_, snapshot) {
-                          if (snapshot.hasError)
+                          if (snapshot.hasError) {
                             return SelectableText('检测失败：${snapshot.error}');
+                          }
                           if (!snapshot.hasData) return const Text('正在检测平台…');
                           return Column(
                             crossAxisAlignment: CrossAxisAlignment.start,

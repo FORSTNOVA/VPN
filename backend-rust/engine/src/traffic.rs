@@ -59,6 +59,9 @@ impl Traffic {
         serde_json::json!({"session":self.session.get_or_init(uuid::Uuid::new_v4).to_string(),
             "tun":self.tun_test.snapshot(),"proxy":self.proxy_test.snapshot(),"direct":self.direct_test.snapshot()})
     }
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Relaxed)
+    }
     pub fn enable(&self) {
         self.enabled.store(true, Relaxed);
     }
@@ -98,24 +101,24 @@ impl Meter {
     pub fn open(
         router: &Router,
         src: SocketAddr,
-        dst: SocketAddr,
+        app: Option<String>,
         udp: bool,
         target: TargetAddr,
         action: &RuleAction,
-    ) -> io::Result<Self> {
-        Self::open_source(router, src, dst, udp, target, action, false)
+    ) -> Self {
+        Self::open_source(router, src, app, udp, target, action, false)
     }
     pub(crate) fn open_source(
         router: &Router,
         src: SocketAddr,
-        dst: SocketAddr,
+        app: Option<String>,
         udp: bool,
         target: TargetAddr,
         action: &RuleAction,
         mixed: bool,
-    ) -> io::Result<Self> {
-        if !router.traffic.enabled.load(Relaxed) {
-            return Ok(Self(None, None));
+    ) -> Self {
+        if !router.traffic.enabled() {
+            return Self(None, None);
         }
         let counter = match &target {
             TargetAddr::Domain(h, 443)
@@ -131,10 +134,6 @@ impl Meter {
                 })
             }
             _ => None,
-        };
-        let app = match &router.process_resolver {
-            Some(resolver) => resolver.try_resolve(src, dst, udp)?,
-            None => None,
         };
         let id = router.traffic.next.fetch_add(1, Relaxed);
         let flow = Arc::new(FlowCounters {
@@ -159,7 +158,7 @@ impl Meter {
             .lock()
             .unwrap()
             .insert(id, flow.clone());
-        Ok(Self(Some(flow), counter))
+        Self(Some(flow), counter)
     }
     pub fn up(&self, n: usize) {
         if let Some(c) = &self.1 {

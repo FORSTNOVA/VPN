@@ -195,7 +195,9 @@ class PathSpeedButton extends StatelessWidget {
       {super.key,
       required this.book,
       required this.hops,
+      this.icon,
       this.backups = const {}});
+  final Widget? icon;
   final SpeedBook book;
   final List<String> hops;
   final PathBackups backups;
@@ -207,11 +209,12 @@ class PathSpeedButton extends StatelessWidget {
           final path = book.key(hops, backups);
           return Tooltip(
               message: book.detail(path),
-              child: TextButton(
+              child: TextButton.icon(
+                icon: icon,
                 onPressed: hops.isEmpty || book._pending.contains(path)
                     ? null
                     : () => book.run(hops, backups),
-                child: Text(book.label(path) ?? '测带宽'),
+                label: Text(book.label(path) ?? '测带宽'),
               ));
         },
       );
@@ -219,7 +222,12 @@ class PathSpeedButton extends StatelessWidget {
 
 class PathProbeButton extends StatelessWidget {
   const PathProbeButton(
-      {super.key, required this.book, required this.hops, required this.title});
+      {super.key,
+      required this.book,
+      required this.hops,
+      required this.title,
+      this.icon});
+  final Widget? icon;
   final ProbeBook book;
   final List<String> hops;
   final String title;
@@ -230,9 +238,10 @@ class PathProbeButton extends StatelessWidget {
         final result = book.label(hops);
         return Tooltip(
             message: book.detail(hops),
-            child: TextButton(
+            child: TextButton.icon(
+              icon: icon,
               onPressed: book.busy(hops) ? null : () => book.run(hops),
-              child: Text(
+              label: Text(
                   '$title${book.busy(hops) ? ' · 测试中' : result != null ? ' · $result' : ''}'),
             ));
       });

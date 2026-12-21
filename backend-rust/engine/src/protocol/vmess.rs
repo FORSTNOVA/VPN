@@ -1,8 +1,8 @@
 use crate::dialer::{
     BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, TargetAddr, UdpPacketSocket,
 };
-use crate::protocol::vless::VlessNetwork;
-use crate::transport::tls::{connect_tls, TlsConfig};
+use crate::protocol::vless::{ProxyTransport, VlessNetwork, VlessSecurity};
+use crate::transport::tls::TlsConfig;
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use marmo_proto::{vless::Uuid, vmess::*};
@@ -29,8 +29,9 @@ pub struct Config {
 }
 #[derive(Clone)]
 pub struct Dialer {
-    cfg: Config,
-    underlay: Arc<dyn OutboundDialer>,
+    uuid: Uuid,
+    security: Security,
+    transport: Arc<ProxyTransport>,
 }
 
 struct ReadCodec {
@@ -78,23 +79,27 @@ type Writer = FramedWrite<WriteHalf<BoxedStream>, WriteCodec>;
 
 impl Dialer {
     pub fn new(cfg: Config, underlay: Arc<dyn OutboundDialer>) -> Self {
-        Self { cfg, underlay }
+        let layer = cfg.tls.map_or(VlessSecurity::None, VlessSecurity::Tls);
+        Self {
+            uuid: cfg.uuid,
+            security: cfg.security,
+            transport: Arc::new(ProxyTransport::new(
+                cfg.server,
+                underlay,
+                layer,
+                cfg.network,
+            )),
+        }
     }
     async fn open(&self, target: &TargetAddr, command: u8) -> io::Result<(Reader, Writer)> {
-        let cfg = &self.cfg;
-        let host = cfg.server.host();
-        let mut stream = self.underlay.dial_tcp(&cfg.server).await?;
-        if let Some(tls) = &cfg.tls {
-            stream = connect_tls(stream, &host, tls).await?;
-        }
-        let mut stream = cfg.network.wrap(stream, &host).await?;
+        let mut stream = self.transport.open(&[], None).await?;
         let target = match target {
             TargetAddr::Ip(a) => marmo_net::Endpoint::from_ip(a.ip(), a.port()),
             TargetAddr::Domain(name, port) => {
                 marmo_net::Endpoint::from_domain(name, *port).map_err(io::Error::other)?
             }
         };
-        let key = CmdKey::derive(&cfg.uuid);
+        let key = CmdKey::derive(&self.uuid);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -110,7 +115,7 @@ impl Dialer {
         let spec = RequestSpec {
             target: &target,
             command,
-            security: cfg.security,
+            security: self.security,
             timestamp,
             padding: &padding[1..1 + usize::from(padding[0] & 15)],
             secrets: &secrets,

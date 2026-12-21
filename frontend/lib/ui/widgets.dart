@@ -30,134 +30,49 @@ class _PageBody extends StatelessWidget {
   }
 }
 
-/// Tactical Rhodes Island Operations Panel.
-/// Sharp chamfered geometry (45° cut corners) with technical borders,
-/// optional top-right corner notch and left operational accent bar.
+/// Matte panels use a single edge for emphasis, leaving the contents uncluttered.
 class _Panel extends StatelessWidget {
   const _Panel({
     required this.child,
     this.padding = const EdgeInsets.all(18),
     this.highlighted = false,
-    this.showCorner = false,
-    this.accentColor,
+    this.accentColor = Tokens.yellow,
   });
 
   final Widget child;
   final EdgeInsets padding;
   final bool highlighted;
-  final bool showCorner;
-  final Color? accentColor;
+  final Color accentColor;
 
   @override
-  Widget build(BuildContext context) {
-    final activeColor =
-        accentColor ?? (highlighted ? Tokens.yellow : Tokens.cyan);
-    const cutShape = BeveledRectangleBorder(
-      borderRadius: BorderRadius.all(Radius.circular(Tokens.akCutMd)),
-    );
-
-    return ClipPath(
-      clipper: const ShapeBorderClipper(shape: cutShape),
-      child: CustomPaint(
-        foregroundPainter: (highlighted || showCorner)
-            ? _AkPanelAccentPainter(
-                color: activeColor,
-                drawCorner: highlighted || showCorner,
-                drawBar: highlighted,
-                cornerSize: Tokens.akCutMd + 3,
-                barWidth: Tokens.barWidth,
-              )
-            : null,
-        child: Container(
-          padding: padding,
-          decoration: ShapeDecoration(
-            color: Tokens.surface,
-            shape: BeveledRectangleBorder(
-              borderRadius:
-                  const BorderRadius.all(Radius.circular(Tokens.akCutMd)),
-              side: BorderSide(
-                color: highlighted
-                    ? activeColor.withValues(alpha: 0.65)
-                    : Tokens.hairline,
-                width: 1.0,
-              ),
+  Widget build(BuildContext context) => Material(
+        color: Tokens.surface,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+              border: Border(
+            top: BorderSide(
+              width: highlighted ? 2 : 1,
+              color: highlighted ? accentColor : Tokens.hairlineBright,
             ),
-            shadows: highlighted
-                ? [
-                    BoxShadow(
-                      color: activeColor.withValues(alpha: 0.12),
-                      blurRadius: 14,
-                      offset: const Offset(0, 2),
-                    ),
-                  ]
-                : null,
-          ),
-          child: Material(type: MaterialType.transparency, child: child),
+          )),
+          child: Padding(padding: padding, child: child),
         ),
-      ),
-    );
-  }
+      );
 }
 
-/// Panel accents painter: draws the top-right corner indicator
-/// and/or the left-side active accent bar.
-class _AkPanelAccentPainter extends CustomPainter {
-  const _AkPanelAccentPainter({
-    required this.color,
-    required this.drawCorner,
-    required this.drawBar,
-    this.cornerSize = 10.0,
-    this.barWidth = 3.5,
-  });
-
-  final Color color;
-  final bool drawCorner;
-  final bool drawBar;
-  final double cornerSize;
-  final double barWidth;
-
-  @override
-  void paint(Canvas canvas, Size canvasSize) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
-
-    if (drawBar) {
-      canvas.drawRect(Rect.fromLTWH(0, 0, barWidth, canvasSize.height), paint);
-    }
-
-    if (drawCorner) {
-      final path = Path()
-        ..moveTo(canvasSize.width - cornerSize, 0)
-        ..lineTo(canvasSize.width, 0)
-        ..lineTo(canvasSize.width, cornerSize)
-        ..close();
-      canvas.drawPath(path, paint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _AkPanelAccentPainter oldDelegate) =>
-      oldDelegate.color != color ||
-      oldDelegate.drawCorner != drawCorner ||
-      oldDelegate.drawBar != drawBar ||
-      oldDelegate.cornerSize != cornerSize ||
-      oldDelegate.barWidth != barWidth;
-}
-
-/// Tactical section header with 3.5px accent bar, Chinese primary title,
-/// short English secondary code, and optional trailing controls.
+/// Bilingual title and optional actions. Let actions flow onto their own row on phones.
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({
     required this.title,
     this.subtitle,
     this.trailing,
-  }) : accentColor = null;
+    this.icon,
+  });
 
   final String title;
   final String? subtitle;
   final Widget? trailing;
-  final Color? accentColor;
+  final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
@@ -183,11 +98,12 @@ class _SectionHeader extends StatelessWidget {
         runSpacing: 4,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
+          if (icon case final glyph?) Icon(glyph, color: Tokens.cyan, size: 18),
           Text(title, style: Tokens.section),
           if (subtitle != null && subtitle!.isNotEmpty)
             Text(subtitle!,
                 style: Tokens.akBilingualEn.copyWith(
-                  color: accentColor ?? Tokens.yellow,
+                  color: Tokens.inkMuted,
                 )),
         ],
       );
@@ -199,13 +115,11 @@ class _AkStripes extends StatelessWidget {
     this.height = 3.0,
     this.color = Tokens.warn,
     this.background = const Color(0x00000000),
-  }) : stripeWidth = 5.0;
+  });
 
   final double height;
   final Color color;
   final Color background;
-  final double stripeWidth;
-
   @override
   Widget build(BuildContext context) => SizedBox(
         height: height,
@@ -214,7 +128,7 @@ class _AkStripes extends StatelessWidget {
           painter: _StripesPainter(
             color: color,
             background: background,
-            stripeWidth: stripeWidth,
+            stripeWidth: 5,
           ),
         ),
       );
@@ -262,7 +176,7 @@ class _StripesPainter extends CustomPainter {
       oldDelegate.stripeWidth != stripeWidth;
 }
 
-/// Tactical list row with diamond indicator, left accent bar, and clean hover.
+/// The route marker stays visible when a row is selected or hovered.
 class _AkHoverRow extends StatefulWidget {
   const _AkHoverRow({
     required this.child,
@@ -270,17 +184,12 @@ class _AkHoverRow extends StatefulWidget {
     this.selected = false,
     this.accentColor = Tokens.yellow,
     this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-  })  : watermark = null,
-        previewTag = null,
-        showDivider = true;
+  });
 
   final Widget child;
   final VoidCallback? onTap;
   final bool selected;
-  final String? watermark;
-  final String? previewTag;
   final Color accentColor;
-  final bool showDivider;
   final EdgeInsets padding;
 
   @override
@@ -295,8 +204,10 @@ class _AkHoverRowState extends State<_AkHoverRow> {
     final active = widget.selected || _hovered;
     final accent = widget.accentColor;
 
-    Widget content = AnimatedContainer(
-      duration: const Duration(milliseconds: 160),
+    final content = AnimatedContainer(
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
       curve: Curves.easeOutCubic,
       decoration: BoxDecoration(
         color: widget.selected
@@ -311,48 +222,15 @@ class _AkHoverRowState extends State<_AkHoverRow> {
                     : Colors.transparent),
             width: Tokens.barWidth,
           ),
-          bottom: widget.showDivider
-              ? BorderSide(
-                  color: active
-                      ? accent.withValues(alpha: 0.25)
-                      : Tokens.hairline.withValues(alpha: 0.4),
-                  width: 0.8,
-                )
-              : BorderSide.none,
+          bottom: BorderSide(
+            color: active ? accent.withValues(alpha: 0.25) : Tokens.hairline,
+            width: 0.8,
+          ),
         ),
       ),
       child: Padding(
         padding: widget.padding,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            // Glowing Rhodes Island diamond (◇)
-            AnimatedOpacity(
-              duration: const Duration(milliseconds: 150),
-              opacity: active ? 1.0 : 0.0,
-              child: Container(
-                margin: const EdgeInsets.only(right: 8),
-                child: Transform.rotate(
-                  angle: 0.785398,
-                  child: Container(
-                    width: 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      boxShadow: [
-                        BoxShadow(
-                          color: accent.withValues(alpha: 0.8),
-                          blurRadius: 5,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Expanded(child: widget.child),
-          ],
-        ),
+        child: widget.child,
       ),
     );
 
@@ -416,7 +294,9 @@ class _AkHoverIconButtonState extends State<_AkHoverIconButton> {
           constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
           child: Center(
             child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 160),
               padding: widget.padding,
               decoration: BoxDecoration(
                 color: _hovered && enabled
@@ -465,14 +345,7 @@ class _Badge extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-        decoration: ShapeDecoration(
-          color: tint ?? Tokens.idleTint,
-          shape: BeveledRectangleBorder(
-            borderRadius:
-                const BorderRadius.all(Radius.circular(Tokens.akCutSm)),
-            side: BorderSide(color: color.withValues(alpha: 0.4), width: 0.9),
-          ),
-        ),
+        decoration: BoxDecoration(color: tint ?? Tokens.idleTint),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -503,7 +376,7 @@ class _Badge extends StatelessWidget {
       );
 }
 
-/// Status indicator dot with glow.
+/// Signal colour accompanies a textual status.
 class _StatusDot extends StatelessWidget {
   const _StatusDot({required this.color, this.size = 8});
 
@@ -517,9 +390,6 @@ class _StatusDot extends StatelessWidget {
         decoration: BoxDecoration(
           color: color,
           shape: BoxShape.circle,
-          boxShadow: [
-            BoxShadow(color: color.withValues(alpha: 0.6), blurRadius: 5),
-          ],
         ),
       );
 }
@@ -544,7 +414,7 @@ class _Notice extends StatelessWidget {
           Icons.warning_amber_rounded
         ),
       _NoticeKind.bad => (
-          Tokens.bad,
+          Tokens.errorInk,
           Tokens.badTint,
           Icons.error_outline_rounded
         ),
@@ -681,26 +551,35 @@ class _EmptyState extends StatelessWidget {
 
 /// A readout line: label in muted type, value in tabular figures.
 class _Stats extends StatelessWidget {
-  const _Stats({required this.items, this.actions = const {}});
+  const _Stats(
+      {required this.items,
+      this.actions = const {},
+      this.columnWidth,
+      this.spacing = 24});
+
+  final double? columnWidth;
+  final double spacing;
 
   final List<(String, String)> items;
   final Map<String, VoidCallback?> actions;
 
   @override
   Widget build(BuildContext context) => Wrap(
-        spacing: 24,
+        spacing: spacing,
         runSpacing: 12,
         children: [
           for (final (label, value) in items)
-            _item(label, value),
+            SizedBox(width: columnWidth, child: _item(label, value)),
         ],
       );
 
   Widget _item(String label, String value) {
-    final content = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    final content =
+        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(label, style: Tokens.hint),
       const SizedBox(height: 3),
-      Text(value, style: Tokens.number),
+      Text(value,
+          style: columnWidth == null ? Tokens.number : Tokens.numberStrong),
     ]);
     final action = actions[label];
     return action == null ? content : InkWell(onTap: action, child: content);
@@ -753,242 +632,6 @@ double dialogWidth(BuildContext context, double designed) =>
     MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint
         ? double.maxFinite
         : designed;
-
-/// Redesigned Route Matrix Card:
-/// Real path: 本机 ──◇── 节点 ──◇── 出口地区与 IP.
-class _PathSurface extends StatelessWidget {
-  const _PathSurface({
-    required this.stateLabel,
-    required this.nodeLabel,
-    required this.regionLabel,
-    required this.connected,
-    required this.stats,
-    this.onTapNode,
-    this.onTapRegion,
-  });
-
-  final String stateLabel;
-  final String nodeLabel;
-  final String regionLabel;
-  final bool connected;
-  final List<(String, String)> stats;
-  final VoidCallback? onTapNode;
-  final VoidCallback? onTapRegion;
-
-  @override
-  Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
-    return _Panel(
-      highlighted: connected,
-      showCorner: true,
-      accentColor: connected ? Tokens.ok : Tokens.yellow,
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          _StatusDot(color: connected ? Tokens.ok : Tokens.inkFaint, size: 8),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              stateLabel,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
-              ),
-            ),
-          ),
-          Text('// ROUTING_MATRIX',
-              style: Tokens.akBilingualEn.copyWith(fontSize: 9.5)),
-        ]),
-        const SizedBox(height: 14),
-        if (narrow)
-          // Mobile stack layout
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              _buildOriginBadge(),
-              const SizedBox(width: 8),
-              const Icon(Icons.arrow_right_alt_rounded,
-                  size: 16, color: Tokens.inkFaint),
-              const SizedBox(width: 8),
-              Expanded(child: _buildNodeCard(connected)),
-            ]),
-            const SizedBox(height: 8),
-            Row(children: [
-              const SizedBox(width: 48),
-              const Icon(Icons.subdirectory_arrow_right_rounded,
-                  size: 16, color: Tokens.inkFaint),
-              const SizedBox(width: 8),
-              _buildExitBadge(connected),
-            ]),
-          ])
-        else
-          // Desktop wide layout
-          Row(children: [
-            _buildOriginBadge(),
-            const SizedBox(width: 8),
-            _Connector(active: connected),
-            const SizedBox(width: 8),
-            Flexible(child: _buildNodeCard(connected)),
-            const SizedBox(width: 8),
-            _Connector(active: connected),
-            const SizedBox(width: 8),
-            _buildExitBadge(connected),
-          ]),
-        const SizedBox(height: 14),
-        const Divider(),
-        const SizedBox(height: 12),
-        _Stats(items: stats, actions: {'锁定地区': onTapRegion}),
-      ]),
-    );
-  }
-
-  Widget _buildOriginBadge() => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: const ShapeDecoration(
-          color: Tokens.surfaceElevated,
-          shape: BeveledRectangleBorder(
-            borderRadius: BorderRadius.all(Radius.circular(Tokens.akCutSm)),
-            side: BorderSide(color: Tokens.hairlineBright, width: 0.9),
-          ),
-        ),
-        child: const Text('本机',
-            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-      );
-
-  Widget _buildNodeCard(bool isConnected) => InkWell(
-        onTap: onTapNode,
-        borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: ShapeDecoration(
-            color: isConnected ? Tokens.cyanTint : Tokens.surfaceElevated,
-            shape: BeveledRectangleBorder(
-              borderRadius:
-                  const BorderRadius.all(Radius.circular(Tokens.akCutSm)),
-              side: BorderSide(
-                color: isConnected
-                    ? Tokens.cyan.withValues(alpha: 0.65)
-                    : Tokens.hairlineBright,
-                width: 0.9,
-              ),
-            ),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Flexible(
-                child: Text(
-                  nodeLabel,
-                  softWrap: true,
-                  style: TextStyle(
-                    fontFamily: 'JetBrains Mono',
-                    fontFamilyFallback: Tokens.fontMonoFallback,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: isConnected ? Tokens.cyan : Tokens.ink,
-                  ),
-                ),
-              ),
-              if (onTapNode != null) ...[
-                const SizedBox(width: 6),
-                const Icon(Icons.swap_horiz_rounded,
-                    size: 14, color: Tokens.inkMuted),
-              ],
-            ],
-          ),
-        ),
-      );
-
-  Widget _buildExitBadge(bool isConnected) => InkWell(
-        onTap: onTapRegion,
-        child: _Badge(
-          label: regionLabel,
-          color: isConnected ? Tokens.cyan : Tokens.inkMuted,
-          tint: isConnected ? Tokens.cyanTint : Tokens.idleTint,
-          showDot: true,
-        ),
-      );
-}
-
-class _Connector extends StatelessWidget {
-  const _Connector({required this.active});
-
-  final bool active;
-
-  @override
-  Widget build(BuildContext context) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 14,
-            height: 1.5,
-            color:
-                active ? Tokens.cyan.withValues(alpha: 0.6) : Tokens.hairline,
-          ),
-          Transform.rotate(
-            angle: 0.785398,
-            child: Container(
-              width: 5.5,
-              height: 5.5,
-              color: active ? Tokens.cyan : Tokens.inkFaint,
-            ),
-          ),
-          Container(
-            width: 14,
-            height: 1.5,
-            color:
-                active ? Tokens.cyan.withValues(alpha: 0.6) : Tokens.hairline,
-          ),
-        ],
-      );
-}
-
-/// Hero Decisive Tactical Connect Control for the Overview Page.
-class _PowerSwitchHero extends StatelessWidget {
-  const _PowerSwitchHero({
-    required this.connected,
-    required this.busy,
-    required this.port,
-    required this.probe,
-    required this.onToggle,
-    required this.statusDetail,
-  });
-
-  final bool connected;
-  final bool busy;
-  final int? port;
-  final Widget probe;
-  final VoidCallback onToggle;
-  final String statusDetail;
-
-  @override
-  Widget build(BuildContext context) => _Panel(
-        showCorner: true,
-        accentColor: Tokens.yellow,
-        padding: const EdgeInsets.all(24),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('01 / NETWORK CONTROL',
-              style: Tokens.akBilingualEn.copyWith(color: Tokens.yellow)),
-          const SizedBox(height: 16),
-          Text(busy ? '正在处理' : (connected ? '连接管理' : '建立连接'),
-              style: const TextStyle(
-                  fontSize: 30, fontWeight: FontWeight.w800, letterSpacing: 2)),
-          const SizedBox(height: 10),
-          Text(statusDetail, style: Tokens.small),
-          const SizedBox(height: 24),
-          Wrap(spacing: 10, runSpacing: 10, children: [
-            FilledButton.icon(
-              onPressed: busy || port == null ? null : onToggle,
-              icon: Icon(
-                  connected ? Icons.stop_rounded : Icons.arrow_forward_rounded),
-              label: Text(busy ? '正在处理…' : (connected ? '断开代理连接' : '启动代理连接')),
-            ),
-            probe,
-          ]),
-        ]),
-      );
-}
 
 /// Tactical Mode Selection Chip.
 class _ModeChip extends StatelessWidget {

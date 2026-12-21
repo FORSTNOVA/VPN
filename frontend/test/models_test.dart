@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -509,9 +508,9 @@ void main() {
     });
 
     test('the tray tooltip names the node in use', () {
-      expect(trayTooltip(connected: false, node: ''), 'SmartVPN · 未连接');
-      expect(trayTooltip(connected: true, node: ''), 'SmartVPN · 已连接');
-      expect(trayTooltip(connected: true, node: '日本V3 B'),
+      expect(trayTooltip(status: '未连接', node: ''), 'SmartVPN · 未连接');
+      expect(trayTooltip(status: '已连接', node: ''), 'SmartVPN · 已连接');
+      expect(trayTooltip(status: '已连接', node: '日本V3 B'),
           'SmartVPN · 已连接 · 日本V3 B');
     });
   });
@@ -1174,15 +1173,13 @@ void main() {
       // The connection page owns the power control and the route readout.
       expect(find.text('快捷控制与分流'), findsOneWidget);
       expect(find.text('高级与系统设置'), findsOneWidget);
-      if (Platform.isWindows) {
-        expect(find.text('系统代理'), findsWidgets);
-        expect(find.text('TUN 全设备'), findsOneWidget);
-      }
+      expect(find.text('系统代理'), findsWidgets);
+      expect(find.text('TUN 全设备'), findsOneWidget);
       expect(find.text('本机'), findsOneWidget);
       expect(find.widgetWithText(FilledButton, '启动代理连接'), findsOneWidget);
       // The connection page does not show the TUN panel in system-proxy mode.
       expect(find.text('wintun.dll'), findsNothing);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('every sub-page renders its own controls', (tester) async {
       await pumpApp(tester);
@@ -1257,7 +1254,7 @@ void main() {
       expect(find.text('获取节点'), findsOneWidget);
       // With no local service there is no saved list to draw.
       expect(find.text('已保存的订阅'), findsNothing);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('adding a node asks for a link and reports a refusal',
         (tester) async {
@@ -1278,7 +1275,7 @@ void main() {
       await tester.tap(find.text('解析'));
       await tester.pumpAndSettle();
       expect(find.textContaining('本地服务尚未启动'), findsOneWidget);
-    });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
     testWidgets('the close button asks before hiding or quitting',
         (tester) async {
       await pumpApp(tester);

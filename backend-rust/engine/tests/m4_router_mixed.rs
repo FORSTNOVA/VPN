@@ -181,14 +181,19 @@ async fn mixed_http_connect_and_plain_http_through_chain() {
 
 struct Resolver {
     calls: AtomicUsize,
-    dst: SocketAddr,
+    dst: std::sync::OnceLock<SocketAddr>,
 }
 impl ProcessResolver for Resolver {
-    fn resolve(&self, src: SocketAddr, dst: SocketAddr, udp: bool) -> Option<String> {
+    fn try_resolve(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        udp: bool,
+    ) -> std::io::Result<Option<String>> {
         assert!(src.ip().is_loopback());
-        assert_eq!(dst, self.dst);
+        assert_eq!(Some(&dst), self.dst.get());
         assert!(!udp);
-        (self.calls.fetch_add(1, Ordering::SeqCst) == 0).then(|| "com.android.chrome".into())
+        Ok((self.calls.fetch_add(1, Ordering::SeqCst) == 0).then(|| "com.android.chrome".into()))
     }
 }
 #[tokio::test]
@@ -221,17 +226,21 @@ async fn fake_ip_and_process_rule_routes_to_app_group() {
         ]),
     );
     router.fake_ip_pool = Some(pool);
-    router.process_resolver = Some(Arc::new(Resolver {
+    let resolver = Arc::new(Resolver {
         calls: AtomicUsize::new(0),
-        dst,
-    }));
+        dst: std::sync::OnceLock::new(),
+    });
+    router.process_resolver = Some(resolver.clone());
+    router.traffic.enable();
     let proxy = mixed(router).await;
+    resolver.dst.set(proxy).unwrap();
     for i in 0..2 {
         let mut client = TcpStream::connect(proxy).await.unwrap();
         request(&mut client, &TargetAddr::Ip(dst), 0, &[]).await;
         round_trip(&mut client).await;
         assert_eq!(group.load(Ordering::SeqCst), 1);
         assert_eq!(default.load(Ordering::SeqCst), i);
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), i + 1);
     }
 }
 #[tokio::test]

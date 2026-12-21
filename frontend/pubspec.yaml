@@ -1,7 +1,7 @@
 name: smartvpn_windows
 description: SmartVPN Windows system proxy MVP
 publish_to: none
-version: 0.5.4-dev.56+115
+version: 0.5.4-dev.57+116
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -19,7 +19,18 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: BarlowCondensed
+      fonts:
+        - asset: assets/fonts/BarlowCondensed-Bold.ttf
+          weight: 700
+    - family: TerminalIcons
+      fonts:
+        - asset: assets/fonts/TerminalIcons.ttf
   assets:
+    - assets/relay_station.jpg
+    - assets/licenses/Barlow-OFL.txt
+    - assets/licenses/Tabler-MIT.txt
     - assets/cfnext-pages-3.1.8.js.gz
     - assets/amiya_chibi.png
     - assets/amiya_pet_atlas.png

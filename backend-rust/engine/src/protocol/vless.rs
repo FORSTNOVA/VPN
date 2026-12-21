@@ -20,7 +20,7 @@ use crate::{
     transport::{
         grpc::{connect_grpc, GrpcConfig},
         reality::{connect_reality_with_splice, RealityConfig},
-        tls::{connect_tls, connect_tls_spliceable, SpliceFlags, TlsConfig},
+        tls::{SpliceFlags, TlsClient, TlsConfig},
         ws::{connect_ws, WsConfig},
     },
 };
@@ -49,11 +49,65 @@ pub enum VlessNetwork {
     Grpc(GrpcConfig),
 }
 
-impl VlessNetwork {
-    pub(crate) async fn wrap(&self, stream: BoxedStream, host: &str) -> io::Result<BoxedStream> {
-        self.wrap_with_header(stream, host, &[]).await
+enum Security {
+    Plain,
+    Tls(TlsClient),
+    Reality(RealityConfig),
+}
+
+/// Share TLS tickets only between connections using this exact outbound.
+/// Only the protocol request and destination change between logical streams.
+pub(super) struct ProxyTransport {
+    server: TargetAddr,
+    host: String,
+    underlay: Arc<dyn OutboundDialer>,
+    security: Security,
+    network: VlessNetwork,
+}
+
+impl ProxyTransport {
+    pub(super) fn new(
+        server: TargetAddr,
+        underlay: Arc<dyn OutboundDialer>,
+        security: VlessSecurity,
+        network: VlessNetwork,
+    ) -> Self {
+        let security = match security {
+            VlessSecurity::None => Security::Plain,
+            VlessSecurity::Tls(cfg) => Security::Tls(TlsClient::new(cfg)),
+            VlessSecurity::Reality(cfg) => Security::Reality(cfg),
+        };
+        Self {
+            host: server.host(),
+            server,
+            underlay,
+            security,
+            network,
+        }
     }
 
+    async fn connect(&self, splice: Option<Arc<SpliceFlags>>) -> io::Result<BoxedStream> {
+        let raw = self.underlay.dial_tcp(&self.server).await?;
+        match &self.security {
+            Security::Plain => Ok(raw),
+            Security::Tls(tls) => tls.connect(raw, &self.host, splice).await,
+            Security::Reality(cfg) => connect_reality_with_splice(raw, cfg, splice).await,
+        }
+    }
+
+    pub(super) async fn open(
+        &self,
+        header: &[u8],
+        splice: Option<Arc<SpliceFlags>>,
+    ) -> io::Result<BoxedStream> {
+        let stream = self.connect(splice).await?;
+        self.network
+            .wrap_with_header(stream, &self.host, header)
+            .await
+    }
+}
+
+impl VlessNetwork {
     async fn wrap_with_header(&self, stream: BoxedStream, host: &str, header: &[u8]) -> io::Result<BoxedStream> {
         let mut wrapped = match self {
             VlessNetwork::WsEarlyData(ws, headers) => {
@@ -92,9 +146,11 @@ impl VlessConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct VlessDialer {
-    cfg: VlessConfig,
-    underlay: Arc<dyn OutboundDialer>,
+    uuid: [u8; 16],
+    vision: bool,
+    transport: Arc<ProxyTransport>,
 }
 
 impl VlessDialer {
@@ -103,7 +159,19 @@ impl VlessDialer {
     }
 
     pub fn with_underlay(cfg: VlessConfig, underlay: Arc<dyn OutboundDialer>) -> Self {
-        Self { cfg, underlay }
+        Self {
+            uuid: cfg.uuid,
+            vision: cfg
+                .flow
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case("xtls-rprx-vision")),
+            transport: Arc::new(ProxyTransport::new(
+                cfg.server,
+                underlay,
+                cfg.security,
+                cfg.network,
+            )),
+        }
     }
 }
 
@@ -161,44 +229,25 @@ pub async fn open_transport<S: AsyncWrite + Unpin>(
 
 impl VlessDialer {
     async fn open_cmd(
-        cfg: &VlessConfig,
-        underlay: &Arc<dyn OutboundDialer>,
+        &self,
         cmd: u8,
         target: &TargetAddr,
         allow_vision: bool,
     ) -> io::Result<BoxedStream> {
-        let raw = underlay.dial_tcp(&cfg.server).await?;
-        let host = cfg.server.host();
-        let is_vision = allow_vision
-            && cfg
-                .flow
-                .as_deref()
-                .is_some_and(|f| f.eq_ignore_ascii_case("xtls-rprx-vision"));
-
-        let mut splice = None;
-        let sec_stream = match &cfg.security {
-            VlessSecurity::None => raw,
-            VlessSecurity::Tls(tls) if is_vision => {
-                let flags = Arc::new(SpliceFlags::default());
-                let stream = connect_tls_spliceable(raw, &host, tls, flags.clone()).await?;
-                splice = Some(flags);
-                stream
-            }
-            VlessSecurity::Tls(tls) => connect_tls(raw, &host, tls).await?,
-            VlessSecurity::Reality(reality) => {
-                splice = is_vision.then(|| Arc::new(SpliceFlags::default()));
-                connect_reality_with_splice(raw, reality, splice.clone()).await?
-            }
-        };
-
-        let hdr = request_header(&cfg.uuid, cmd, target, is_vision)?;
-
-        let transport = cfg.network.wrap_with_header(sec_stream, &host, &hdr).await?;
+        let is_vision = allow_vision && self.vision;
+        // Direct handoff is only valid for a dedicated TLS stream. An HTTP/2
+        // connection can carry many independent requests at the same time.
+        let splice = (is_vision
+            && matches!(self.transport.network, VlessNetwork::Tcp)
+            && !matches!(self.transport.security, Security::Plain))
+        .then(|| Arc::new(SpliceFlags::default()));
+        let hdr = request_header(&self.uuid, cmd, target, is_vision)?;
+        let transport = self.transport.open(&hdr, splice.clone()).await?;
 
         let vless_stream = VlessStream::new(transport);
         if is_vision {
             Ok(
-                Box::new(VisionStream::new(Box::new(vless_stream), cfg.uuid, splice))
+                Box::new(VisionStream::new(Box::new(vless_stream), self.uuid, splice))
                     as BoxedStream,
             )
         } else {
@@ -209,20 +258,21 @@ impl VlessDialer {
 
 impl OutboundDialer for VlessDialer {
     fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
-        Box::pin(crate::hop_trace::verify_relay(self, match self.cfg.security {
-            VlessSecurity::Reality(_) => Some("REALITY 握手"),
-            VlessSecurity::Tls(_) => Some("VLESS TLS 握手"),
-            VlessSecurity::None => None,
-        }))
+        Box::pin(crate::hop_trace::verify_relay(
+            self,
+            match self.transport.security {
+                Security::Reality(_) => Some("REALITY 握手"),
+                Security::Tls(_) => Some("VLESS TLS 握手"),
+                Security::Plain => None,
+            },
+        ))
     }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(
-            async move { Self::open_cmd(&self.cfg, &self.underlay, CMD_TCP, target, true).await },
-        )
+        Box::pin(self.open_cmd(CMD_TCP, target, true))
     }
 }
 
@@ -230,8 +280,7 @@ impl OutboundUdpDialer for VlessDialer {
     fn dial_udp(&self) -> BoxFuture<'_, io::Result<Box<dyn UdpPacketSocket>>> {
         Box::pin(async move {
             Ok(Box::new(VlessUdpSocket {
-                cfg: self.cfg.clone(),
-                underlay: self.underlay.clone(),
+                dialer: self.clone(),
                 state: tokio::sync::Mutex::new(None),
                 reader: tokio::sync::Mutex::new(None),
                 writer: tokio::sync::Mutex::new(None),
@@ -242,8 +291,7 @@ impl OutboundUdpDialer for VlessDialer {
 }
 
 struct VlessUdpSocket {
-    cfg: VlessConfig,
-    underlay: Arc<dyn OutboundDialer>,
+    dialer: VlessDialer,
     state: tokio::sync::Mutex<Option<TargetAddr>>,
     reader: tokio::sync::Mutex<Option<ReadHalf<BoxedStream>>>,
     writer: tokio::sync::Mutex<Option<WriteHalf<BoxedStream>>>,
@@ -259,9 +307,7 @@ impl UdpPacketSocket for VlessUdpSocket {
         Box::pin(async move {
             let mut w_guard = self.writer.lock().await;
             if w_guard.is_none() {
-                let stream =
-                    VlessDialer::open_cmd(&self.cfg, &self.underlay, CMD_UDP, target, false)
-                        .await?;
+                let stream = self.dialer.open_cmd(CMD_UDP, target, false).await?;
                 let (r, w) = tokio::io::split(stream);
                 *self.state.lock().await = Some(target.clone());
                 *self.reader.lock().await = Some(r);
@@ -856,8 +902,9 @@ mod tests {
             ..Default::default()
         };
         let (client, peer) = tokio::io::duplex(128);
+        let tls_client = TlsClient::new(cfg);
         let (tls, peer) = tokio::join!(
-            connect_tls_spliceable(Box::new(client), "localhost", &cfg, flags.clone()),
+            tls_client.connect(Box::new(client), "localhost", Some(flags.clone())),
             acceptor.accept(peer),
         );
         let uuid = [0x42; 16];

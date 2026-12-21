@@ -81,10 +81,6 @@ impl CallbackProcessResolver {
     }
 }
 impl ProcessResolver for CallbackProcessResolver {
-    fn resolve(&self, src: SocketAddr, dst: SocketAddr, udp: bool) -> Option<String> {
-        self.try_resolve(src, dst, udp)
-            .expect("Android owner lookup failed")
-    }
     fn try_resolve(
         &self,
         src: SocketAddr,

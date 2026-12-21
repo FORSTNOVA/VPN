@@ -19,10 +19,15 @@ const _energyModes = {
 };
 
 extension _AdaptiveRouting on _HomePageState {
+  String get _routeModeLabel => switch (_routeModes[_routeMode]) {
+        final label? => label,
+        null => '未识别（$_routeMode）',
+      };
+
   Widget _adaptiveButton() => OutlinedButton.icon(
         onPressed: _busy ? null : _showAdaptive,
         icon: const Icon(Icons.alt_route, size: 16),
-        label: Text('智能选路 · ${_routeModes[_routeMode] ?? "手动"}'),
+        label: Text('智能选路 · $_routeModeLabel'),
       );
 
   Future<void> _saveAdaptive(Map<String, dynamic> next) async {

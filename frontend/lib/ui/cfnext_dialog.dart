@@ -266,7 +266,7 @@ class _CfNextDialogState extends State<CfNextDialog> {
       await login(freshPages: isPages ? url : null);
     } on HandshakeException {
       if (isPages || !url.host.endsWith('.workers.dev')) rethrow;
-      throw HttpException(
+      throw const HttpException(
           'Worker 已部署，面板地址已保存。当前网络与 workers.dev 的 TLS 握手失败，可用「添加 Pages 入口」连接。');
     }
   }
@@ -376,8 +376,9 @@ class _CfNextDialogState extends State<CfNextDialog> {
             .where((url) => Uri.parse(url).host == host.toLowerCase())
             .firstOrNull;
         if (saved != null) address.text = saved;
-        if (mounted)
+        if (mounted) {
           setState(() => status = '待上报 ${rows.length} 个入口，请连接 $host 的面板');
+        }
       }
       return;
     }

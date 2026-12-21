@@ -185,23 +185,32 @@ fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer
     Ok(Some(dialer))
 }
 
-/// For IP targets dst is the original IP endpoint (including Fake-IP). For a
-/// domain request on Mixed it is the local endpoint of the accepted socket.
+/// Resolve the socket the application actually opened. Mixed uses the
+/// accepted listener address, TUN uses the original destination (even Fake-IP).
 pub trait ProcessResolver: Send + Sync {
     #[cfg(windows)]
-    fn try_resolve_path(&self, src: SocketAddr, is_udp: bool) -> io::Result<Option<String>> {
-        Err(io::Error::new(io::ErrorKind::Unsupported,
-            format!("process path lookup unavailable for {src} (UDP={is_udp})")))
+    fn try_resolve_for_rules(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        is_udp: bool,
+        requires_path: &dyn Fn(&str) -> bool,
+    ) -> io::Result<Option<String>> {
+        let name = self.try_resolve(src, dst, is_udp)?;
+        if name.as_deref().is_some_and(requires_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "process path lookup unavailable",
+            ));
+        }
+        Ok(name)
     }
-    fn resolve(&self, src: SocketAddr, dst: SocketAddr, is_udp: bool) -> Option<String>;
     fn try_resolve(
         &self,
         src: SocketAddr,
         dst: SocketAddr,
         is_udp: bool,
-    ) -> io::Result<Option<String>> {
-        Ok(self.resolve(src, dst, is_udp))
-    }
+    ) -> io::Result<Option<String>>;
 }
 pub type CountryLookup = Arc<dyn Fn(IpAddr) -> io::Result<Option<String>> + Send + Sync>;
 
@@ -251,9 +260,19 @@ pub enum RouteResult {
     Connected {
         action: RuleAction,
         stream: BoxedStream,
+        app: Option<String>,
     },
     Reject,
 }
+
+fn socket_peer(target: &TargetAddr, listener: Option<SocketAddr>) -> Option<SocketAddr> {
+    match (listener, target) {
+        (Some(local), _) => Some(local),
+        (None, TargetAddr::Ip(addr)) => Some(*addr),
+        (None, TargetAddr::Domain(..)) => None,
+    }
+}
+
 impl Router {
     pub fn warp_underlay(&self, name: &str, existing: Option<&serde_json::Value>) -> io::Result<crate::warp::ProbePath> {
         if let (Some(node), Some(keys)) = (existing, self.warp_keys.get(name)) {
@@ -411,8 +430,8 @@ impl Router {
         listener: Option<SocketAddr>,
         metered: bool,
     ) -> io::Result<RouteResult> {
-        let (action, destination) = self
-            .route(src, target, sniffed_host, listener, false)
+        let (action, destination, app) = self
+            .route(src, target, sniffed_host, listener, false, metered)
             .await?;
         if metered {
             if let RuleAction::Proxy(tag) = action {
@@ -422,6 +441,7 @@ impl Router {
                     return Ok(RouteResult::Connected {
                         action: RuleAction::Proxy(ticket.label()),
                         stream: result?,
+                        app,
                     });
                 }
             }
@@ -441,6 +461,7 @@ impl Router {
         Ok(RouteResult::Connected {
             action: action.clone(),
             stream,
+            app,
         })
     }
     /// Retire the entire pool. In-flight replies can only publish to their own generation.
@@ -557,28 +578,29 @@ impl Router {
         sniffed_host: Option<&str>,
         listener: Option<SocketAddr>,
         is_udp: bool,
-    ) -> io::Result<(&RuleAction, TargetAddr)> {
+        metered: bool,
+    ) -> io::Result<(&RuleAction, TargetAddr, Option<String>)> {
         if self.block_stun && is_udp && matches!(target.port(), 3478 | 5349 | 19302..=19309) {
-            return Ok((&RuleAction::Reject, target.clone()));
+            return Ok((&RuleAction::Reject, target.clone(), None));
         }
         let ip = match target {
             TargetAddr::Ip(a) => Some(a.ip()),
             _ => None,
         };
-        let dst = match target {
-            TargetAddr::Ip(a) => Some(*a),
-            TargetAddr::Domain(..) => listener,
-        };
+        let dst = socket_peer(target, listener);
+        let need_owner = self.rules.needs_process_name() || (metered && self.traffic.enabled());
         let process_name = match (&self.process_resolver, dst) {
-            (Some(resolver), Some(dst)) if self.rules.needs_process_name() => {
+            (Some(resolver), Some(dst)) if need_owner => {
                 #[cfg(windows)]
-                if self.rules.needs_process_path() {
-                    resolver.try_resolve_path(src, is_udp)?
-                } else {
-                    resolver.try_resolve(src, dst, is_udp)?
+                {
+                    resolver.try_resolve_for_rules(src, dst, is_udp, &|name| {
+                        self.rules.needs_process_path(name)
+                    })?
                 }
                 #[cfg(not(windows))]
-                { resolver.try_resolve(src, dst, is_udp)? }
+                {
+                    resolver.try_resolve(src, dst, is_udp)?
+                }
             }
             _ => None,
         };
@@ -626,7 +648,7 @@ impl Router {
                 other => {
                     selected = self.rules.match_rule(&ctx, false, country.as_deref());
                     if other.is_err() && matches!(selected, Some((_, RuleAction::Direct))) {
-                        return Ok((&RuleAction::Reject, target.clone()));
+                        return Ok((&RuleAction::Reject, target.clone(), None));
                     }
                 }
             }
@@ -637,6 +659,13 @@ impl Router {
                 format!("no matching rule for {target}"),
             )
         })?;
+        // Use the same owner for rules and traffic, but never expose a full
+        // executable path in the traffic ledger.
+        #[cfg(windows)]
+        let process_name = process_name.map(|name| match name.rsplit_once(['/', '\\']) {
+            Some((_, base)) => base.to_owned(),
+            None => name,
+        });
         Ok((
             action,
             match (direct_addr, host) {
@@ -644,6 +673,7 @@ impl Router {
                 (_, Some(h)) => TargetAddr::Domain(h, target.port()),
                 (_, None) => target.clone(),
             },
+            process_name,
         ))
     }
 }
@@ -669,7 +699,10 @@ mod domestic_tests {
             router.classification_proxy = Some(Arc::new(crate::proxy_group::Reject));
             let target = TargetAddr::domain("overseas.test", 443);
             let src = SocketAddr::from(([127, 0, 0, 1], 4321));
-            let (action, dest) = router.route(src, &target, None, None, false).await.unwrap();
+            let (action, dest, _) = router
+                .route(src, &target, None, None, false, false)
+                .await
+                .unwrap();
             assert_eq!(action, &expected);
             assert_eq!(dest, target);
         }
@@ -855,25 +888,34 @@ mod domestic_tests {
         ] {
             let target = TargetAddr::Ip(SocketAddr::new(ip.parse().unwrap(), 80));
             assert_eq!(
-                router.route(src, &target, None, None, udp).await.unwrap().0,
+                router
+                    .route(src, &target, None, None, udp, false)
+                    .await
+                    .unwrap()
+                    .0,
                 &expected
             );
         }
         let target = TargetAddr::Ip(SocketAddr::new(fake.into(), 80));
-        let (action, dest) = router.route(src, &target, None, None, false).await.unwrap();
+        let (action, dest, _) = router
+            .route(src, &target, None, None, false, false)
+            .await
+            .unwrap();
         assert_eq!(action, &RuleAction::Direct);
         assert!(matches!(dest,TargetAddr::Ip(addr) if addr.ip().is_loopback()));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = TargetAddr::Ip(server.local_addr().unwrap());
         assert_eq!(
             router
-                .route(src, &target, Some("blocked.invalid"), None, false)
+                .route(src, &target, Some("blocked.invalid"), None, false, false)
                 .await
                 .unwrap()
                 .0,
             &RuleAction::Reject
         );
-        let RouteResult::Connected { action, mut stream } = router
+        let RouteResult::Connected {
+            action, mut stream, ..
+        } = router
             .dial_tcp(src, &target, Some("unresolvable.invalid"))
             .await
             .unwrap()

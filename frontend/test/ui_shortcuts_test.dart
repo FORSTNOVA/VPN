@@ -6,9 +6,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/main.dart';
 import 'package:smartvpn_windows/tokens.dart';
+import 'package:smartvpn_windows/ui/terminal_icons.dart';
 
 class _Service {
-  _Service(this.state);
+  _Service(this.state, this.nodes);
+
+  final List<Map<String, dynamic>> nodes;
+  final tray = <Map<Object?, Object?>>[];
+  final connect = Completer<Map<String, dynamic>>();
+  final disconnect = Completer<Map<String, dynamic>>();
 
   final Map<String, dynamic> state;
   final patches = <Map<String, dynamic>>[];
@@ -19,6 +25,8 @@ class _Service {
       {Map<String, dynamic>? body}) async {
     return switch ((method, route)) {
       ('GET', '/api/state') => state,
+      ('POST', '/api/connect') => await connect.future,
+      ('POST', '/api/disconnect') => await disconnect.future,
       ('GET', '/api/diagnostics/replay') => {
         'captures': [
           {'at': 1773811200000, 'incident': 'remote_refused', 'cause': 'target',
@@ -40,11 +48,7 @@ class _Service {
         'rows':[], 'group':'app', 'archived':true,
       },
       ('PUT', '/api/tuning') => save({'tuning':body!}),
-      ('GET', '/api/nodes') => {
-          'nodes': [
-            {'name': 'A', 'type': 'vless'}
-          ]
-        },
+      ('GET', '/api/nodes') => {'nodes': nodes},
       ('GET', '/api/nodes/probes') => {'results': []},
       ('GET', '/api/regions') => {'lockedRegion': state['lockedRegion']},
       ('GET', '/api/tun') => {'mode': state['connectionMode']},
@@ -71,11 +75,15 @@ class _Service {
 }
 
 Future<_Service> _pumpHome(WidgetTester tester, Map<String, dynamic> state,
-    {Size size = const Size(360, 640)}) async {
+    {Size size = const Size(360, 640),
+    List<Map<String, dynamic>> nodes = const [
+      {'name': 'A', 'type': 'vless'}
+    ]}) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
+  final service = _Service(state, nodes);
   const lifecycle = MethodChannel('smartvpn/lifecycle');
   final channels = tester.binding.defaultBinaryMessenger;
   channels.setMockMethodCallHandler(
@@ -83,11 +91,11 @@ Future<_Service> _pumpHome(WidgetTester tester, Map<String, dynamic> state,
       (call) async => switch (call.method) {
             'getPetSettings' => {'enabled': false},
             'startupConnect' => false,
-            'setStatus' => null,
+            'setStatus' => service.tray.add(
+                Map<Object?, Object?>.from(call.arguments as Map)),
             _ => throw UnsupportedError(call.method),
           });
   addTearDown(() => channels.setMockMethodCallHandler(lifecycle, null));
-  final service = _Service(state);
   await tester.pumpWidget(MaterialApp(
     theme: Tokens.theme(),
     home: HomePage(serviceRequest: service.request),
@@ -106,6 +114,322 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  for (final (size, platform) in [
+    (const Size(683, 360), TargetPlatform.android),
+    (const Size(780, 398), TargetPlatform.android),
+    (const Size(780, 398), TargetPlatform.windows),
+  ]) {
+    testWidgets('route tools remain reachable in a short viewport $size',
+        (tester) async {
+      await _pumpHome(tester, {}, size: size);
+      await tap(
+          tester,
+          size.width < Tokens.mobileBreakpoint
+              ? nav('线路')
+              : find.text('线路').first);
+      final button = find.descendant(
+          of: find.byKey(const ValueKey('A')),
+          matching: find.byTooltip('更多节点工具'));
+      final viewport = find
+          .descendant(
+              of: find.byType(CustomScrollView),
+              matching: find.byType(Scrollable))
+          .first;
+      await tester.scrollUntilVisible(button, 100, scrollable: viewport);
+      await tester.pumpAndSettle();
+      expect(button.hitTestable(), findsOneWidget);
+      await tap(tester, button);
+      expect(find.text('分享节点'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+
+  testWidgets('resizing the route viewport keeps search focus and text',
+      (tester) async {
+    await _pumpHome(tester, {}, size: const Size(390, 844));
+    await tap(tester, nav('线路'));
+    await tester.enterText(find.byType(TextField), 'A');
+    await tester.pumpAndSettle();
+    final field = tester.state<EditableTextState>(find.byType(EditableText));
+    expect(field.widget.focusNode.hasFocus, isTrue);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 440);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(tester.state<EditableTextState>(find.byType(EditableText)),
+        same(field));
+    expect(field.widget.focusNode.hasFocus, isTrue);
+    expect(field.widget.controller.text, 'A');
+    expect(find.text('1 / 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Android overview keeps Windows-only controls out of the shell',
+      (tester) async {
+    await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'vpn',
+          'adaptive': {'mode': 'fixed'},
+        },
+        size: const Size(390, 844));
+
+    expect(find.text('选路模式'), findsOneWidget);
+    expect(find.text('固定出口'), findsOneWidget);
+    expect(find.text('系统代理'), findsNothing);
+    expect(find.text('TUN 全设备'), findsNothing);
+    expect(find.text('DNS 防泄露'), findsOneWidget);
+    expect(find.byIcon(TerminalIcons.latency), findsOneWidget);
+    await tap(tester, nav('更多'));
+    expect(find.text('阿米娅桌面助手'), findsNothing);
+    expect(find.text('保护策略'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('widest phone and smallest desktop share navigation state',
+      (tester) async {
+    await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'tun',
+          'adaptive': {'mode': 'manual'},
+        },
+        size: const Size(699, 740));
+    await tap(tester, nav('更多'));
+    expect(find.text('阿米娅桌面助手'), findsOneWidget);
+    Navigator.of(tester.element(find.text('阿米娅桌面助手'))).pop();
+    await tester.pumpAndSettle();
+    await tap(tester, nav('线路'));
+    expect(find.byType(NavigationBar), findsOneWidget);
+    tester.view.physicalSize = const Size(700, 740);
+    await tester.pumpAndSettle();
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byTooltip('桌宠设置'), findsOneWidget);
+    expect(find.text('搜索节点名称'), findsOneWidget);
+    await tap(tester, find.byIcon(TerminalIcons.dashboard));
+    expect(find.text('系统代理'), findsOneWidget);
+    expect(find.text('手动'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('route mode from a newer service is identified explicitly',
+      (tester) async {
+    await _pumpHome(tester, {
+      'adaptive': {'mode': 'unrecognised-mode'},
+    });
+    expect(find.text('未识别（unrecognised-mode）'), findsOneWidget);
+    await tap(tester, nav('线路'));
+    expect(find.text('智能选路 · 未识别（unrecognised-mode）'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('terminal art and license texts are available offline',
+      (tester) async {
+    await _pumpHome(tester, {'connectionMode': 'vpn'});
+    final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+    expect(manifest.listAssets(), contains('assets/relay_station.jpg'));
+    expect(await rootBundle.loadString('assets/licenses/Barlow-OFL.txt'),
+        contains('SIL OPEN FONT LICENSE'));
+    expect(await rootBundle.loadString('assets/licenses/Tabler-MIT.txt'),
+        contains('MIT License'));
+    await tap(tester, find.text('高级与系统设置'));
+    await tap(tester, find.text('开源许可'));
+    expect(find.byType(LicensePage), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('connection action tracks the operation and actual system state',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'connectionMode': 'tun',
+      'selectedNode': 'A',
+    });
+    await tester.tap(find.text('启动代理连接'));
+    await tester.pump();
+    expect(find.text('正在连接'), findsWidgets);
+    expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
+    expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '正在连接'))
+            .onPressed,
+        isNull);
+    service.state.addAll({
+      'connected': true,
+      'tunActive': true,
+      'activeNode': 'A',
+      'routing': {
+        'active': ['A', 'B', 'C']
+      },
+    });
+    service.connect.complete({'ok': true});
+    await tester.pumpAndSettle();
+    expect(find.text('已连接 · TUN 全设备'), findsOneWidget);
+    expect(find.text('当前线路'), findsOneWidget);
+    expect(find.text('3 跳'), findsOneWidget);
+    expect(find.byIcon(Icons.verified_user_outlined), findsOneWidget);
+    await tester.tap(find.text('断开代理连接'));
+    await tester.pump();
+    expect(find.text('正在断开'), findsWidgets);
+    expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
+    service.state.addAll({'connected': false, 'tunActive': false});
+    service.disconnect.complete({'ok': true});
+    await tester.pumpAndSettle();
+    expect(find.text('启动代理连接'), findsOneWidget);
+    expect(find.text('3 跳'), findsNothing);
+    expect(find.text('正在断开'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('recovery agrees across desktop rail, header and tray',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'connected': true,
+      'activeNode': 'A',
+      'connectionMode': 'tun',
+      'tunActive': true,
+      'tunnelHealth': {'recovering': true},
+    }, size: const Size(1180, 800));
+    expect(find.text('恢复中'), findsNWidgets(3));
+    expect(find.text('已连接'), findsNothing);
+    expect(service.tray.last['tooltip'], 'SmartVPN · 恢复中');
+    // The native menu still needs to offer Disconnect during recovery.
+    expect(service.tray.last['connected'], isTrue);
+    await tester.tap(find.text('断开代理连接'));
+    await tester.pump();
+    expect(find.text('正在断开'), findsNWidgets(4));
+    service.state.addAll({
+      'connected': false,
+      'tunActive': false,
+      'tunnelHealth': <String, dynamic>{},
+    });
+    service.disconnect.complete({'ok': true});
+    await tester.pumpAndSettle();
+    expect(service.tray.last['tooltip'], 'SmartVPN · 未连接');
+    expect(service.tray.last['connected'], isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('failed connection releases the button and reports the error',
+      (tester) async {
+    final service = await _pumpHome(tester, {'selectedNode': 'A'});
+    await tester.tap(find.text('启动代理连接'));
+    await tester.pump();
+    service.connect.completeError(Exception('测试线路不可用'));
+    await tester.pumpAndSettle();
+    expect(find.text('测试线路不可用'), findsOneWidget);
+    expect(find.text('正在连接'), findsNothing);
+    expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
+    expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, '启动代理连接'))
+            .onPressed,
+        isNotNull);
+  });
+
+  for (final (label, state) in <(String, Map<String, dynamic>)>[
+    ('已阻断', {'blocked': true}),
+    (
+      '恢复中',
+      {
+        'tunnelHealth': {'recovering': true}
+      }
+    ),
+    (
+      '已中断',
+      {
+        'tunnelHealth': {'failed': true}
+      }
+    ),
+    ('代理未生效', {'tunActive': false}),
+  ]) {
+    testWidgets('no protected indicator when $label', (tester) async {
+      await _pumpHome(tester, {
+        'connected': true,
+        'connectionMode': 'tun',
+        'tunActive': true,
+        'activeNode': 'A',
+        'routing': {
+          'active': ['A', 'B']
+        },
+        ...state,
+      });
+      expect(find.text(label), findsWidgets);
+      expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
+      expect(find.text('当前线路'), findsNothing);
+      await tap(tester, nav('线路'));
+      expect(find.text('使用中'), findsNothing);
+      expect(find.text('前置 1'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('node actions stay with their node when search changes the list',
+      (tester) async {
+    await _pumpHome(
+        tester,
+        {
+          'connected': true,
+          'connectionMode': 'vpn',
+          'tunActive': true,
+          'routing': {
+            'active': ['A', 'B']
+          },
+        },
+        nodes: const [
+          {'name': 'A', 'type': 'vless'},
+          {'name': 'B', 'type': 'trojan'},
+        ],
+        size: const Size(390, 844));
+    await tap(tester, nav('线路'));
+    expect(find.text('前置 1'), findsOneWidget);
+    expect(find.text('出口'), findsOneWidget);
+    expect(find.text('测单节点'), findsNWidgets(2));
+    expect(find.text('分享节点'), findsNothing);
+    await tap(tester, find.byTooltip('更多节点工具').first);
+    expect(find.text('分享节点'), findsOneWidget);
+    expect(find.text('IP 检测'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'B');
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 2'), findsOneWidget);
+    expect(find.text('前置 1'), findsNothing);
+    expect(find.text('分享节点'), findsNothing);
+    await tap(tester, find.byTooltip('清除搜索'));
+    expect(find.text('前置 1'), findsOneWidget);
+    expect(find.text('出口'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('reduced motion and large text on a 320px phone', (tester) async {
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _pumpHome(
+        tester,
+        {
+          'connected': true,
+          'connectionMode': 'vpn',
+          'tunActive': true,
+          'routing': {
+            'active': ['A', 'Long overseas node name 02', 'C']
+          },
+        },
+        size: const Size(320, 760));
+    expect(find.text('3 跳'), findsOneWidget);
+    final animations = tester.widgetList<TweenAnimationBuilder<double>>(
+        find.byType(TweenAnimationBuilder<double>));
+    expect(animations.length, greaterThanOrEqualTo(3));
+    expect(animations.every((a) => a.duration == Duration.zero), isTrue);
+    await tap(tester, nav('线路'));
+    await tap(tester, find.byTooltip('更多节点工具'));
+    final rotation = tester.widget<AnimatedRotation>(find.descendant(
+      of: find.byTooltip('收起节点工具'),
+      matching: find.byType(AnimatedRotation),
+    ));
+    expect(rotation.duration, Duration.zero);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('fixed exit warning, browser test settings and outage replay at 360 px', (tester) async {
     await _pumpHome(tester, {
       'connected':true,'activeNode':'JP → RN2','mixedPort':17890,

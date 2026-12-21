@@ -1,10 +1,8 @@
 import 'package:flutter/material.dart';
 
-/// Industrial Sci-Fi & Arknights Rhodes Island Operations Terminal Design Tokens (AKDS).
-/// Features a near-black charcoal canvas, ivory typography, industrial yellow primary accents,
-/// restrained telemetry cyan, crisp typographic hierarchy, and sharp cut-corner geometry.
+/// Shared shell, panel and control styles for both platforms.
 abstract final class Tokens {
-  // AKDS Official Primitives
+  // Neutral scale
   static const akGray0 = Color(0xFFFFFFFF);
   static const akGray50 = Color(0xFFF5F5F5);
   static const akGray800 = Color(0xFF313131);
@@ -13,19 +11,19 @@ abstract final class Tokens {
   static const akGray950 = Color(0xFF14161A);
   static const akGray1000 = Color(0xFF000000);
 
-  // Rhodes Island Industrial Yellow (Primary Action & Industrial Accent)
-  static const yellow = Color(0xFFFFD800);
-  static const yellowHover = Color(0xFFFFE23A);
-  static const yellowDark = Color(0xFFD6B200);
-  static const yellowTint = Color(0x24FFD800);
-  static const yellowGlow = Color(0x38FFD800);
+  // Command accents
+  static const yellow = Color(0xFFFFD338);
+  static const yellowHover = Color(0xFFFFE26B);
+  static const yellowDark = Color(0xFFDCAA23);
+  static const yellowTint = Color(0x24FFD338);
+  static const yellowGlow = Color(0x38FFD338);
   static const akYellow500 = yellow;
 
-  // Restrained Telemetry Cyan & Tactical Blue (Exclusively for routes & telemetry)
-  static const cyan = Color(0xFF18D1FF);
-  static const cyanNeon = Color(0xFF42E4FF);
-  static const cyanGlow = Color(0x3818D1FF);
-  static const cyanTint = Color(0x1F18D1FF);
+  // Links, routes and telemetry
+  static const cyan = Color(0xFF66D3F5);
+  static const cyanNeon = Color(0xFF8CDEFA);
+  static const cyanGlow = Color(0x3866D3F5);
+  static const cyanTint = Color(0x1F66D3F5);
   static const akCyan500 = cyan;
   static const akCyan400 = Color(0xFF22BBFF);
   static const akCyan200 = Color(0xFF7EE5FF);
@@ -42,31 +40,28 @@ abstract final class Tokens {
   static const jadeTint = cyanTint;
 
   // Signal & Status Colours
-  static const ok = Color(0xFF4FFAA5);
-  static const okTint = Color(0x224FFAA5);
+  static const ok = Color(0xFF63E6B4);
+  static const okTint = Color(0x2263E6B4);
   static const warn = yellow;
   static const warnTint = yellowTint;
   static const bad = Color(0xFFC82A36);
   static const badTint = Color(0x28C82A36);
+  static const errorInk = Color(0xFFFF8991);
   static const idle = Color(0xFF6E8094);
   static const idleTint = Color(0x206E8094);
   static const recovery = akBlue400;
 
-  // AKDS Tactical Dark Theme Palette (Operations Terminal)
-  static const background =
-      Color(0xFF121418); // Deep charcoal operations canvas
-  static const rail = Color(0xFF171A21); // Tactical sidebar / bottom nav
-  static const surface = Color(0xFF1C212A); // Operations panel surface
-  static const surfaceElevated = Color(0xFF242B36); // Elevated tactical card
-  static const hairline = Color(0xFF303846); // Precision technical line
-  static const hairlineBright = Color(0xFF465264); // Highlight technical line
+  // Neutral surfaces keep the status and route colours distinct.
+  static const background = Color(0xFF111417);
+  static const rail = Color(0xFF191D20);
+  static const surface = Color(0xFF21262B);
+  static const surfaceElevated = Color(0xFF2B3137);
+  static const hairline = Color(0xFF383F45);
+  static const hairlineBright = Color(0xFF515B65);
+  static const ink = Color(0xFFF4F6F7);
+  static const inkMuted = Color(0xFFAFBBC5);
+  static const inkFaint = Color(0xFF8996A2);
 
-  // Ivory & Muted Typography
-  static const ink = Color(0xFFF6F7FA); // High-contrast ivory text
-  static const inkMuted = Color(0xFF9CA9B8); // Secondary technical labels
-  static const inkFaint = Color(0xFF5D6B7D); // Subdued technical markings
-
-  // Geometry - AKDS strict rectangular sharp look with subtle 45° chamfers
   static const radiusPanel = 3.0;
   static const mobileBreakpoint = 700.0;
   static const radiusControl = 2.0;
@@ -92,8 +87,20 @@ abstract final class Tokens {
     'JetBrains Mono',
     'Consolas',
     'Liberation Mono',
+    fontFamily,
     'monospace',
   ];
+
+  // Condensed display lettering is restricted to Latin captions and numerals.
+  static const terminal = TextStyle(
+    fontFamily: 'BarlowCondensed',
+    fontFamilyFallback: fontFamilyFallback,
+    fontWeight: FontWeight.w700,
+    color: inkMuted,
+    fontSize: 11,
+    height: 1.10,
+    letterSpacing: 1.1,
+  );
 
   static const pageTitle = TextStyle(
       fontSize: 18,
@@ -102,6 +109,8 @@ abstract final class Tokens {
       height: 1.25,
       letterSpacing: 0.6);
   static const section = TextStyle(
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
       fontSize: 13.5,
       fontWeight: FontWeight.w700,
       color: ink,
@@ -120,7 +129,7 @@ abstract final class Tokens {
       color: inkMuted,
       height: 1.5);
   static const hint = TextStyle(
-      fontSize: 11.5, color: inkFaint, height: 1.45, letterSpacing: 0.2);
+      fontSize: 11.5, color: inkMuted, height: 1.45, letterSpacing: 0.2);
 
   // Technical PRTS Typography Tokens
   static const akDisplay = TextStyle(
@@ -136,7 +145,8 @@ abstract final class Tokens {
       letterSpacing: 1.5,
       fontFamilyFallback: fontFamilyFallback);
   static const akBilingualEn = TextStyle(
-      fontSize: 9.0,
+      fontFamily: 'BarlowCondensed',
+      fontSize: 11,
       fontWeight: FontWeight.w700,
       color: yellow,
       letterSpacing: 1.1,
@@ -170,8 +180,7 @@ abstract final class Tokens {
 
   static ThemeData theme() {
     final base = ThemeData.dark(useMaterial3: true);
-    const shape = BeveledRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(akCutSm)));
+    const shape = RoundedRectangleBorder();
 
     return base.copyWith(
       scaffoldBackgroundColor: background,
@@ -190,6 +199,31 @@ abstract final class Tokens {
         fontFamilyFallback: fontFamilyFallback,
         bodyColor: ink,
         displayColor: ink,
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        labelTextStyle: WidgetStateProperty.resolveWith((states) => TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: states.contains(WidgetState.selected) ? yellow : inkMuted,
+              fontFamily: fontFamily,
+              fontFamilyFallback: fontFamilyFallback,
+            )),
+        iconTheme: WidgetStateProperty.resolveWith((states) => IconThemeData(
+            color:
+                states.contains(WidgetState.selected) ? background : inkMuted,
+            size: 21)),
+      ),
+      chipTheme: base.chipTheme.copyWith(
+        shape: shape,
+        selectedColor: cyanTint,
+        disabledColor: idleTint,
+        labelStyle: const TextStyle(
+            fontFamily: fontFamily,
+            fontFamilyFallback: fontFamilyFallback,
+            fontSize: 12.5,
+            color: ink),
+        checkmarkColor: cyan,
+        side: const BorderSide(color: hairlineBright),
       ),
       dividerTheme:
           const DividerThemeData(color: hairline, thickness: 1, space: 1),

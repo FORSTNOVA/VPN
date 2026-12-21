@@ -18,7 +18,7 @@ use crate::{
         BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
         UdpPacketSocket,
     },
-    transport::tls::{connect_tls, TlsConfig},
+    transport::tls::{TlsClient, TlsConfig},
 };
 
 const CMD_WASTE: u8 = 0;
@@ -54,7 +54,8 @@ pub struct AnyTlsConfig {
 }
 
 pub struct AnyTlsDialer {
-    cfg: AnyTlsConfig,
+    server: TargetAddr,
+    tls: TlsClient,
     password_sha256: [u8; 32],
     underlay: Arc<dyn OutboundDialer>,
     pool: SessionPool,
@@ -68,7 +69,8 @@ impl AnyTlsDialer {
     pub fn with_underlay(cfg: AnyTlsConfig, underlay: Arc<dyn OutboundDialer>) -> Self {
         let password_sha256: [u8; 32] = Sha256::digest(cfg.password.as_bytes()).into();
         Self {
-            cfg,
+            server: cfg.server,
+            tls: TlsClient::new(cfg.tls),
             password_sha256,
             underlay,
             pool: Arc::new(Mutex::new(VecDeque::new())),
@@ -115,8 +117,8 @@ impl OutboundDialer for AnyTlsDialer {
                 let (mut inner, sid) = if let Some(session) = idle {
                     (session.inner, session.next_sid)
                 } else {
-                    let raw = self.underlay.dial_tcp(&self.cfg.server).await?;
-                    let tls = connect_tls(raw, &self.cfg.server.host(), &self.cfg.tls).await?;
+                    let raw = self.underlay.dial_tcp(&self.server).await?;
+                    let tls = self.tls.connect(raw, &self.server.host(), None).await?;
                     let padding_len: u16 = rand::thread_rng().gen_range(16..=64);
                     init.extend_from_slice(&self.password_sha256);
                     init.extend_from_slice(&padding_len.to_be_bytes());

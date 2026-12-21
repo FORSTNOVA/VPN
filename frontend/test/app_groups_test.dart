@@ -135,7 +135,11 @@ void main() {
     await tap(tester, '指定代理链');
     await tap(tester, '确定');
     expect(find.text('请选择可用代理链'), findsOneWidget);
-    await tap(tester, '请选择代理链');
+    final chooser = find.widgetWithText(
+        DropdownButtonFormField<String>, '请选择代理链');
+    expect(chooser.hitTestable(), findsOneWidget);
+    await tester.tap(chooser);
+    await tester.pumpAndSettle();
     await tap(tester, '日本 → VPS');
     await tap(tester, '确定');
     expect(find.text('代理链 · 日本 → VPS'), findsOneWidget);

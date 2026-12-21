@@ -411,8 +411,8 @@ List<int> cfNextDeploymentSource(List<int> compressed) {
       'if("custom"===h){const t=e.nodeLimit?Math.min(Math.max(parseInt(e.nodeLimitCount)||1,1),1e3):5e3;m=await ie(e.preferredDomains||"",t,5e3,!1,!1,k)}';
   const preferredOnly =
       'if("custom"===h&&e.optimizer.subIncludeDefault!==true){u.preferredDomains=""}';
-  if (source.indexOf(customDomains) < 0 ||
-      source.indexOf(customDomains) != source.lastIndexOf(customDomains)) {
+  final position = source.indexOf(customDomains);
+  if (position < 0 || position != source.lastIndexOf(customDomains)) {
     throw const FormatException('CFNext 发布文件没有唯一的自定义订阅生成入口');
   }
   return utf8.encode(
