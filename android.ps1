@@ -4,12 +4,14 @@
 
 .DESCRIPTION
   The Rust host, engine, core and store are built for the selected ABIs before
-  running Flutter. Use -ParallelBuild for the dev.50 migration app. Both
-  distribution variants check the release signing certificate before packaging.
+  running Flutter. The default release signer supports in-place dev.50 upgrades.
+  Use -SigningProfile dev51 for existing dev.51-56 releases. -ParallelBuild
+  selects a separate application ID. Both variants verify the signer.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File android.ps1 -Release
   powershell -ExecutionPolicy Bypass -File android.ps1 -Release -ParallelBuild
+  powershell -ExecutionPolicy Bypass -File android.ps1 -Release -SigningProfile dev51
   powershell -ExecutionPolicy Bypass -File android.ps1 -Abi arm64-v8a,x86_64
 #>
 [CmdletBinding()]
@@ -20,6 +22,8 @@ param(
   [switch]$NoPub,
   [switch]$Release,
   [switch]$ParallelBuild,
+  [ValidateSet('dev50','dev51')]
+  [string]$SigningProfile = 'dev50',
   [switch]$Offline
 )
 
@@ -86,6 +90,7 @@ try {
              "--android-project-arg=smartvpnRustCoreEnabled=true",
              "--android-project-arg=disable-abi-filtering=true")
   if($ParallelBuild){$options+="--android-project-arg=smartvpnParallel=true"}
+  if($Release){$options+="--android-project-arg=smartvpnSigningProfile=$($SigningProfile.ToLowerInvariant())"}
   if($NoPub){$options+='--no-pub'}
   & (Join-Path $tools 'flutter/bin/flutter.bat') build apk $mode "--target-platform=$targetPlatforms" @options
   if ($LASTEXITCODE -ne 0) { throw 'the Flutter build failed' }
@@ -102,6 +107,7 @@ $version=(Select-String -Path "$frontend/pubspec.yaml" -Pattern '^version:\s*([\
 $out=Join-Path $root 'dist/android'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $variantName = if($ParallelBuild){"$variant-parallel"}else{$variant}
+if($Release){$variantName+="-signer-$($SigningProfile.ToLowerInvariant())"}
 $dest=Join-Path $out "SmartVPN-$version-$variantName-$($Abi -join '_').apk"
 Copy-Item -LiteralPath $apk.FullName -Destination $dest -Force
 Write-Output "package: $dest"

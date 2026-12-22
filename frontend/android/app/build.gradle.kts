@@ -1,5 +1,6 @@
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -8,11 +9,21 @@ plugins {
 }
 
 
-// Version 0.5.4-dev.51 established the current test distribution identity.
-// Never let Gradle silently substitute a newly generated local certificate.
+// Both application IDs use the recovered dev.50 identity by default. Existing
+// dev.51–56 installations need an explicit build with their original signer.
 val smartvpnParallel = providers.gradleProperty("smartvpnParallel").orNull == "true"
+val smartvpnSigningProfile = providers.gradleProperty("smartvpnSigningProfile").orElse("dev50").get()
+val smartvpnSigner = Properties().apply {
+    file("release-signers.properties").reader(Charsets.UTF_8).use { load(it) }
+}.getProperty(smartvpnSigningProfile)
+    ?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }
+    ?: error("Unknown or invalid SmartVPN signing profile: $smartvpnSigningProfile")
+val localSigning = Properties().apply {
+    val path = rootProject.file("key.properties")
+    if (path.isFile) path.reader(Charsets.UTF_8).use { load(it) }
+}
 val smartvpnSigningStore = providers.environmentVariable("SMARTVPN_SIGNING_STORE").orNull
-val smartvpnSigner = "d9786fcc67494c7e958726da3c18930ec1fa34c45b35e3b2701b284482cdb6d4"
+    ?: localSigning.getProperty("$smartvpnSigningProfile.storeFile")?.takeIf { it.isNotBlank() }
 
 // The Go rollback package supplies an explicit false value.
 val smartvpnRustCoreEnabled = providers.gradleProperty("smartvpnRustCoreEnabled")
@@ -68,11 +79,14 @@ android {
     }
 
     if (smartvpnSigningStore != null) {
+        // The supplied Android Studio debug keystore uses the standard AGP
+        // credentials. Keep all explicit overrides in the process environment.
+        val defaults = signingConfigs.getByName("debug")
         signingConfigs.create("distribution") {
-            storeFile = file(smartvpnSigningStore)
-            storePassword = providers.environmentVariable("SMARTVPN_STORE_PASSWORD").get()
-            keyAlias = providers.environmentVariable("SMARTVPN_KEY_ALIAS").get()
-            keyPassword = providers.environmentVariable("SMARTVPN_KEY_PASSWORD").get()
+            storeFile = rootProject.file(smartvpnSigningStore)
+            storePassword = providers.environmentVariable("SMARTVPN_STORE_PASSWORD").orNull ?: defaults.storePassword
+            keyAlias = providers.environmentVariable("SMARTVPN_KEY_ALIAS").orNull ?: defaults.keyAlias
+            keyPassword = providers.environmentVariable("SMARTVPN_KEY_PASSWORD").orNull ?: defaults.keyPassword
         }
     }
     buildTypes {
@@ -89,6 +103,8 @@ val verifySmartVpnSigner = tasks.register("verifySmartVpnSigner") {
     val source = profile.storeFile
     val alias = profile.keyAlias
     val secret = profile.storePassword
+    val expected = smartvpnSigner
+    val identity = smartvpnSigningProfile
     doLast {
         val file = requireNotNull(source) { "Missing SmartVPN signing store" }
         require(file.isFile) { "Previous signing store unavailable. Restore it before publishing." }
@@ -98,7 +114,7 @@ val verifySmartVpnSigner = tasks.register("verifySmartVpnSigner") {
             require(keys.isKeyEntry(alias)) { "Missing signing key" }
             val actual = MessageDigest.getInstance("SHA-256")
                 .digest(keys.getCertificate(alias).encoded).joinToString("") { "%02x".format(it) }
-            require(actual == smartvpnSigner) { "Signing certificate mismatch. Refusing an incompatible update." }
+            require(actual == expected) { "Signing certificate mismatch for $identity. Refusing an incompatible update." }
         } finally {
             password.fill('\u0000')
         }
