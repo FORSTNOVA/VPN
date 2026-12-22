@@ -159,6 +159,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       (uri, ipv6, addresses, downloadLimit) => _request('POST', '/api/cfnext/optimize', body: {'uri': uri, 'ipv6': ipv6, 'addresses': addresses, 'downloadLimit': downloadLimit}),
       ingressProbe: (ip, port) => _request('POST', '/api/cfnext/ingress', body: {'ip': ip, 'port': port}));
   int? _port;
+  bool get _serviceReady => _port != null || widget.serviceRequest != null;
   String? _token;
   bool _connected = false;
   bool? _startupEnabled;
@@ -331,10 +332,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _pathURL = TextEditingController();
   Timer? _pathTimer;
   bool _pathSaving = false;
+  TrafficSnapshot _overviewTraffic = const TrafficSnapshot.idle();
   TrafficSnapshot _traffic = const TrafficSnapshot.idle();
   Timer? _trafficTimer;
+  int _trafficEpoch = 0;
   bool _trafficPaused = false;
   bool _trafficLoading = false;
+  bool _manualTrafficPending = false;
   TrafficHistoryPeriod _historyPeriod = TrafficHistoryPeriod.hour;
   DateTime _historyDate = DateTime.now();
   int _historyHour = DateTime.now().hour;
@@ -572,8 +576,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       await _pushDesktopPetStatus();
     } on MissingPluginException {
       // Tests and non-runner builds do not have the Windows pet window.
-    } on PlatformException {
-      // Keep the defaults if the native window is unavailable.
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _desktopPetEnabled = false;
+        _error = error.toString();
+      });
+      _syncTrafficPoll();
     }
   }
 
@@ -584,34 +593,45 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     int? width,
     int? height,
   }) async {
+    final nextEnabled = enabled ?? _desktopPetEnabled;
+    final nextScale = scale ?? _desktopPetScale;
+    final nextAutoMini = autoMiniOnFullscreen ?? _desktopPetAutoMini;
+    final nextWidth = width ?? _desktopPetWidth;
+    final nextHeight = height ?? _desktopPetHeight;
+    try {
+      await _invokeLifecycle('configurePet', {
+        'enabled': nextEnabled,
+        'scale': nextScale,
+        'autoMiniOnFullscreen': nextAutoMini,
+        'width': nextWidth,
+        'height': nextHeight,
+      });
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+      return;
+    }
+    if (!mounted) return;
     setState(() {
-      if (enabled != null) _desktopPetEnabled = enabled;
-      if (scale != null) _desktopPetScale = scale;
-      if (autoMiniOnFullscreen != null) {
-        _desktopPetAutoMini = autoMiniOnFullscreen;
-      }
-      if (width != null) _desktopPetWidth = width;
-      if (height != null) _desktopPetHeight = height;
-    });
-    await _invokeLifecycle('configurePet', {
-      'enabled': _desktopPetEnabled,
-      'scale': _desktopPetScale,
-      'autoMiniOnFullscreen': _desktopPetAutoMini,
-      'width': _desktopPetWidth,
-      'height': _desktopPetHeight,
+      _desktopPetEnabled = nextEnabled;
+      _desktopPetScale = nextScale;
+      _desktopPetAutoMini = nextAutoMini;
+      _desktopPetWidth = nextWidth;
+      _desktopPetHeight = nextHeight;
     });
     _syncTrafficPoll();
     await _pushDesktopPetStatus();
   }
 
-  Future<void> _pushDesktopPetStatus() async {
+  Future<void> _pushDesktopPetStatus({bool includeNodes = true}) async {
     if (!Platform.isWindows || !_desktopPetEnabled) return;
     await _invokeLifecycle('setPetStatus', {
       'status': _networkStatus.$1,
       'connected': _connected,
       'node': _activeNode.isNotEmpty ? _activeNode : (_selectedNode ?? ''),
       'mode': _connectionMode,
-      'nodes': _nodes.map((n) => n.name).toList(),
+      // The native context menu displays at most 40 nodes.
+      if (includeNodes)
+        'nodes': _nodes.take(40).map((n) => n.name).toList(growable: false),
       'downloadRate': _desktopPetDownloadRate,
       'uploadRate': _desktopPetUploadRate,
     });
@@ -1078,7 +1098,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _goTo(_AppPage page) {
-    _refresh(() => _page = page);
+    _refresh(() {
+      if (_page == _AppPage.traffic && page != _AppPage.traffic) {
+        ++_historyRequestSeq;
+        _historyData = null;
+        _historyLoading = false;
+        _historyError = null;
+        if (!_trafficPaused) _traffic = const TrafficSnapshot.idle();
+      }
+      _page = page;
+    });
     unawaited(_loadTun());
     _syncTrafficPoll();
     if (page == _AppPage.traffic) {
@@ -1098,12 +1127,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _syncPathPoll();
   }
 
-  /// Traffic only changes while the kernel is carrying something, so it is
-  /// sampled while the page that shows it is open and stopped everywhere else.
+  int get _trafficIntervalSeconds => switch (_energy) {
+        'saver' => 5,
+        'performance' => 1,
+        _ => 2,
+      };
+
+  /// Only a visible traffic page needs rows. The pet can keep sampling totals
+  /// while the main window is in the tray or the user has paused the list.
   void _syncTrafficPoll() {
+    ++_trafficEpoch;
+    _manualTrafficPending = false;
+    if (!_connected) {
+      _overviewTraffic = const TrafficSnapshot.idle();
+      _traffic = const TrafficSnapshot.idle();
+    }
     final petNeedsRates = Platform.isWindows && _desktopPetEnabled;
     final wanted = _connected &&
-        _port != null &&
+        _serviceReady &&
         (petNeedsRates ||
             (_foreground &&
                 (_page == _AppPage.connect ||
@@ -1114,36 +1155,53 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       return;
     }
     _trafficTimer?.cancel();
-    final seconds = switch (_energy) {
-      'saver' => 5,
-      'performance' => 1,
-      _ => 2,
-    };
     _trafficTimer = Timer.periodic(
-        Duration(seconds: seconds), (_) => unawaited(_loadTraffic()));
+        Duration(seconds: _trafficIntervalSeconds), (_) => unawaited(_loadTraffic()));
     unawaited(_loadTraffic());
   }
 
   /// A failed foreground sample leaves its reason on the page. The connection
   /// page already reports service outages.
-  Future<void> _loadTraffic() async {
-    if (_port == null || _trafficLoading) return;
+  Future<void> _loadTraffic({bool manual = false}) async {
+    if (!_serviceReady) return;
+    if (_trafficLoading) {
+      if (manual) _manualTrafficPending = true;
+      return;
+    }
+    final epoch = _trafficEpoch;
+    final details = _foreground &&
+        _page == _AppPage.traffic &&
+        (!_trafficPaused || manual);
     _trafficLoading = true;
     try {
-      final value = await _request('GET', '/api/traffic');
-      if (!mounted) return;
-      final snapshot = TrafficSnapshot.fromJson(value);
+      final snapshot = await _readTraffic(details: details);
+      if (!mounted || epoch != _trafficEpoch) return;
       _sampleDesktopPetTraffic(snapshot);
-      setState(() => _traffic = snapshot);
-      await _pushDesktopPetStatus();
-    } catch (_) {
-      if (mounted) {
-        _sampleDesktopPetTraffic(const TrafficSnapshot.unavailable(''));
-        setState(() =>
-            _traffic = const TrafficSnapshot.unavailable('本地服务不可达，监控已暂停'));
+      if (details) {
+        setState(() => _traffic = snapshot);
+      } else if (_foreground && _page == _AppPage.connect) {
+        setState(() => _overviewTraffic = snapshot);
       }
+      await _pushDesktopPetStatus(includeNodes: false);
     } finally {
       _trafficLoading = false;
+      // Coalesce clicks during an outstanding request, including when paused.
+      if (mounted && _manualTrafficPending) {
+        _manualTrafficPending = false;
+        unawaited(_loadTraffic(manual: true));
+      } else if (mounted && epoch != _trafficEpoch && _trafficTimer != null) {
+        unawaited(_loadTraffic());
+      }
+    }
+  }
+
+  Future<TrafficSnapshot> _readTraffic({required bool details}) async {
+    try {
+      final value = await _request(
+          'GET', details ? '/api/traffic' : '/api/traffic?view=summary');
+      return TrafficSnapshot.fromJson(value);
+    } on Exception catch (error) {
+      return TrafficSnapshot.unavailable('无法读取流量信息：$error');
     }
   }
 

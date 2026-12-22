@@ -109,6 +109,9 @@ pub trait TunnelDataPlane: Send {
     fn connections(&self) -> Result<Value> {
         self.controller()?.json("/connections")
     }
+    fn traffic_totals(&self) -> Result<(u64, u64, usize)> {
+        metrics::traffic_totals(&self.connections()?)
+    }
     fn sample_connections(&self, record: &mut dyn FnMut(&Value) -> Result<()>) -> Result<()> {
         record(&self.connections()?)
     }
@@ -1981,8 +1984,16 @@ fn route<P: TunnelDataPlane>(
             json_reply(200, json!({"ok":true}))
         }
         ("GET", "/api/traffic") => {
+            let summary = traffic_api::summary_requested(query("view").as_deref())
+                .map_err(anyhow::Error::msg)?;
             if !plane.status()?.connected {
                 return json_reply(200, json!({"available":false,"reason":"disconnected"}));
+            }
+            if summary {
+                return json_reply(
+                    200,
+                    metrics::traffic_summary(plane.traffic_totals()?, store)?,
+                );
             }
             json_reply(200, metrics::traffic(plane.connections()?, store)?)
         }

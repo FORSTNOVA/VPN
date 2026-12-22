@@ -5,8 +5,15 @@
 #include <gdiplus.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+inline constexpr int kDesktopPetWidth = 280;
+inline constexpr int kDesktopPetSprite = 260;
+
+Gdiplus::Status PreparePetAtlas(Gdiplus::Image& source, int window_width,
+                                std::unique_ptr<Gdiplus::Image>& target);
 
 // Snapshot of the visual state used to deterministically render the Amiya desktop pet.
 struct DesktopPetViewState {

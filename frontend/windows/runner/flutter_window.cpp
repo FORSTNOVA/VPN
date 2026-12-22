@@ -245,6 +245,55 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 
 FlutterWindow::~FlutterWindow() {}
 
+Gdiplus::Status FlutterWindow::LoadPetGraphics(int window_width) {
+  if (gdiplus_token_ == 0) {
+    Gdiplus::GdiplusStartupInput startup_input;
+    const auto status = Gdiplus::GdiplusStartup(&gdiplus_token_, &startup_input, nullptr);
+    if (status != Gdiplus::Ok) return status;
+  }
+  wchar_t executable[MAX_PATH]{};
+  GetModuleFileNameW(nullptr, executable, MAX_PATH);
+  const auto exe_dir = std::filesystem::path(executable).parent_path();
+  std::vector<std::filesystem::path> candidates = {
+      exe_dir / L"data" / L"flutter_assets" / L"assets" / L"amiya_pet_atlas.png",
+      exe_dir / L"assets" / L"amiya_pet_atlas.png",
+      std::filesystem::current_path() / L"assets" / L"amiya_pet_atlas.png",
+      std::filesystem::current_path() / L"frontend" / L"assets" / L"amiya_pet_atlas.png",
+      exe_dir / L"data" / L"flutter_assets" / L"assets" / L"amiya_chibi.png",
+      exe_dir / L"assets" / L"amiya_chibi.png",
+      std::filesystem::current_path() / L"assets" / L"amiya_chibi.png",
+      std::filesystem::current_path() / L"frontend" / L"assets" / L"amiya_chibi.png",
+  };
+  for (const auto& candidate : candidates) {
+    std::error_code ec;
+    const bool found = std::filesystem::exists(candidate, ec);
+    if (ec) return Gdiplus::Win32Error;
+    if (!found) continue;
+    auto source = std::make_unique<Gdiplus::Image>(candidate.c_str());
+    const auto loaded = source->GetLastStatus();
+    if (loaded != Gdiplus::Ok) return loaded;
+    const bool atlas = candidate.filename() == L"amiya_pet_atlas.png";
+    if (atlas) {
+      const auto status = PreparePetAtlas(*source, window_width, pet_image_);
+      if (status != Gdiplus::Ok) return status;
+    } else {
+      pet_image_ = std::move(source);
+    }
+    pet_image_is_atlas_ = atlas;
+    return Gdiplus::Ok;
+  }
+  return Gdiplus::FileNotFound;
+}
+
+void FlutterWindow::ReleasePetGraphics() {
+  pet_image_.reset();
+  pet_image_is_atlas_ = false;
+  if (gdiplus_token_ != 0) {
+    Gdiplus::GdiplusShutdown(gdiplus_token_);
+    gdiplus_token_ = 0;
+  }
+}
+
 bool FlutterWindow::CreatePetWindow() {
   pet_enabled_ = ReadPetDword(L"Enabled", 1) != 0;
   pet_auto_mini_on_fullscreen_ = ReadPetDword(L"AutoMiniOnFullscreen", 1) != 0;
@@ -255,38 +304,6 @@ bool FlutterWindow::CreatePetWindow() {
   normal_y_ = static_cast<int>(ReadPetDword(L"NormalY", static_cast<DWORD>(-1)));
   normal_position_saved_ = ReadPetDword(L"NormalPositionSaved",
       normal_x_ != -1 && normal_y_ != -1 ? 1 : 0) != 0;
-
-  Gdiplus::GdiplusStartupInput startup_input;
-  if (Gdiplus::GdiplusStartup(&gdiplus_token_, &startup_input, nullptr) !=
-      Gdiplus::Ok) {
-    gdiplus_token_ = 0;
-  } else {
-    wchar_t executable[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, executable, MAX_PATH);
-    const auto exe_dir = std::filesystem::path(executable).parent_path();
-    // Search relative / bundle paths; 2x2 sprite atlas takes priority, chibi is fallback
-    std::vector<std::filesystem::path> candidates = {
-        exe_dir / L"data" / L"flutter_assets" / L"assets" / L"amiya_pet_atlas.png",
-        exe_dir / L"assets" / L"amiya_pet_atlas.png",
-        std::filesystem::current_path() / L"assets" / L"amiya_pet_atlas.png",
-        std::filesystem::current_path() / L"frontend" / L"assets" / L"amiya_pet_atlas.png",
-        exe_dir / L"data" / L"flutter_assets" / L"assets" / L"amiya_chibi.png",
-        exe_dir / L"assets" / L"amiya_chibi.png",
-        std::filesystem::current_path() / L"assets" / L"amiya_chibi.png",
-        std::filesystem::current_path() / L"frontend" / L"assets" / L"amiya_chibi.png",
-    };
-    for (const auto& candidate : candidates) {
-      std::error_code ec;
-      if (std::filesystem::exists(candidate, ec)) {
-        pet_image_ = std::make_unique<Gdiplus::Image>(candidate.c_str());
-        if (pet_image_->GetLastStatus() == Gdiplus::Ok) {
-          pet_image_is_atlas_ = candidate.filename() == L"amiya_pet_atlas.png";
-          break;
-        }
-        pet_image_.reset();
-      }
-    }
-  }
 
   WNDCLASSW window_class{};
   window_class.style = CS_DBLCLKS;  // Support double clicks without modal delay
@@ -307,6 +324,10 @@ bool FlutterWindow::CreatePetWindow() {
   if (!pet_window_) return false;
 
   if (pet_enabled_) {
+    if (LoadPetGraphics(GetPetFullWidth()) != Gdiplus::Ok) {
+      ReleasePetGraphics();
+      return false;
+    }
     SetTimer(pet_window_, kPetFullscreenTimer, 500, nullptr);
     SetTimer(pet_window_, kPetAnimationTimer, 40, nullptr);
     UpdatePetPlacement();
@@ -323,17 +344,24 @@ void FlutterWindow::DestroyPetWindow() {
     DestroyWindow(pet_window_);
     pet_window_ = nullptr;
   }
-  pet_image_.reset();
-  if (gdiplus_token_ != 0) {
-    Gdiplus::GdiplusShutdown(gdiplus_token_);
-    gdiplus_token_ = 0;
-  }
+  ReleasePetGraphics();
 }
 
-void FlutterWindow::ConfigurePet(bool enabled, float scale, int width, int height, bool auto_mini) {
+Gdiplus::Status FlutterWindow::ConfigurePet(bool enabled, float scale, int width,
+                                             int height, bool auto_mini) {
+  if (!pet_window_) return Gdiplus::Win32Error;
   const bool old_enabled = pet_enabled_;
+  const float next_scale = std::clamp(scale, 0.6f, 1.8f);
+  const int next_width = PetWidthAtScale(next_scale);
+  if (enabled && (!old_enabled || next_width != GetPetFullWidth())) {
+    const auto status = LoadPetGraphics(next_width);
+    if (status != Gdiplus::Ok) {
+      if (!old_enabled) ReleasePetGraphics();
+      return status;
+    }
+  }
   pet_enabled_ = enabled;
-  pet_scale_ = std::clamp(scale, 0.6f, 1.8f);
+  pet_scale_ = next_scale;
   pet_compact_width_ = std::clamp(width, 260, 560);
   pet_compact_height_ = std::clamp(height, 68, 160);
   pet_auto_mini_on_fullscreen_ = auto_mini;
@@ -342,13 +370,12 @@ void FlutterWindow::ConfigurePet(bool enabled, float scale, int width, int heigh
   SavePetDword(L"CompactWidth", static_cast<DWORD>(pet_compact_width_));
   SavePetDword(L"CompactHeight", static_cast<DWORD>(pet_compact_height_));
   SavePetDword(L"AutoMiniOnFullscreen", pet_auto_mini_on_fullscreen_ ? 1 : 0);
-  if (!pet_window_) return;
   if (pet_enabled_) {
-    ShowWindow(pet_window_, SW_SHOWNOACTIVATE);
     if (!old_enabled) {
       SetTimer(pet_window_, kPetFullscreenTimer, 500, nullptr);
       SetTimer(pet_window_, kPetAnimationTimer, pet_compact_ ? 125 : 40, nullptr);
     }
+    ShowWindow(pet_window_, SW_SHOWNOACTIVATE);
     UpdatePetPlacement();
     PaintPet();
   } else {
@@ -356,7 +383,11 @@ void FlutterWindow::ConfigurePet(bool enabled, float scale, int width, int heigh
     KillTimer(pet_window_, kPetFullscreenTimer);
     KillTimer(pet_window_, kPetAnimationTimer);
     ShowWindow(pet_window_, SW_HIDE);
+    ReleasePetGraphics();
+    pet_nodes_.clear();
   }
+  pet_ready_ = true;
+  return Gdiplus::Ok;
 }
 
 void FlutterWindow::UpdatePetPlacement() {
@@ -906,7 +937,8 @@ bool FlutterWindow::OnCreate() {
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) { HandleLifecycleCall(call, std::move(result)); });
 
-  CreatePetWindow();
+  pet_ready_ = CreatePetWindow();
+  if (!pet_ready_) pet_enabled_ = false;
 
   // Whether the tray icon exists decides whether the window may ever be hidden,
   // so the result is kept rather than assumed.
@@ -1123,6 +1155,10 @@ void FlutterWindow::HandleLifecycleCall(
   }
 
   if (method == "getPetSettings") {
+    if (!pet_ready_) {
+      result->Error("pet_graphics", "桌宠窗口或图集初始化失败");
+      return;
+    }
     flutter::EncodableMap settings;
     settings[flutter::EncodableValue("enabled")] =
         flutter::EncodableValue(pet_enabled_);
@@ -1171,7 +1207,11 @@ void FlutterWindow::HandleLifecycleCall(
         if (const auto* value = std::get_if<bool>(&auto_mini_item->second)) auto_mini = *value;
       }
     }
-    ConfigurePet(enabled, scale, width, height, auto_mini);
+    const auto status = ConfigurePet(enabled, scale, width, height, auto_mini);
+    if (status != Gdiplus::Ok) {
+      result->Error("pet_graphics", "桌宠资源加载失败，GDI+ 错误 " + std::to_string(status));
+      return;
+    }
     result->Success();
     return;
   }

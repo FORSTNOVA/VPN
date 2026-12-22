@@ -123,6 +123,7 @@ class _DesktopPetSettingsDialogState extends State<DesktopPetSettingsDialog> {
                                 'assets/amiya_pet_atlas.png',
                                 width: 240,
                                 height: 240,
+                                cacheWidth: (120 * MediaQuery.devicePixelRatioOf(context)).ceil() * 2,
                                 fit: BoxFit.fill,
                                 errorBuilder: (_, __, ___) => const Center(
                                   child: Icon(Icons.pets_rounded,

@@ -2,6 +2,7 @@ use super::{udp, Incident, IpDevice, TunDevice, TunnelHealth};
 use crate::{
     dialer::TargetAddr,
     inbound::mixed::sniff,
+    relay::RelayReader,
     router::{RouteResult, Router},
 };
 use futures_util::FutureExt;
@@ -20,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncBufReadExt, AsyncWriteExt, DuplexStream},
     sync::{mpsc, Semaphore},
     task::JoinSet,
     time::sleep,
@@ -377,6 +378,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
             let meter = crate::traffic::Meter::open(router, flow.src, app, false, target, &action);
             let mut remote = crate::traffic::MeteredStream(remote, meter);
             remote.write_all(&prefix).await?;
+            drop(prefix);
             // The client may wait for a reply before writing another byte.
             remote.flush().await?;
             crate::relay::copy(&mut stream, &mut remote).await?;
@@ -385,9 +387,11 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
     }
 }
 
+const TCP_WINDOW: usize = 256 * 1024;
+const BRIDGE_CHUNK: usize = 32 * 1024;
+
 fn listening_socket(dst: SocketAddr) -> io::Result<tcp::Socket<'static>> {
-    let buffer = || tcp::SocketBuffer::new(vec![0; 262144]);
-    let mut sock = tcp::Socket::new(buffer(), buffer());
+    let mut sock = tcp::Socket::new_growing(TCP_WINDOW);
     sock.listen(dst).map_err(io::Error::other)?;
     sock.set_timeout(Some(SmolDuration::from_secs(120)));
     sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
@@ -429,13 +433,14 @@ async fn tcp_flow(
     iface.update_ip_addrs(|a| a.push(IpCidr::new(flow.dst.ip().into(), 0)).unwrap());
     let mut sockets = SocketSet::new(vec![]);
     let handle = sockets.add(listening_socket(flow.dst)?);
-    let (bridge, client) = tokio::io::duplex(262144);
-    let (mut reader, mut writer) = tokio::io::split(bridge);
+    // TCP already owns the full advertised window. Bound the local handoff
+    // to one transfer per direction so a drained queue stays small after a burst.
+    let (bridge, client) = tokio::io::duplex(BRIDGE_CHUNK);
+    let (reader, mut writer) = tokio::io::split(bridge);
+    let mut reader = RelayReader::new(reader);
     let relay = handler.tcp(flow.src, flow.dst, client);
     tokio::pin!(relay);
     let (mut started, mut finished, mut sent_fin, mut received_fin) = (false, false, false, false);
-    let mut downstream = vec![0u8; 32768];
-    let mut upstream = vec![0u8; 32768];
     // The dispatcher enqueues the initial SYN before spawning us.
     dev.received.push_back(input.recv().await.ok_or_else(|| {
         io::Error::new(
@@ -476,37 +481,40 @@ async fn tcp_flow(
                 sock.state(),
                 tcp::State::Established | tcp::State::CloseWait
             );
-            let n = if sock.can_recv() {
-                sock.peek_slice(&mut upstream).map_err(io::Error::other)?
-            } else {
-                0
-            };
-            if started && !sock.may_recv() && n == 0 && !received_fin {
+            if started && !sock.may_recv() && !received_fin {
                 writer.shutdown().await?;
                 received_fin = true;
             }
-            let space = downstream
-                .len()
-                .min(sock.send_capacity() - sock.send_queue());
+            let can_send = sock.can_send() && !sent_fin;
+            let space = BRIDGE_CHUNK.min(sock.send_capacity() - sock.send_queue());
+            // Peek only the contiguous part. A cancelled write leaves the ring
+            // untouched, and a partial write consumes exactly the accepted bytes.
+            let upstream = if sock.can_recv() {
+                sock.peek(BRIDGE_CHUNK).map_err(io::Error::other)?
+            } else {
+                &[]
+            };
             tokio::select! {
                 result = &mut relay, if started && !finished => {
                     finished = true;
                     result?;
                 }
-                count = writer.write(&upstream[..n]), if n > 0 => {
+                count = writer.write(upstream), if !upstream.is_empty() => {
                     let count = count?;
                     if count == 0 {
                         return Err(io::ErrorKind::WriteZero.into());
                     }
-                    sock.recv_slice(&mut upstream[..count]).map_err(io::Error::other)?;
+                    sock.recv(|_| (count, ())).map_err(io::Error::other)?;
                 }
-                count = reader.read(&mut downstream[..space]), if sock.can_send() && !sent_fin => {
-                    let count = count?;
-                    if count == 0 {
+                data = reader.fill_up_to(space), if can_send => {
+                    let data = data?;
+                    if data.is_empty() {
                         sock.close();
                         sent_fin = true;
                     } else {
-                        sock.send_slice(&downstream[..count]).map_err(io::Error::other)?;
+                        let sent = sock.send_slice(data).map_err(io::Error::other)?;
+                        debug_assert_eq!(sent, data.len());
+                        reader.consume(sent);
                     }
                 }
                 packet = input.recv() => {
@@ -546,6 +554,15 @@ mod tests {
 
     // Start at sequence 0. The SYN consumes one byte of sequence space.
     fn client_segment(flow: Flow, ack: Option<TcpSeqNumber>, payload: &[u8]) -> Vec<u8> {
+        client_segment_at(flow, ack, 0, payload)
+    }
+
+    fn client_segment_at(
+        flow: Flow,
+        ack: Option<TcpSeqNumber>,
+        offset: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let tcp = TcpRepr {
             src_port: flow.src.port(),
             dst_port: flow.dst.port(),
@@ -554,7 +571,7 @@ mod tests {
             } else {
                 TcpControl::Syn
             },
-            seq_number: TcpSeqNumber(i32::from(ack.is_some())),
+            seq_number: TcpSeqNumber(i32::from(ack.is_some())) + offset,
             ack_number: ack,
             window_len: 65535,
             window_scale: None,
@@ -594,6 +611,107 @@ mod tests {
             &caps,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn tcp_growth_preserves_wrapped_out_of_order_bytes_and_window() {
+        let flow = tcp_test_flow();
+        let mut dev = IpDevice::default();
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| a.push(IpCidr::new(flow.dst.ip().into(), 0)).unwrap());
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(listening_socket(flow.dst).unwrap());
+        let socket = sockets.get::<tcp::Socket>(handle);
+        assert_eq!(socket.recv_capacity(), TCP_WINDOW);
+        assert_eq!(socket.send_capacity(), TCP_WINDOW);
+        dev.received.push_back(client_segment(flow, None, &[]));
+        iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
+        let syn_ack = dev.transmitted.pop_front().unwrap();
+        let reply = server_segment(&syn_ack);
+        assert_eq!(reply.window_len, u16::MAX);
+        let ack = Some(reply.seq_number + 1);
+        let bytes: Vec<u8> = (0..9200).map(|i| (i % 251) as u8).collect();
+        for start in [0, 1000, 2000] {
+            dev.received.push_back(client_segment_at(
+                flow,
+                ack,
+                start,
+                &bytes[start..start + 1000],
+            ));
+        }
+        iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
+        let mut received = vec![0; bytes.len()];
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(socket.recv_slice(&mut received[..2700]).unwrap(), 2700);
+        // The first out-of-order block wraps around 4 KiB. The next block
+        // forces growth while both the hole and 300 unread bytes remain.
+        for (start, end) in [
+            (3800, 4700),
+            (8700, 9200),
+            (3000, 3800),
+            (4700, 6000),
+            (6000, 7350),
+            (7350, 8700),
+        ] {
+            dev.received
+                .push_back(client_segment_at(flow, ack, start, &bytes[start..end]));
+            iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
+        }
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(socket.recv_slice(&mut received[2700..]).unwrap(), 6500);
+        assert_eq!(received, bytes);
+        assert_eq!(socket.recv_capacity(), TCP_WINDOW);
+        assert_eq!(
+            socket.send_slice(&vec![1; TCP_WINDOW + 1]).unwrap(),
+            TCP_WINDOW
+        );
+        assert!(!socket.can_send());
+    }
+
+    #[test]
+    fn idle_tcp_preserves_reassembly_then_accepts_data_after_reclaim() {
+        let flow = tcp_test_flow();
+        let mut dev = IpDevice::default();
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut dev,
+            SmolInstant::ZERO,
+        );
+        iface.update_ip_addrs(|a| a.push(IpCidr::new(flow.dst.ip().into(), 0)).unwrap());
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(listening_socket(flow.dst).unwrap());
+        dev.received.push_back(client_segment(flow, None, &[]));
+        iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
+        let ack = Some(server_segment(&dev.transmitted.pop_front().unwrap()).seq_number + 1);
+        dev.received.push_back(client_segment(flow, ack, &[]));
+        dev.received
+            .push_back(client_segment_at(flow, ack, 4, b"tail"));
+        iface.poll(SmolInstant::ZERO, &mut dev, &mut sockets);
+        assert!(!sockets.get::<tcp::Socket>(handle).can_recv());
+        for (seconds, offset, payload, expected) in [
+            (31, 0, b"head", b"headtail".as_slice()),
+            (62, 8, b"more", b"more".as_slice()),
+        ] {
+            dev.transmitted.clear();
+            let now = SmolInstant::from_secs(seconds);
+            iface.poll(now, &mut dev, &mut sockets);
+            let probe = dev.transmitted.pop_front().unwrap();
+            assert_eq!(server_segment(&probe).payload, &[0]);
+            dev.received
+                .push_back(client_segment_at(flow, ack, offset, payload));
+            iface.poll(now, &mut dev, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            let mut data = [0u8; 8];
+            let len = socket.recv_slice(&mut data).unwrap();
+            assert_eq!(&data[..len], expected);
+            assert_eq!(socket.recv_capacity(), TCP_WINDOW);
+            // Flush delayed ACKs before the next keep-alive.
+            iface.poll(now + SmolDuration::from_millis(50), &mut dev, &mut sockets);
+        }
     }
 
     #[test]

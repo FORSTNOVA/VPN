@@ -1,5 +1,5 @@
 //! Drive the actual TUN dispatcher with a memory peer. A slow receiver can fill
-//! both 256 KiB buffers and exercise TCP window scaling near a zero window.
+//! the bridge and the 256 KiB TCP window, exercising scaling near a zero window.
 //! No platform VPN, external proxy or network access is required.
 
 use smartvpn_engine::{

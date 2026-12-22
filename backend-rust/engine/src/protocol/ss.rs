@@ -699,29 +699,38 @@ impl UdpPacketSocket for ShadowsocksUdpSocket {
         })
     }
 
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let mut pkt = vec![0u8; 65535];
-            let n = match &self.carrier {
-                SsUdpCarrier::Direct(sock) => sock.recv(&mut pkt).await?,
+            let mut direct;
+            let mut chained = Vec::new();
+            let pkt = match &self.carrier {
+                SsUdpCarrier::Direct(sock) => {
+                    let (wire, n) = crate::relay::ReadBlock::recv_udp(sock).await?;
+                    direct = wire;
+                    &mut direct.bytes[..n]
+                }
                 SsUdpCarrier::Relay(relay) => {
-                    let (n, _) = relay.recv_from(&mut pkt).await?;
-                    n
+                    let (n, _) = relay
+                        .recv_into(crate::dialer::UdpBuffer::packet(&mut chained))
+                        .await?;
+                    &mut chained[..n]
                 }
             };
+            let n = pkt.len();
+            let buf = output.prepare(n);
             let plain = match &self.session {
                 UdpSession::Sip022(session) => {
-                    return session.decode(self.cipher, &mut pkt[..n], buf).await;
+                    return session.decode(self.cipher, pkt, buf).await;
                 }
                 UdpSession::Legacy(key) => {
                     let key_len = self.cipher.key_len();
                     if n < key_len + TAG_LEN {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated Shadowsocks UDP packet"));
                     }
-                    let (salt, rest) = pkt[..n].split_at_mut(key_len);
+                    let (salt, rest) = pkt.split_at_mut(key_len);
                     let subkey = derive_subkey(key, salt, key_len)?;
                     let (plain, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
                     AeadCipher::new(self.cipher, &subkey).decrypt_in_place_slice(plain, tag)?;

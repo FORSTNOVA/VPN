@@ -22,17 +22,18 @@ pub(super) async fn open_relay(
     relay.connect(client).await?;
     let peer = relay.local_addr()?;
     let worker = tokio::spawn(async move {
-        let mut outbound = vec![0; 65536];
-        let mut inbound = vec![0; 65536];
+        let mut inbound = Vec::new();
         let forward = async {
             loop {
-                let n = relay.recv(&mut outbound).await?;
-                packets.send_to(&outbound[..n], &remote).await?;
+                let (outbound, n) = crate::relay::ReadBlock::recv_udp(&relay).await?;
+                packets.send_to(&outbound.bytes[..n], &remote).await?;
             }
         };
         let reverse = async {
             loop {
-                let (n, _) = packets.recv_from(&mut inbound).await?;
+                let (n, _) = packets
+                    .recv_into(crate::dialer::UdpBuffer::packet(&mut inbound))
+                    .await?;
                 relay.send(&inbound[..n]).await?;
             }
         };

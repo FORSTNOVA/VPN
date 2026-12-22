@@ -139,7 +139,7 @@ extension _ConnectPage on _HomePageState {
             ),
       statusIcon: _statusIcon,
       busy: _busy,
-      serviceReady: _port != null || widget.serviceRequest != null,
+      serviceReady: _serviceReady,
       probe: _ControlGrid.actions(children: [
         hops.isEmpty
             ? Tooltip(
@@ -202,7 +202,7 @@ extension _ConnectPage on _HomePageState {
       ],
       ..._quotaWarnings(),
       // 3. Compact Real Telemetry Row (Shown when kernel is active or telemetry available)
-      if (_connected && _traffic.available) ...[
+      if (_connected && _overviewTraffic.available) ...[
         const SizedBox(height: 14),
         _Panel(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -210,11 +210,11 @@ extension _ConnectPage on _HomePageState {
             children: [
               Expanded(
                 child: _Stats(items: [
-                  ('上行速率', rateLabel(_traffic.uploadRate)),
-                  ('下行速率', rateLabel(_traffic.downloadRate)),
-                  ('本次上行', byteLabel(_traffic.uploadTotal)),
-                  ('本次下行', byteLabel(_traffic.downloadTotal)),
-                  ('当前连接', '${_traffic.connectionCount}'),
+                  ('上行速率', rateLabel(_overviewTraffic.uploadRate)),
+                  ('下行速率', rateLabel(_overviewTraffic.downloadRate)),
+                  ('本次上行', byteLabel(_overviewTraffic.uploadTotal)),
+                  ('本次下行', byteLabel(_overviewTraffic.downloadTotal)),
+                  ('当前连接', '${_overviewTraffic.connectionCount}'),
                 ]),
               ),
               IconButton(
@@ -238,6 +238,7 @@ extension _ConnectPage on _HomePageState {
               child: Image.asset(
                 'assets/amiya_chibi.png',
                 height: 52,
+                cacheHeight: (52 * MediaQuery.devicePixelRatioOf(context)).ceil(),
                 fit: BoxFit.contain,
                 errorBuilder: (_, __, ___) => const Icon(
                   Icons.hub_outlined,

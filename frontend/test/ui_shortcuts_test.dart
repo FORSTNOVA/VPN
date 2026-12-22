@@ -17,12 +17,32 @@ class _Service {
   final disconnect = Completer<Map<String, dynamic>>();
 
   final Map<String, dynamic> state;
+  final trafficRequests = <String>[];
+  List<Map<String, dynamic>> connections = const [];
+  Completer<void>? pendingTraffic;
   final patches = <Map<String, dynamic>>[];
   final probe = Completer<Map<String, dynamic>>();
   late Map<String, dynamic> Function(Map<String, dynamic>) warp;
 
   Future<Map<String, dynamic>> request(String method, String route,
       {Map<String, dynamic>? body}) async {
+    if (method == 'GET' &&
+        (route == '/api/traffic' || route == '/api/traffic?view=summary')) {
+      trafficRequests.add(route);
+      await pendingTraffic?.future;
+      return {
+        'available': true,
+        'uploadTotal': 10,
+        'downloadTotal': 20,
+        'uploadRate': 1,
+        'downloadRate': 2,
+        'connectionCount': connections.length,
+        if (route == '/api/traffic') ...{
+          'shownCount': connections.length,
+          'connections': connections,
+        },
+      };
+    }
     return switch ((method, route)) {
       ('GET', '/api/state') => state,
       ('POST', '/api/connect') => await connect.future,
@@ -219,6 +239,92 @@ void main() {
     expect(find.text('未识别（unrecognised-mode）'), findsOneWidget);
     await tap(tester, nav('线路'));
     expect(find.text('智能选路 · 未识别（unrecognised-mode）'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('overview only polls totals and live rows are built on demand',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connected': true});
+    expect(service.trafficRequests, ['/api/traffic?view=summary']);
+    service.connections = List.generate(1000,
+        (i) => {'target': 'target-$i.test', 'network': 'tcp', 'process': 'app'});
+    await tap(tester, nav('流量'));
+    expect(service.trafficRequests.last, '/api/traffic');
+    expect(find.text('共 1000 条连接'), findsOneWidget);
+    expect(find.text('target-999.test', skipOffstage: false), findsNothing);
+    final list = find.byType(ListView);
+    await tester.drag(list, const Offset(0, -1300));
+    await tester.pumpAndSettle();
+    final built = find.textContaining('target-', skipOffstage: false).evaluate();
+    expect(built.length, inInclusiveRange(1, 30));
+    await tap(tester, nav('总览'));
+    expect(service.trafficRequests.last, '/api/traffic?view=summary');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('an in-flight summary cannot replace details after navigation',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connected': true});
+    service.connections = [
+      {'target': 'active.test', 'network': 'tcp'}
+    ];
+    final pending = Completer<void>();
+    service.pendingTraffic = pending;
+    await tester.pump(const Duration(seconds: 2));
+    await tap(tester, nav('流量'));
+    expect(service.trafficRequests.last, '/api/traffic?view=summary');
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(service.trafficRequests.last, '/api/traffic');
+    expect(find.text('共 1 条连接'), findsOneWidget);
+    await tester.drag(find.byType(ListView), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('暂停').hitTestable());
+    await tester.pumpAndSettle();
+    final previous = service.trafficRequests.length;
+    await tester.pump(const Duration(seconds: 5));
+    expect(service.trafficRequests, hasLength(previous));
+    await tester.tap(find.text('继续').hitTestable());
+    await tester.pumpAndSettle();
+    expect(service.trafficRequests.last, '/api/traffic');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('paused manual refresh coalesces repeated clicks during a read',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connected': true});
+    await tap(tester, nav('流量'));
+    await tester.drag(find.byType(ListView), const Offset(0, -700));
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('暂停').hitTestable());
+    final before = service.trafficRequests.length;
+    service.pendingTraffic = Completer<void>();
+    final refresh = find.text('刷新').hitTestable().last;
+    for (var i = 0; i < 3; i++) {
+      await tester.tap(refresh);
+      await tester.pump();
+    }
+    expect(service.trafficRequests, hasLength(before + 1));
+    service.pendingTraffic!.complete();
+    await tester.pumpAndSettle();
+    expect(service.trafficRequests.skip(before),
+        ['/api/traffic', '/api/traffic']);
+    await tester.pump(const Duration(seconds: 6));
+    expect(service.trafficRequests, hasLength(before + 2));
+    expect(find.text('继续'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('hidden overview stops polling and resumes with totals only',
+      (tester) async {
+    final service = await _pumpHome(tester, {'connected': true});
+    final before = service.trafficRequests.length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 8));
+    expect(service.trafficRequests, hasLength(before));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(service.trafficRequests.skip(before), ['/api/traffic?view=summary']);
     expect(tester.takeException(), isNull);
   });
 

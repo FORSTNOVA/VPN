@@ -290,6 +290,56 @@ impl OutboundDialer for DirectDialer {
     }
 }
 
+/// A fixed caller supplies its own capacity. TUN and chained transports
+/// only need storage once a frame header or a whole datagram has arrived.
+pub enum UdpBuffer<'a> {
+    Fixed(&'a mut [u8]),
+    Packet(&'a mut Vec<u8>),
+}
+
+impl<'a> UdpBuffer<'a> {
+    /// Keep common MTU-sized packets reusable without pinning rare large
+    /// datagrams for the rest of a session.
+    pub fn packet(out: &'a mut Vec<u8>) -> Self {
+        if out.capacity() > 4096 {
+            *out = Vec::new();
+        }
+        Self::Packet(out)
+    }
+
+    /// Read exactly one length-delimited frame. Even a short fixed buffer
+    /// must consume its frame before another receive can use this stream.
+    pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+        self,
+        reader: &mut R,
+        len: u16,
+        protocol: &str,
+    ) -> io::Result<usize> {
+        let len = usize::from(len);
+        let buf = self.prepare(len);
+        if len > buf.len() {
+            let mut discard = crate::relay::ReadBlock::acquire();
+            reader.read_exact(&mut discard.bytes[..len]).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("receive buffer too small for {protocol} packet"),
+            ));
+        }
+        reader.read_exact(&mut buf[..len]).await?;
+        Ok(len)
+    }
+
+    pub fn prepare(self, len: usize) -> &'a mut [u8] {
+        match self {
+            Self::Fixed(out) => out,
+            Self::Packet(out) => {
+                out.resize(len, 0);
+                out
+            }
+        }
+    }
+}
+
 /// A packet-oriented outbound session. Each receive preserves one datagram boundary.
 pub trait UdpPacketSocket: Send + Sync {
     fn send_to<'a>(
@@ -297,8 +347,17 @@ pub trait UdpPacketSocket: Send + Sync {
         payload: &'a [u8],
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>>;
-    fn recv_from<'a>(&'a self, buf: &'a mut [u8])
-        -> BoxFuture<'a, io::Result<(usize, TargetAddr)>>;
+    fn recv_into<'a>(
+        &'a self,
+        output: UdpBuffer<'a>,
+    ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>>;
+
+    fn recv_from<'a>(
+        &'a self,
+        buf: &'a mut [u8],
+    ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
+        self.recv_into(UdpBuffer::Fixed(buf))
+    }
 }
 
 pub trait OutboundUdpDialer: Send + Sync {
@@ -309,6 +368,40 @@ pub trait OutboundUdpDialer: Send + Sync {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn udp_frame_storage_preserves_boundaries_and_releases_large_packets() {
+        let mut stream = &b"firstok"[..];
+        let mut short = [0; 3];
+        let err = UdpBuffer::Fixed(&mut short)
+            .read_frame(&mut stream, 5, "fixture")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(short, [0; 3]);
+        let mut data = Vec::new();
+        UdpBuffer::packet(&mut data)
+            .read_frame(&mut stream, 2, "fixture")
+            .await
+            .unwrap();
+        assert_eq!(data, b"ok");
+        let packet = vec![7; u16::MAX as usize];
+        UdpBuffer::packet(&mut data)
+            .read_frame(&mut packet.as_slice(), u16::MAX, "fixture")
+            .await
+            .unwrap();
+        assert_eq!(data, packet);
+        UdpBuffer::packet(&mut data)
+            .read_frame(&mut stream, 0, "fixture")
+            .await
+            .unwrap();
+        assert_eq!(data.capacity(), 0);
+        let err = UdpBuffer::packet(&mut data)
+            .read_frame(&mut stream, 1, "fixture")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[tokio::test]
     async fn connect_prefers_first_ipv4_and_enables_keepalive() {

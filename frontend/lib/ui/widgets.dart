@@ -7,25 +7,29 @@ class _PageBody extends StatelessWidget {
 
   final List<Widget> children;
 
-  @override
-  Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
-    return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(
+  static EdgeInsets insets(bool narrow) => EdgeInsets.fromLTRB(
         narrow ? 14 : 28,
         narrow ? 12 : 20,
         narrow ? 14 : 28,
         32,
-      ),
-      child: Center(
+      );
+
+  static Widget constrained(Widget child) => Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: children,
-          ),
+          child: child,
         ),
-      ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    return SingleChildScrollView(
+      padding: insets(narrow),
+      child: constrained(Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      )),
     );
   }
 }

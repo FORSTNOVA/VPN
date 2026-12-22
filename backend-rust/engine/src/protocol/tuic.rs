@@ -256,9 +256,9 @@ impl UdpPacketSocket for Association {
             Ok(payload.len())
         })
     }
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let packet = self
@@ -274,6 +274,7 @@ impl UdpPacketSocket for Association {
                 WindAddr::IPv6(ip, p) => TargetAddr::Ip((ip, p).into()),
             };
             let n = packet.payload.len();
+            let buf = output.prepare(n);
             if n > buf.len() {
                 return Err(io::Error::other("TUIC receive buffer too small"));
             }

@@ -10,6 +10,15 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The connection monitor needs rows. The home page and tray only need counters.
+pub fn summary_requested(view: Option<&str>) -> Result<bool> {
+    match view {
+        None => Ok(false),
+        Some("summary") => Ok(true),
+        Some(_) => Err("invalid traffic view".into()),
+    }
+}
+
 fn sweep(ledger: &mut Ledger, days: i64, save: bool) -> Result<u64> {
     if !(0..=3650).contains(&days) {
         return Err("invalid retention".into());

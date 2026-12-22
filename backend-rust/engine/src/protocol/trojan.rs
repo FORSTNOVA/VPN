@@ -121,9 +121,9 @@ impl UdpPacketSocket for TrojanUdpSocket {
         })
     }
 
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut r = self.reader.lock().await;
@@ -136,16 +136,9 @@ impl UdpPacketSocket for TrojanUdpSocket {
                     "invalid Trojan UDP framing",
                 ));
             }
-            let len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-            if len > buf.len() {
-                let mut discard = vec![0u8; len];
-                r.read_exact(&mut discard).await?;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "receive buffer too small for Trojan UDP packet",
-                ));
-            }
-            r.read_exact(&mut buf[..len]).await?;
+            let len = output
+                .read_frame(&mut *r, u16::from_be_bytes([hdr[0], hdr[1]]), "Trojan UDP")
+                .await?;
             Ok((len, addr))
         })
     }

@@ -2,21 +2,21 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可以导入多个订阅，为网站或应用分组指定直连、单个节点或 2–8 跳代理链。Windows 支持系统代理和 TUN，Android 通过系统 VPN 接管流量。
 
-## 下载 v0.5.4-dev.57（预发布）
+## 下载 v0.5.4-dev.58（预发布）
 
 | 当前环境 | 下载 | 安装方法 |
 |---|---|---|
-| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.57/SmartVPN-0.5.4-dev.57-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，再运行 `smartvpn_windows.exe` |
-| Android ARM64，dev.50 普通版或 dev.56 原签名覆盖升级包 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.57/SmartVPN-0.5.4-dev.57-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
-| Android ARM64，全新安装 | [同一份原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.57/SmartVPN-0.5.4-dev.57-android-arm64-dev50-upgrade.apk) | 安装后请继续选用 dev.50 原签名升级包 |
+| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，再运行 `smartvpn_windows.exe` |
+| Android ARM64，dev.50 普通版、dev.56 原签名专用包或 dev.57 原签名版 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
+| Android ARM64，全新安装 | [同一份原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 安装后请继续选用 dev.50 原签名升级包 |
 
 **已安装 dev.51–56 普通版或并行版的用户，请保留现有应用并等候同签名更新。** 本次 APK 与 dev.51–56 普通版包名相同、签名不同，无法覆盖。并行版包名独立，本次 APK 不会更新或读取并行版的数据。dev.56 的原签名专用包文件名含 `dev50-upgrade`，可以直接升级。
 
-[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.57/SmartVPN-0.5.4-dev.57-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.57) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.57/CHANGELOG.md)
+[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.58) · [对应源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.58) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.58/CHANGELOG.md)
 
 ### 可选迁移到并行版（dev.56）
 
-仅在需要独立应用时使用[并行版](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56)。dev.50 用户可直接覆盖升级至 dev.57，再在「诊断与工具 → 备份与迁移」导出加密备份，在并行版中恢复。下列只读 Root 迁移仅适用于仍运行 dev.50 的设备。
+仅在需要独立应用时使用[并行版](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56)。dev.50 用户可直接覆盖升级至 dev.58，再在「诊断与工具 → 备份与迁移」导出加密备份，在并行版中恢复。下列只读 Root 迁移仅适用于仍运行 dev.50 的设备。
 
 1. 保留原版 dev.50。先在旧版「订阅 → 分享订阅」中确认能取得原始链接，妥善保管，勿上传截图或发给他人。
 2. 断开旧版的 VPN，打开「SmartVPN 并行版 → 诊断与工具 → 备份与迁移 → Root 迁移 dev.50」。设置至少 10 个字符的回滚口令，点击「授权只读并预览」。
@@ -30,10 +30,12 @@ Root 入口仅识别当前 Android 用户下官方发布的 `com.smartvpn.client
 
 在 Windows 或 Android 的「工具 → 备份与迁移」选择导出或恢复 `.svpn` 文件。恢复前会预览来源和内容，确认后替换本机配置。仅保留最近一次恢复前的加密副本，使用该次恢复口令。请把日常备份另存到安全位置，口令丢失无法找回。跨平台恢复后请核对应用分组、连接模式和局域网共享，应用包名和 Windows 进程名不会自动转换。
 
-dev.57 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 116，使用 dev.50 的签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
+dev.58 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 117，使用 dev.50 的签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
 
 ### 近期更新
 
+- **连接内存（dev.58）**　TCP 收发缓冲区按需增长，保活时释放已排空的空间。转发时复用读缓冲区，Android 按实际包长保存排队的数据包，减少多连接和小包密集场景下的内存占用。
+- **流量与显示（dev.58）**　总览和 Windows 桌宠只读取流量汇总，打开「流量」时再加载连接明细。列表按可见范围构建，离开页面后释放历史查询结果。总览图片和桌宠图集按显示大小加载，关闭桌宠时释放图形资源。
 - **代理链与传输（dev.57）**　健康的前置节点可先建立连接，慢速备用节点在后台继续检查。SOCKS5 控制连接中断时及时释放对应 UDP 会话。支持会话恢复的标准 TLS 连接可在同一出站复用会话票据。Windows 改进多进程共用端口时的分流与流量归属。
 - **总览与线路（dev.57）**　新增雪山通信站主题，区分已接管、已阻断和恢复中等状态。线路页分开标记实际前置、出口和手动选择，支持分段诊断。状态环和线路点亮遵循系统减少动画设置。[界面素材与许可](frontend/assets/README.md)
 - **选路、传输与诊断（dev.56）**　在「诊断与工具」测试大文件上传、下载和双向并发，查看故障前后的流量曲线并导出脱敏报告。在「线路」查看固定出口双源核验结果和节点分段诊断，在「流量」核对前置用量和历史占用。严格拦截、经济优先和历史自动整理默认关闭。测速、诊断与订阅更新支持查看进度和取消。
@@ -113,7 +115,7 @@ dev.57 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 116�
 
 ## 构建与测试
 
-要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.56 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.56)。在仓库根目录的 PowerShell 中执行：
+要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.58 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.58)。在仓库根目录的 PowerShell 中执行以下命令。
 
 ```powershell
 # Rust 单元测试
