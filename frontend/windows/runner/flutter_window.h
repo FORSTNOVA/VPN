@@ -21,16 +21,17 @@
 // icon that keeps the window reachable once it has been hidden.
 class FlutterWindow : public Win32Window {
  public:
-  static constexpr int kPetBaseWidth = 280;
+  static constexpr int kPetBaseWidth = kDesktopPetWidth;
   static constexpr int kPetBaseHeight = 410;
 
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
-  int GetPetFullWidth() const {
-    return std::clamp(static_cast<int>(kPetBaseWidth * pet_scale_), 160, 560);
+  static int PetWidthAtScale(float scale) {
+    return std::clamp(static_cast<int>(kPetBaseWidth * scale), 160, 560);
   }
+  int GetPetFullWidth() const { return PetWidthAtScale(pet_scale_); }
   int GetPetFullHeight() const {
     return std::clamp(static_cast<int>(kPetBaseHeight * pet_scale_), 240, 800);
   }
@@ -59,7 +60,9 @@ class FlutterWindow : public Win32Window {
                            std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   bool CreatePetWindow();
   void DestroyPetWindow();
-  void ConfigurePet(bool enabled, float scale, int width, int height, bool auto_mini);
+  Gdiplus::Status LoadPetGraphics(int window_width);
+  void ReleasePetGraphics();
+  Gdiplus::Status ConfigurePet(bool enabled, float scale, int width, int height, bool auto_mini);
   void UpdatePetPlacement();
   void UpdatePetAnimation();
   void TriggerPetClick();
@@ -86,6 +89,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<Gdiplus::Image> pet_image_;
   bool pet_image_is_atlas_ = false;
   bool pet_enabled_ = true;
+  bool pet_ready_ = false;
   float pet_scale_ = 1.0f;
   bool pet_auto_mini_on_fullscreen_ = true;
   bool pet_compact_ = false;

@@ -336,7 +336,8 @@ impl Control {
                 }));
             }
         }
-        let doc = json!({"connections":rows, "uploadTotal":up, "downloadTotal":down});
+        let mut doc = json!({"uploadTotal":up, "downloadTotal":down});
+        doc["connections"] = Value::Array(rows);
         if let Some(record) = record {
             record(&doc)?;
             self.router.traffic.acknowledge(&completed);
@@ -654,6 +655,23 @@ impl TunnelDataPlane for Windows {
             self.health.note(Incident::Stopped, None, 0);
         }
         Ok(())
+    }
+    fn traffic_totals(&self) -> Result<(u64, u64, usize)> {
+        Ok(self
+            .kernel
+            .as_ref()
+            .context("disconnected")?
+            .state
+            .router
+            .traffic
+            .totals())
+    }
+    fn connections(&self) -> Result<Value> {
+        self.kernel
+            .as_ref()
+            .context("disconnected")?
+            .state
+            .connections(None)
     }
     fn sample_connections(&self, record: &mut dyn FnMut(&Value) -> Result<()>) -> Result<()> {
         self.kernel.as_ref().context("disconnected")?.state.connections(Some(record))?;

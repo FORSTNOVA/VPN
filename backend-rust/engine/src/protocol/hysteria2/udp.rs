@@ -219,9 +219,9 @@ impl UdpPacketSocket for PacketSocket {
         })
     }
 
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut receiver = self.receiver.lock().await;
@@ -231,6 +231,7 @@ impl UdpPacketSocket for PacketSocket {
                     reason = self.session.conn.closed() => return Err(reason.into()),
                 };
                 if let Some((addr, payload)) = receiver.assemble(frame).await? {
+                    let buf = output.prepare(payload.len());
                     if payload.len() > buf.len() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,

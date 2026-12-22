@@ -489,18 +489,26 @@ impl UdpPacketSocket for Udp {
             }
         })
     }
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            let (n, addr) = tokio::select! {
+            let (block, n, addr) = tokio::select! {
                 result = std::future::poll_fn(|cx| {
-                    if let Poll::Ready(r) = self.v4.poll_recv_from(cx,buf) { return Poll::Ready(r); }
-                    self.v6.poll_recv_from(cx,buf)
+                    let mut block = crate::relay::ReadBlock::acquire();
+                    let (n, addr) = match self.v4.poll_recv_from(cx, &mut block.bytes) {
+                        Poll::Ready(result) => result?,
+                        Poll::Pending => std::task::ready!(self.v6.poll_recv_from(cx, &mut block.bytes))?,
+                    };
+                    Poll::Ready(Ok::<_, io::Error>((block, n, addr)))
                 }) => result?,
                 reason = self.session.stopped.clone() => return Err(io::Error::other(reason)),
             };
+            let dst = output.prepare(n).get_mut(..n).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "WARP receive buffer too small")
+            })?;
+            dst.copy_from_slice(&block.bytes[..n]);
             Ok((n, TargetAddr::Ip(addr)))
         })
     }
@@ -576,12 +584,16 @@ mod tests {
                 self.sock.send(pkt).await
             })
         }
-        fn recv_from<'a>(
+        fn recv_into<'a>(
             &'a self,
-            buf: &'a mut [u8],
+            output: crate::dialer::UdpBuffer<'a>,
         ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
             Box::pin(
-                async move { Ok((self.sock.recv(buf).await?, TargetAddr::Ip(self.destination))) },
+                async move {
+                    let (block, n) = crate::relay::ReadBlock::recv_udp(&self.sock).await?;
+                    output.prepare(n)[..n].copy_from_slice(&block.bytes[..n]);
+                    Ok((n, TargetAddr::Ip(self.destination)))
+                },
             )
         }
     }

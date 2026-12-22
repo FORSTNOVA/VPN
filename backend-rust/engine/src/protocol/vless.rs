@@ -327,9 +327,9 @@ impl UdpPacketSocket for VlessUdpSocket {
         })
     }
 
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             loop {
@@ -338,16 +338,9 @@ impl UdpPacketSocket for VlessUdpSocket {
                     if let Some(r) = r_guard.as_mut() {
                         let mut len_buf = [0u8; 2];
                         r.read_exact(&mut len_buf).await?;
-                        let len = u16::from_be_bytes(len_buf) as usize;
-                        if len > buf.len() {
-                            let mut discard = vec![0u8; len];
-                            r.read_exact(&mut discard).await?;
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "receive buffer too small for VLESS UDP packet",
-                            ));
-                        }
-                        r.read_exact(&mut buf[..len]).await?;
+                        let len = output
+                            .read_frame(r, u16::from_be_bytes(len_buf), "VLESS UDP")
+                            .await?;
                         let peer = self
                             .state
                             .lock()

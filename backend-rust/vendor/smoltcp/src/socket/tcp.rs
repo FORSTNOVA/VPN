@@ -420,6 +420,9 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
+    // Zero for caller-supplied fixed storage. Growing sockets negotiate their
+    // full window before allocating either ring.
+    buffer_limit: usize,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -497,14 +500,29 @@ pub struct Socket<'a> {
 const DEFAULT_MSS: usize = 536;
 
 impl<'a> Socket<'a> {
-    #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
     where
         T: Into<SocketBuffer<'a>>,
     {
-        let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
-        let rx_capacity = rx_buffer.capacity();
+        Self::with_buffers(rx_buffer.into(), tx_buffer.into(), 0)
+    }
+
+    /// Allocate each TCP ring on demand, up to `capacity` bytes per direction.
+    /// The advertised receive window is the same as for fixed buffers of that size.
+    #[cfg(feature = "alloc")]
+    pub fn new_growing(capacity: usize) -> Socket<'static> {
+        let empty = || SocketBuffer::new(alloc::vec::Vec::new());
+        Socket::with_buffers(empty(), empty(), capacity)
+    }
+
+    #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
+    fn with_buffers(
+        rx_buffer: SocketBuffer<'a>,
+        tx_buffer: SocketBuffer<'a>,
+        buffer_limit: usize,
+    ) -> Socket<'a> {
+        let rx_capacity = rx_buffer.capacity().max(buffer_limit);
 
         // From RFC 1323:
         // [...] the above constraints imply that 2 * the max window size must be less
@@ -523,6 +541,7 @@ impl<'a> Socket<'a> {
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
+            buffer_limit,
             rx_fin_received: false,
             timeout: None,
             keep_alive: None,
@@ -678,7 +697,7 @@ impl<'a> Socket<'a> {
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
+        u16::try_from(self.recv_window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
     /// Return the last window field value, including scaling according to RFC 1323.
@@ -828,7 +847,7 @@ impl<'a> Socket<'a> {
 
     fn reset(&mut self) {
         let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+            mem::size_of::<usize>() * 8 - self.recv_capacity().leading_zeros() as usize;
 
         self.state = State::Closed;
         self.timer = Timer::new();
@@ -1139,19 +1158,36 @@ impl<'a> Socket<'a> {
             return false;
         }
 
-        !self.tx_buffer.is_full()
+        self.send_queue() < self.send_capacity()
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
     #[inline]
     pub fn recv_capacity(&self) -> usize {
-        self.rx_buffer.capacity()
+        self.rx_buffer.capacity().max(self.buffer_limit)
+    }
+
+    #[inline]
+    fn recv_window(&self) -> usize {
+        self.recv_capacity() - self.rx_buffer.len()
     }
 
     /// Return the maximum number of bytes inside the transmit buffer.
     #[inline]
     pub fn send_capacity(&self) -> usize {
-        self.tx_buffer.capacity()
+        self.tx_buffer.capacity().max(self.buffer_limit)
+    }
+
+    // Called only for growing sockets at the existing keep-alive interval.
+    // Bytes beyond a receive gap are tracked only by the assembler.
+    #[cfg(feature = "alloc")]
+    fn release_idle_storage(&mut self) {
+        if self.rx_buffer.is_empty() && self.assembler.is_empty() {
+            self.rx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
+        }
+        if self.tx_buffer.is_empty() {
+            self.tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
+        }
     }
 
     /// Check whether the receive half of the full-duplex connection buffer is open
@@ -1165,7 +1201,7 @@ impl<'a> Socket<'a> {
         !self.rx_buffer.is_empty()
     }
 
-    fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
+    fn send_impl<'b, F, R>(&'b mut self, _requested: usize, f: F) -> Result<R, SendError>
     where
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
@@ -1174,6 +1210,11 @@ impl<'a> Socket<'a> {
         }
 
         let old_length = self.tx_buffer.len();
+        #[cfg(feature = "alloc")]
+        if self.buffer_limit != 0 {
+            let needed = old_length + _requested.min(self.buffer_limit - old_length);
+            self.tx_buffer.grow_to_fit(needed, self.buffer_limit);
+        }
         let (size, result) = f(&mut self.tx_buffer);
         if size > 0 {
             // The connection might have been idle for a long time, and so remote_last_ts
@@ -1202,7 +1243,7 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
-        self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
+        self.send_impl(1, |tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
     /// Enqueue a sequence of octets to be sent, and fill it from a slice.
@@ -1212,7 +1253,7 @@ impl<'a> Socket<'a> {
     ///
     /// See also [send](#method.send).
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
-        self.send_impl(|tx_buffer| {
+        self.send_impl(data.len(), |tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
         })
@@ -1605,7 +1646,7 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = self.remote_seq_no + self.rx_buffer.capacity();
+        let window_end = self.remote_seq_no + self.recv_capacity();
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
 
@@ -2064,6 +2105,11 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
+        #[cfg(feature = "alloc")]
+        if self.buffer_limit != 0 {
+            let needed = self.rx_buffer.len() + payload_offset + payload_len;
+            self.rx_buffer.grow_to_fit(needed, self.buffer_limit);
+        }
         let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
         debug_assert!(len_written == payload_len);
 
@@ -2384,7 +2430,7 @@ impl<'a> Socket<'a> {
                 repr.control = TcpControl::Syn;
                 repr.seq_number = self.local_seq_no;
                 // window len must NOT be scaled in SYNs.
-                repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                repr.window_len = u16::try_from(self.recv_window()).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -2521,6 +2567,10 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a keep-alive packet, since those
         // carry a fake segment.
         if is_keep_alive {
+            #[cfg(feature = "alloc")]
+            if self.buffer_limit != 0 {
+                self.release_idle_storage();
+            }
             return Ok(());
         }
 
@@ -7033,6 +7083,42 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn growing_rings_only_release_drained_storage() {
+        let mut s = Socket::new_growing(12_000);
+        s.state = State::Established;
+        assert_eq!(s.rx_buffer.capacity(), 0);
+        assert_eq!(s.tx_buffer.capacity(), 0);
+        assert_eq!(s.send_slice(&[]).unwrap(), 0);
+        assert_eq!(s.send_slice(&[1; 3800]).unwrap(), 3800);
+        assert_eq!(s.tx_buffer.capacity(), 4096);
+        s.tx_buffer.dequeue_allocated(3000);
+        assert_eq!(s.send_slice(&[2; 1500]).unwrap(), 1500);
+        assert_eq!(s.send_slice(&[3; 10_000]).unwrap(), 9700);
+        assert_eq!(s.tx_buffer.capacity(), 12_000);
+        assert!(!s.can_send());
+
+        s.rx_buffer.grow_to_fit(5000, 12_000);
+        s.assembler.add(4000, 1000).unwrap();
+        s.release_idle_storage();
+        assert_eq!(s.rx_buffer.capacity(), 8192);
+        assert_eq!(s.tx_buffer.capacity(), 12_000);
+        let mut payload = vec![0; 12_000];
+        assert_eq!(s.tx_buffer.dequeue_slice(&mut payload), 12_000);
+        assert_eq!(&payload[..800], &[1; 800]);
+        assert_eq!(&payload[800..2300], &[2; 1500]);
+        assert_eq!(&payload[2300..], &[3; 9700]);
+
+        s.assembler.clear();
+        s.release_idle_storage();
+        assert_eq!(s.rx_buffer.capacity(), 0);
+        assert_eq!(s.tx_buffer.capacity(), 0);
+        assert_eq!(s.recv_capacity(), 12_000);
+        assert_eq!(s.send_capacity(), 12_000);
+        assert_eq!(s.send_slice(b"again").unwrap(), 5);
     }
 
     #[test]

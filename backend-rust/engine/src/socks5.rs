@@ -89,13 +89,8 @@ impl OutboundDialer for SocksOutbound {
 }
 
 struct Association {
-    receiver: tokio::sync::Mutex<Receiver>,
+    control: tokio::sync::Mutex<BoxedStream>,
     relay: tokio::net::UdpSocket,
-}
-
-struct Receiver {
-    control: BoxedStream,
-    scratch: Vec<u8>,
 }
 
 /// Keep control failures distinct from errors on unrelated UDP or TCP flows.
@@ -140,10 +135,7 @@ impl OutboundUdpDialer for SocksOutbound {
             }
             relay.connect(peer).await?;
             Ok(Box::new(Association {
-                receiver: tokio::sync::Mutex::new(Receiver {
-                    control,
-                    scratch: Vec::new(),
-                }),
+                control: tokio::sync::Mutex::new(control),
                 relay,
             }) as Box<dyn UdpPacketSocket>)
         })
@@ -170,27 +162,16 @@ impl UdpPacketSocket for Association {
             Ok(data.len())
         })
     }
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        out: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            const MAX_FRAME: usize = u16::MAX as usize;
-            let mut receiver = self.receiver.lock().await;
-            let Receiver { control, scratch } = &mut *receiver;
-            // Receive in place for TUN. A smaller caller still needs room for
-            // the wire headers so recv cannot silently truncate the payload.
-            let in_place = out.len() >= MAX_FRAME;
-            let wire = if in_place {
-                &mut *out
-            } else {
-                scratch.resize(MAX_FRAME, 0);
-                scratch.as_mut_slice()
-            };
+            let mut control = self.control.lock().await;
             let mut signal = [0u8; 1];
             // RFC 1928 section 7. Control EOF wins even with queued datagrams.
             // Both single reads are cancellation safe, unlike framed transports.
-            let count = tokio::select! {
+            let (wire, count) = tokio::select! {
                 biased;
                 status = control.read(&mut signal) => {
                     let cause = match status {
@@ -200,26 +181,22 @@ impl UdpPacketSocket for Association {
                     };
                     return Err(io::Error::new(cause.kind(), ControlFailure(cause)));
                 }
-                n = self.relay.recv(wire) => n?,
+                datagram = crate::relay::ReadBlock::recv_udp(&self.relay) => datagram?,
             };
+            let wire = &wire.bytes[..count];
             if count < 4 || wire[..3] != [0, 0, 0] {
                 return Err(invalid_reply());
             }
             let mut payload = &wire[3..count];
             let source = TargetAddr::read_socks_addr(&mut payload).await?;
             let len = payload.len();
-            let data = count - len..count;
-            if in_place {
-                out.copy_within(data, 0);
-            } else {
-                let dest = out.get_mut(..len).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "SOCKS5 UDP response exceeds receive buffer",
-                    )
-                })?;
-                dest.copy_from_slice(&scratch[data]);
-            }
+            let dest = output.prepare(len).get_mut(..len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SOCKS5 UDP response exceeds receive buffer",
+                )
+            })?;
+            dest.copy_from_slice(payload);
             Ok((len, source))
         })
     }
@@ -351,10 +328,7 @@ mod association_tests {
         relay.connect(remote.local_addr().unwrap()).await.unwrap();
         remote.connect(relay.local_addr().unwrap()).await.unwrap();
         let association = Association {
-            receiver: tokio::sync::Mutex::new(Receiver {
-                control: Box::new(control),
-                scratch: Vec::new(),
-            }),
+            control: tokio::sync::Mutex::new(Box::new(control)),
             relay,
         };
         (association, peer, remote)
@@ -395,7 +369,6 @@ mod association_tests {
         let (n, sender) = live.recv_from(&mut out).await.unwrap();
         assert_eq!(sender, TargetAddr::domain("fixture.test", 7777));
         assert_eq!(&out[..n], b"ok");
-        assert_eq!(live.receiver.lock().await.scratch.capacity(), 0);
     }
 
     #[tokio::test]
@@ -406,11 +379,11 @@ mod association_tests {
         let e = socket.recv_from(&mut buffer).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(buffer, [0; 8]);
-        let base = socket.receiver.lock().await.scratch.as_ptr();
+        let base = crate::relay::ReadBlock::acquire().bytes.as_ptr();
         echo(&socket, &relay, b"12345678").await;
         assert_eq!(socket.recv_from(&mut buffer).await.unwrap().0, 8);
         assert_eq!(&buffer, b"12345678");
-        assert_eq!(base, socket.receiver.lock().await.scratch.as_ptr());
+        assert_eq!(base, crate::relay::ReadBlock::acquire().bytes.as_ptr());
         control.write_all(b"x").await.unwrap();
         let e = socket.recv_from(&mut buffer).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);

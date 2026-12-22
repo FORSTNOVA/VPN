@@ -214,9 +214,9 @@ impl UdpPacketSocket for Association {
             Ok(payload.len())
         })
     }
-    fn recv_from<'a>(
+    fn recv_into<'a>(
         &'a self,
-        buf: &'a mut [u8],
+        output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
             let mut rx = self.reader.subscribe();
@@ -233,6 +233,7 @@ impl UdpPacketSocket for Association {
                 .next()
                 .await
                 .ok_or_else(|| io::Error::other("VMess UDP stream closed"))??;
+            let buf = output.prepare(packet.len());
             if packet.len() > buf.len() {
                 return Err(io::Error::other("VMess receive buffer too small"));
             }

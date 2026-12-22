@@ -39,11 +39,21 @@ impl Session {
         }
         Ok(())
     }
-    async fn recv(&self, buf: &mut [u8], target: &TargetAddr) -> io::Result<usize> {
+    async fn recv_reply(
+        &self,
+        flow: Flow,
+        target: &TargetAddr,
+        proxy_buf: &mut Vec<u8>,
+    ) -> io::Result<(Vec<u8>, usize)> {
         match self {
-            Self::Direct(s) => s.recv(buf).await,
+            Self::Direct(s) => {
+                let (block, n) = crate::relay::ReadBlock::recv_udp(s).await?;
+                Ok((encode_reply(flow, &block.bytes[..n])?, n))
+            }
             Self::Proxy(s) => {
-                let (n, peer) = s.recv_from(buf).await?;
+                let (n, peer) = s
+                    .recv_into(crate::dialer::UdpBuffer::packet(proxy_buf))
+                    .await?;
                 let valid = match (&peer, target) {
                     (TargetAddr::Ip(_), TargetAddr::Domain(_, port)) => peer.port() == *port,
                     _ => peer == *target,
@@ -54,12 +64,18 @@ impl Session {
                         format!("UDP peer {peer} for {target}"),
                     ));
                 }
-                Ok(n)
+                Ok((encode_reply(flow, &proxy_buf[..n])?, n))
             }
         }
     }
 }
 pub(super) async fn reply(flow: Flow, data: &[u8], tx: &mpsc::Sender<Vec<u8>>) -> io::Result<()> {
+    tx.send(encode_reply(flow, data)?)
+        .await
+        .map_err(io::Error::other)
+}
+
+fn encode_reply(flow: Flow, data: &[u8]) -> io::Result<Vec<u8>> {
     let ip = IpRepr::new(
         flow.dst.ip().into(),
         flow.src.ip().into(),
@@ -89,7 +105,7 @@ pub(super) async fn reply(flow: Flow, data: &[u8], tx: &mpsc::Sender<Vec<u8>>) -
         |b| b.copy_from_slice(data),
         &caps,
     );
-    tx.send(packet).await.map_err(io::Error::other)
+    Ok(packet)
 }
 pub(super) async fn run(
     flow: Flow,
@@ -195,11 +211,11 @@ async fn relay_session(
         Ok(())
     };
     let downlink = async {
-        let mut buf = vec![0; 65535];
+        let mut proxy_buf = Vec::new();
         loop {
-            let n = session.recv(&mut buf, &target).await?;
+            let (packet, n) = session.recv_reply(flow, &target, &mut proxy_buf).await?;
             active();
-            reply(flow, &buf[..n], &tx).await?;
+            tx.send(packet).await.map_err(io::Error::other)?;
             meter.down(n);
         }
     };
@@ -231,6 +247,54 @@ mod tests {
         sync::{Mutex, Notify},
     };
 
+    #[tokio::test]
+    async fn direct_replies_keep_their_own_payload_across_pending_reads() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let connect = || async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dst = peer.local_addr().unwrap();
+            socket.connect(dst).await.unwrap();
+            let flow = Flow {
+                src: socket.local_addr().unwrap(),
+                dst,
+                tcp: false,
+            };
+            (Session::Direct(socket), flow, TargetAddr::Ip(dst))
+        };
+        let (a, first, first_target) = connect().await;
+        let (b, second, second_target) = connect().await;
+        let mut first_buf = Vec::new();
+        let mut second_buf = Vec::new();
+        let large = (0..60_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let waiting = a.recv_reply(first, &first_target, &mut first_buf);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            peer.send_to(&large, second.src).await.unwrap();
+            let (queued, len) = b
+                .recv_reply(second, &second_target, &mut second_buf)
+                .await
+                .unwrap();
+            assert_eq!(len, large.len());
+            peer.send_to(b"next", first.src).await.unwrap();
+            assert_eq!(
+                waiting.await.unwrap(),
+                (encode_reply(first, b"next").unwrap(), 4)
+            );
+            peer.send_to(&[], second.src).await.unwrap();
+            let empty = b
+                .recv_reply(second, &second_target, &mut second_buf)
+                .await
+                .unwrap();
+            assert_eq!(empty, (encode_reply(second, &[]).unwrap(), 0));
+            assert_eq!(queued, encode_reply(second, &large).unwrap());
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_buf.capacity(), 0);
+        assert_eq!(second_buf.capacity(), 0);
+    }
+
     struct FramedSocket {
         stream: Mutex<DuplexStream>,
         header_read: Arc<Notify>,
@@ -253,13 +317,14 @@ mod tests {
             })
         }
 
-        fn recv_from<'a>(
+        fn recv_into<'a>(
             &'a self,
-            buf: &'a mut [u8],
+            output: crate::dialer::UdpBuffer<'a>,
         ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
             Box::pin(async move {
                 let mut stream = self.stream.lock().await;
                 let len = stream.read_u16().await? as usize;
+                let buf = output.prepare(len);
                 self.header_read.notify_one();
                 stream.read_exact(&mut buf[..len]).await?;
                 Ok((len, self.peer.clone()))

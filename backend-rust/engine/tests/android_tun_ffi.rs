@@ -18,6 +18,29 @@ use std::{
 static DEST: AtomicU16 = AtomicU16::new(0);
 static PROTECTED: AtomicUsize = AtomicUsize::new(0);
 
+#[tokio::test]
+async fn tun_packets_own_only_their_contents_across_reads_and_restart() {
+    use smartvpn_engine::tun::{android_fd::AndroidTun, TunDevice};
+
+    let (source, device) = UnixDatagram::pair().unwrap();
+    let mut tun = AndroidTun::new(device.as_raw_fd()).unwrap();
+    let mut queued = Vec::new();
+    for size in [60, 1500, 28] {
+        let data = vec![size as u8; size];
+        source.send(&data).unwrap();
+        let packet = tun.recv_packet().await.unwrap();
+        assert_eq!(packet.capacity(), size);
+        queued.push(packet);
+    }
+    tun.restart_io().unwrap();
+    let large = vec![0x57; u16::MAX as usize];
+    assert_eq!(source.send(&large).unwrap(), large.len());
+    assert_eq!(tun.recv_packet().await.unwrap(), large);
+    for (packet, size) in queued.iter().zip([60, 1500, 28]) {
+        assert_eq!(packet, &vec![size as u8; size]);
+    }
+}
+
 extern "C" fn protect(fd: i32) -> i32 {
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return 0;

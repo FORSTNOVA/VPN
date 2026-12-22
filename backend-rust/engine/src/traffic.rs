@@ -65,7 +65,9 @@ impl Traffic {
     pub fn enable(&self) {
         self.enabled.store(true, Relaxed);
     }
-    pub(crate) fn totals(&self) -> (u64, u64, usize) {
+    /// Session bytes (including retired flows) and the number still open.
+    /// Take the same lock as acknowledge so a retired flow is counted once.
+    pub fn totals(&self) -> (u64, u64, usize) {
         let flows = self.flows.lock().unwrap();
         let retired = (
             self.retired_up.load(Relaxed),
@@ -73,10 +75,11 @@ impl Traffic {
             0,
         );
         flows.values().fold(retired, |(u, d, n), f| {
+            let closed = f.closed.load(std::sync::atomic::Ordering::Acquire);
             (
                 u.saturating_add(f.upload.load(Relaxed)),
                 d.saturating_add(f.download.load(Relaxed)),
-                n + usize::from(!f.closed.load(Relaxed)),
+                n + usize::from(!closed),
             )
         })
     }
@@ -217,5 +220,44 @@ impl AsyncWrite for MeteredStream {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rule::RuleSet;
+
+    #[test]
+    fn summary_counts_traffic_once_across_close_and_archive() {
+        let router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            Default::default(),
+        );
+        router.traffic.enable();
+        let open = |port| Meter::open(
+            &router,
+            SocketAddr::from(([10, 0, 0, 2], port)),
+            None,
+            false,
+            TargetAddr::domain("example.test", 443),
+            &RuleAction::Direct,
+        );
+        let a = open(40001);
+        let b = open(40002);
+        a.up(100);
+        b.down(200);
+        assert_eq!(router.traffic.totals(), (100, 200, 2));
+        drop(a);
+        assert_eq!(router.traffic.totals(), (100, 200, 1));
+        let id = router.traffic.snapshot()[0].id;
+        router.traffic.acknowledge(&[id]);
+        b.up(20);
+        assert_eq!(router.traffic.totals(), (120, 200, 1));
+        drop(b);
+        let last = router.traffic.snapshot()[0].id;
+        router.traffic.acknowledge(&[last]);
+        assert!(router.traffic.snapshot().is_empty());
+        assert_eq!(router.traffic.totals(), (120, 200, 0));
     }
 }

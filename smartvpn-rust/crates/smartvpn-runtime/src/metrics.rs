@@ -142,12 +142,28 @@ pub fn latency(c: &Controller, s: &mut Store, url: &str, timeout: u32) -> Result
     tx.commit()?;
     Ok(json!({"results":response}))
 }
-pub fn traffic(mut doc: Value, s: &mut Store) -> Result<Value> {
-    let now = Instant::now();
+pub fn traffic_totals(doc: &Value) -> Result<(u64, u64, usize)> {
     let up = doc["uploadTotal"].as_u64().context("invalid uploadTotal")?;
     let down = doc["downloadTotal"]
         .as_u64()
         .context("invalid downloadTotal")?;
+    let count = doc["connections"]
+        .as_array()
+        .context("invalid connections")?
+        .len();
+    Ok((up, down, count))
+}
+
+pub fn traffic_summary(totals: (u64, u64, usize), s: &mut Store) -> Result<Value> {
+    with_traffic_totals(json!({}), totals, s)
+}
+
+fn with_traffic_totals(
+    mut doc: Value,
+    (up, down, count): (u64, u64, usize),
+    s: &mut Store,
+) -> Result<Value> {
+    let now = Instant::now();
     let (ur, dr) = match s.sample.replace((now, up, down)) {
         Some((at, u, d)) => {
             let elapsed = (now - at).as_secs_f64();
@@ -158,23 +174,38 @@ pub fn traffic(mut doc: Value, s: &mut Store) -> Result<Value> {
         }
         None => (0, 0),
     };
+    doc["available"] = Value::Bool(true);
+    doc["uploadTotal"] = up.into();
+    doc["downloadTotal"] = down.into();
+    doc["uploadRate"] = ur.into();
+    doc["downloadRate"] = dr.into();
+    doc["connectionCount"] = count.into();
+    Ok(doc)
+}
+
+pub fn traffic(mut doc: Value, s: &mut Store) -> Result<Value> {
+    let totals = traffic_totals(&doc)?;
     let rows = doc["connections"].as_array_mut().unwrap();
     for row in rows.iter_mut() {
-        let m = row["metadata"].clone();
-        for field in ["network", "type", "sourcePort", "destinationPort"] {
-            row[field] = m[field].clone();
-        }
+        let m = &row["metadata"];
         let host = m["host"]
             .as_str()
             .filter(|s| !s.is_empty())
             .or(m["destinationIP"].as_str())
             .context("missing destination")?;
-        row["target"] = json!(format!(
-            "{}:{}",
-            host,
-            m["destinationPort"].as_str().unwrap()
-        ));
-        row["process"] = m["process"].clone();
+        let port = m["destinationPort"]
+            .as_str()
+            .context("missing destination port")?;
+        row["target"] = Value::String(format!("{host}:{port}"));
+        for field in [
+            "network",
+            "type",
+            "sourcePort",
+            "destinationPort",
+            "process",
+        ] {
+            row[field] = row["metadata"][field].clone();
+        }
         row["chain"] = json!(row["chains"]
             .as_array()
             .context("missing chains")?
@@ -183,19 +214,46 @@ pub fn traffic(mut doc: Value, s: &mut Store) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?
             .join(" → "));
     }
-    let count = rows.len();
-    doc["available"] = json!(true);
-    doc["uploadRate"] = json!(ur);
-    doc["downloadRate"] = json!(dr);
-    doc["connectionCount"] = json!(count);
-    doc["shownCount"] = json!(count);
-    Ok(doc)
+    doc["shownCount"] = rows.len().into();
+    with_traffic_totals(doc, totals, s)
 }
 
 #[cfg(test)]
 mod connect_tests {
     use super::*;
     use tiny_http::{Response, Server};
+
+    #[test]
+    fn traffic_summary_and_details_share_counters_but_only_details_have_rows() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut store = Store::open(directory.path())?;
+        let doc = json!({
+            "uploadTotal": 12, "downloadTotal": 50, "memory": 123,
+            "connections": [{
+                "metadata": {"network":"tcp", "destinationPort":"443", "host":"example.test"},
+                "chains":["entry", "exit"], "upload":12, "download":50
+            }]
+        });
+        let summary = traffic_summary(traffic_totals(&doc)?, &mut store)?;
+        assert!(summary.get("connections").is_none());
+        assert!(summary.get("shownCount").is_none());
+        let details = traffic(doc, &mut store)?;
+        for field in [
+            "available",
+            "uploadTotal",
+            "downloadTotal",
+            "connectionCount",
+        ] {
+            assert_eq!(summary[field], details[field]);
+        }
+        assert_eq!(details["connections"][0]["chain"], "entry → exit");
+        assert_eq!(details["connections"][0]["target"], "example.test:443");
+        assert_eq!(details["shownCount"], 1);
+        assert_eq!(details["memory"], 123);
+        assert_eq!(details["connections"][0]["metadata"]["network"], "tcp");
+        assert!(traffic_totals(&json!({"uploadTotal":0,"downloadTotal":0})).is_err());
+        Ok(())
+    }
 
     #[test]
     fn healthy_cold_connection_keeps_selected_node() -> Result<()> {

@@ -9,17 +9,27 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 
-pub struct AndroidTun(AsyncFd<File>);
+pub struct AndroidTun {
+    fd: AsyncFd<File>,
+    read_buf: Vec<u8>,
+}
 
 impl AndroidTun {
     pub fn new(tun_fd: i32) -> io::Result<Self> {
-        open_tun_fd(tun_fd)
+        Ok(Self {
+            fd: register_tun_fd(tun_fd)?,
+            read_buf: vec![0; u16::MAX as usize],
+        })
     }
+}
+
+pub fn open_tun_fd(tun_fd: i32) -> io::Result<AndroidTun> {
+    AndroidTun::new(tun_fd)
 }
 
 /// Duplicate the VpnService descriptor. Nonblocking mode is shared with the
 /// original open file description. Only the engine should perform packet I/O.
-pub fn open_tun_fd(tun_fd: i32) -> io::Result<AndroidTun> {
+fn register_tun_fd(tun_fd: i32) -> io::Result<AsyncFd<File>> {
     let fd = unsafe { libc::fcntl(tun_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -30,31 +40,31 @@ pub fn open_tun_fd(tun_fd: i32) -> io::Result<AndroidTun> {
         return Err(io::Error::last_os_error());
     }
     // File owns the duplicated descriptor for the entire registration.
-    Ok(AndroidTun(unsafe { AsyncFd::register(file) }?))
+    unsafe { AsyncFd::register(file) }.map_err(Into::into)
 }
 impl TunDevice for AndroidTun {
     fn restart_io(&mut self) -> io::Result<()> {
-        *self = open_tun_fd(self.0.get_ref().as_raw_fd())?;
+        self.fd = register_tun_fd(self.fd.get_ref().as_raw_fd())?;
         Ok(())
     }
     fn recv_packet(&mut self) -> BoxFuture<'_, io::Result<Vec<u8>>> {
         Box::pin(async {
-            let mut packet = vec![0; 65535];
             let n = self
-                .0
-                .async_io(tokio::io::Interest::READABLE, |mut f| f.read(&mut packet))
+                .fd
+                .async_io(tokio::io::Interest::READABLE, |mut f| f.read(&mut self.read_buf))
                 .await?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            packet.truncate(n);
-            Ok(packet)
+            // The flow queue can retain hundreds of packets. Only the device
+            // needs a full-sized read buffer, even when select! cancels a read.
+            Ok(self.read_buf[..n].to_vec())
         })
     }
     fn send_packet<'a>(&'a self, pkt: &'a [u8]) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async {
             let n = self
-                .0
+                .fd
                 .async_io(tokio::io::Interest::WRITABLE, |mut f| f.write(pkt))
                 .await?;
             if n != pkt.len() {

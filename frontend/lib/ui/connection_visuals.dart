@@ -378,15 +378,23 @@ class _RelayBackdrop extends StatelessWidget {
     final dense = compact && largeText;
     return RepaintBoundary(
       child: Stack(fit: StackFit.expand, children: [
-        Image.asset(
-          'assets/relay_station.jpg',
-          fit: BoxFit.cover,
-          alignment: const Alignment(0.2, -0.90),
-          excludeFromSemantics: true,
-          cacheWidth: compact && MediaQuery.devicePixelRatioOf(context) <= 2
-              ? 1280
-              : null,
-        ),
+        LayoutBuilder(builder: (context, size) {
+          // BoxFit.cover must fill both axes. Keep a small set of cache keys
+          // instead of decoding a new image at every step of a window resize.
+          final pixels = math.max(size.maxWidth, size.maxHeight * 2021 / 778) *
+              MediaQuery.devicePixelRatioOf(context);
+          return Image.asset(
+            'assets/relay_station.jpg',
+            fit: BoxFit.cover,
+            alignment: const Alignment(0.2, -0.90),
+            excludeFromSemantics: true,
+            cacheWidth: switch (pixels) {
+              <= 1024 => 1024,
+              <= 1536 => 1536,
+              _ => null,
+            },
+          );
+        }),
         DecoratedBox(
             decoration: BoxDecoration(
           gradient: LinearGradient(

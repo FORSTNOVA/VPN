@@ -717,6 +717,11 @@ impl ControlPlane {
                 json_resp(StatusCode::OK, json!({"ok": true}))
             }
             (Method::GET, "/api/traffic") => {
+                let summary =
+                    match traffic_api::summary_requested(query_param(&query, "view").as_deref()) {
+                        Ok(summary) => summary,
+                        Err(error) => return text_resp(StatusCode::BAD_REQUEST, &error),
+                    };
                 let mut st = self.state.lock().await;
                 if st.connected
                     && (st.traffic_snapshot["available"] != true
@@ -726,7 +731,14 @@ impl ControlPlane {
                         st.traffic_snapshot = json!({"available":false,"reason":e});
                     }
                 }
-                json_resp(StatusCode::OK, st.traffic_snapshot.clone())
+                let mut snapshot = st.traffic_snapshot.clone();
+                if !summary && snapshot["available"] == true {
+                    let rows = st.traffic.connection_rows();
+                    snapshot["shownCount"] = json!(rows.len());
+                    snapshot["connections"] = Value::Array(rows);
+                }
+                drop(st);
+                json_resp(StatusCode::OK, snapshot)
             }
             (
                 Method::GET,

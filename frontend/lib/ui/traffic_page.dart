@@ -8,7 +8,29 @@ extension _TrafficPage on _HomePageState {
   Widget _trafficPage() {
     final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
 
-    return _PageBody(children: [
+    final rows = _traffic.connections;
+    return ListView.builder(
+      padding: _PageBody.insets(narrow),
+      itemCount: rows.length + 1,
+      itemBuilder: (context, index) {
+        if (index == 0) {
+          return _PageBody.constrained(_trafficHeader(narrow));
+        }
+        final row = _connectionRow(rows[index - 1], narrow: narrow);
+        final padding = EdgeInsets.fromLTRB(
+            14, index == 1 ? 8 : 0, 14, index == rows.length ? 8 : 0);
+        return _PageBody.constrained(index == 1
+            ? _Panel(padding: padding, child: row)
+            : Material(
+                color: Tokens.surface,
+                child: Padding(padding: padding, child: row),
+              ));
+      },
+    );
+  }
+
+  Widget _trafficHeader(bool narrow) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Wrap(spacing:10,runSpacing:8,children:[
         OutlinedButton.icon(onPressed:()=>_openLedger(false),icon:const Icon(Icons.pie_chart_outline,size:18),label:const Text('前置用量与额度')),
         OutlinedButton.icon(onPressed:()=>_openLedger(true),icon:const Icon(Icons.inventory_2_outlined,size:18),label:const Text('历史存储与整理')),
@@ -25,7 +47,7 @@ extension _TrafficPage on _HomePageState {
 
   Future<void> _loadTrafficHistory() async {
     final generation = ++_historyRequestSeq;
-    if (_port == null) {
+    if (!_serviceReady) {
       if (mounted) {
         _refresh(() {
           _historyLoading = false;
@@ -790,7 +812,7 @@ extension _TrafficPage on _HomePageState {
             runSpacing: 6,
             children: [
               OutlinedButton.icon(
-                onPressed: _port == null
+                onPressed: !_serviceReady
                     ? null
                     : () {
                         _refresh(() => _trafficPaused = !_trafficPaused);
@@ -805,8 +827,9 @@ extension _TrafficPage on _HomePageState {
                 label: Text(_trafficPaused ? '继续' : '暂停'),
               ),
               OutlinedButton.icon(
-                onPressed:
-                    _port == null ? null : () => unawaited(_loadTraffic()),
+                onPressed: _serviceReady
+                    ? () => unawaited(_loadTraffic(manual: true))
+                    : null,
                 icon: const Icon(Icons.refresh_rounded, size: 16),
                 label: const Text('刷新'),
               ),
@@ -825,7 +848,7 @@ extension _TrafficPage on _HomePageState {
           _Panel(
             child: _EmptyState(
               text: _traffic.reason.isEmpty
-                  ? '暂无活跃流量数据。连接代理后页面将每 2 秒实时采样。'
+                  ? '暂无活跃流量数据。连接代理后页面将每 $_trafficIntervalSeconds 秒实时采样。'
                   : _traffic.reason,
             ),
           )
@@ -840,14 +863,15 @@ extension _TrafficPage on _HomePageState {
                     size: 8,
                   ),
                   const SizedBox(width: 8),
-                  Text(
-                    _trafficPaused ? '采样已暂停' : '实时监控中 (每 2 秒采样)',
-                    style: Tokens.small.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: _trafficPaused ? Tokens.inkMuted : Tokens.ok,
+                  Expanded(
+                    child: Text(
+                      _trafficPaused ? '采样已暂停' : '实时监控中 (每 $_trafficIntervalSeconds 秒采样)',
+                      style: Tokens.small.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: _trafficPaused ? Tokens.inkMuted : Tokens.ok,
+                      ),
                     ),
                   ),
-                  const Spacer(),
                   const Text('// BANDWIDTH', style: Tokens.akBilingualEn),
                 ]),
                 const SizedBox(height: 14),
@@ -878,17 +902,6 @@ extension _TrafficPage on _HomePageState {
           if (_traffic.connections.isEmpty)
             const _Panel(
               child: _EmptyState(text: '当前暂无经过内核的活跃连接。系统空闲时属于正常状态。'),
-            )
-          else
-            _Panel(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final connection in _traffic.connections)
-                    _connectionRow(connection, narrow: narrow),
-                ],
-              ),
             ),
         ],
       ],

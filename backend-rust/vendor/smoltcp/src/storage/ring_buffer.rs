@@ -30,6 +30,25 @@ pub struct RingBuffer<'a, T: 'a> {
     length: usize,
 }
 
+#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+impl RingBuffer<'_, u8> {
+    /// Grow an owned TCP ring without changing offsets relative to its head.
+    pub(crate) fn grow_to_fit(&mut self, needed: usize, limit: usize) {
+        if needed <= self.capacity() {
+            return;
+        }
+        let ManagedSlice::Owned(storage) = &mut self.storage else {
+            unreachable!("only owned TCP rings can grow")
+        };
+        // The assembler may have written out-of-order bytes beyond length.
+        // Rotate the entire ring, including those bytes and the holes between them.
+        storage.rotate_left(self.read_at);
+        self.read_at = 0;
+        let size = needed.next_power_of_two().max(4096).min(limit);
+        storage.resize(size, 0);
+    }
+}
+
 impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Create a ring buffer with the given storage.
     ///

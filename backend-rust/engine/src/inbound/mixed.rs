@@ -392,6 +392,8 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
         Protocol::Http => {}
     }
     upstream.write_all(&req.prefix).await?;
+    drop(req.prefix);
+    drop(req.host);
     upstream.flush().await?;
     crate::relay::copy(&mut client, &mut upstream).await?;
     Ok(())

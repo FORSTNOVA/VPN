@@ -213,7 +213,7 @@ void DrawCompactPet(Graphics& graphics, Image* image, REAL width, REAL height,
 void DrawNormalPet(Graphics& graphics, Image* image, REAL width, REAL height,
                    const DesktopPetViewState& state) {
   // Logical base width is 280px; ui_scale scales all coordinates proportionally
-  const REAL ui_scale = width / 280.0f;
+  const REAL ui_scale = width / kDesktopPetWidth;
 
   // -------------------------------------------------------------------------
   // 1. Reserved Upper Area: Speech Bubble OR Hover Telemetry Card
@@ -344,8 +344,8 @@ void DrawNormalPet(Graphics& graphics, Image* image, REAL width, REAL height,
   // -------------------------------------------------------------------------
   // 2. Character Sprite: Lower Area (~260-280px tall) with Gentle Breathing
   // -------------------------------------------------------------------------
-  const REAL char_w = 260.0f * ui_scale;
-  const REAL char_h = 260.0f * ui_scale;
+  const REAL char_w = kDesktopPetSprite * ui_scale;
+  const REAL char_h = kDesktopPetSprite * ui_scale;
   const REAL char_x = (width - char_w) / 2.0f;
   const REAL char_y = height - char_h - (24.0f * ui_scale) + state.breathe_offset_y;
   const RectF char_rect(char_x, char_y, char_w, char_h);
@@ -428,6 +428,30 @@ void DrawNormalPet(Graphics& graphics, Image* image, REAL width, REAL height,
 }
 
 }  // namespace
+
+Gdiplus::Status PreparePetAtlas(Gdiplus::Image& source, int window_width,
+                                 std::unique_ptr<Gdiplus::Image>& target) {
+  // A 2x2 sheet with one device pixel per destination pixel at the chosen
+  // scale. Keep the cell boundaries integral when the window width is odd.
+  const int cell = static_cast<int>(std::ceil(static_cast<double>(window_width) * kDesktopPetSprite / kDesktopPetWidth));
+  const int side = 2 * cell;
+  auto atlas = std::make_unique<Gdiplus::Bitmap>(side, side, PixelFormat32bppPARGB);
+  auto status = atlas->GetLastStatus();
+  if (status != Gdiplus::Ok) return status;
+  {
+    Gdiplus::Graphics draw(atlas.get());
+    status = draw.GetLastStatus();
+    if (status != Gdiplus::Ok) return status;
+    status = draw.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    if (status != Gdiplus::Ok) return status;
+    status = draw.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    if (status != Gdiplus::Ok) return status;
+    status = draw.DrawImage(&source, 0, 0, side, side);
+    if (status != Gdiplus::Ok) return status;
+  }
+  target = std::move(atlas);
+  return Gdiplus::Ok;
+}
 
 void DrawDesktopPet(Graphics& graphics, Image* image, int width, int height,
                     const DesktopPetViewState& state) {
