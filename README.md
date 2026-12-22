@@ -7,12 +7,31 @@ SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可�
 | 当前环境 | 下载 | 安装方法 |
 |---|---|---|
 | Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，再运行 `smartvpn_windows.exe` |
-| Android ARM64，dev.50 普通版、dev.56 原签名专用包或 dev.57 原签名版 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
+| Android ARM64，dev.50 普通版、dev.56 的 dev50 签名普通版或 dev.57 普通版 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
 | Android ARM64，全新安装 | [同一份原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 安装后请继续选用 dev.50 原签名升级包 |
 
-**已安装 dev.51–56 普通版或并行版的用户，请保留现有应用并等候同签名更新。** 本次 APK 与 dev.51–56 普通版包名相同、签名不同，无法覆盖。并行版包名独立，本次 APK 不会更新或读取并行版的数据。dev.56 的原签名专用包文件名含 `dev50-upgrade`，可以直接升级。
+dev.58 仅提供 dev50 签名普通版。它可以覆盖 dev.56 的 `dev50-upgrade` 和 `signer-dev50` 两种普通版。已安装 dev51 签名普通版或任何并行版的用户，请保留原应用，继续选择同包名、同证书的更新。
 
 [SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.58) · [对应源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.58) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.58/CHANGELOG.md)
+
+### dev.56 双签名下载与升级范围
+
+[dev.56 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56) · [本次补发的构建源码](https://github.com/FORSTNOVA/VPN/tree/4bf71385eeeb8f18c3d96674e850ee7e1b1399c5)
+
+已使用 dev.57 或 dev.58 的用户请勿降级。dev.50 普通版可直接升级，无需 Root。请先保留订阅链接，不要卸载应用或清除数据。
+
+| 当前安装情况 | 下载 dev.56（Android ARM64） | 可覆盖范围 |
+|---|---|---|
+| dev.50 普通版 | [普通版 · dev50 签名](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64-signer-dev50.apk) | 直接覆盖原版 dev.50 普通版。也可全新安装 |
+| 想与普通版共存，尚未安装并行版 | [并行版 · dev50 签名](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64-parallel-signer-dev50.apk) | 本签名的首个并行版，独立安装。无法覆盖普通版或已发布的 dev51 签名并行版 |
+| dev.51–55 普通版 | [普通版 · dev51 签名](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64.apk) | 直接覆盖 dev.51–55 同签名普通版 |
+| dev.54 或 dev.55 并行版 | [并行版 · dev51 签名](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64-parallel.apk) | 直接覆盖 dev.54、dev.55 同签名并行版 |
+| 已装 dev.56 的 `dev50-upgrade` 专用包 | [保留的 dev.50 升级专用包](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.56/SmartVPN-0.5.4-dev.56-android-arm64-dev50-upgrade.apk) | 同样可覆盖 dev.50 普通版。已装此包无需重复安装第一行的普通版 |
+
+五个 APK 的版本码均为 **115**。已装 dev.56 的用户无需重装。普通版包名为 `com.smartvpn.client`，并行版为 `com.smartvpn.client.parallel`，两者数据独立。相同包名只有证书一致才能覆盖，两个签名系列不能互换。
+
+- **dev50 签名**的证书 SHA-256 以 `6b1f5a9eb54a` 开头，文件名含 `signer-dev50` 或 `dev50-upgrade`。
+- **dev51 签名**的证书 SHA-256 以 `d9786fcc6749` 开头，沿用 dev.56 首次发布的 `android-arm64.apk` 和 `android-arm64-parallel.apk`。
 
 ### 可选迁移到并行版（dev.56）
 
@@ -135,7 +154,17 @@ powershell -ExecutionPolicy Bypass -File .\android.ps1 -Release -Dev50Upgrade
 cd frontend; & ..\.tools\flutter\bin\flutter.bat test
 ```
 
-发布构建按所选类型核对证书指纹。`-Dev50Upgrade` 只接受 dev.50 的签名。普通版使用 `-Release`，并行版使用 `-Release -ParallelBuild`，两者都要求 dev.51–56 的签名。可用环境变量 `SMARTVPN_SIGNING_STORE`、`SMARTVPN_STORE_PASSWORD`、`SMARTVPN_KEY_ALIAS`、`SMARTVPN_KEY_PASSWORD` 指定签名文件及参数。请单独保管密钥，缺失或证书不匹配时停止发布对应包。
+### 选择 Android 发布签名
+
+| ARM64 构建目标 | `android.ps1` 参数 | `verify_release.py` 参数 |
+|---|---|---|
+| dev50 签名的普通版和并行版 | `-Release`，并行版另加 `-ParallelBuild` | `--signing-profile dev50` |
+| dev51 签名的普通版和并行版 | `-Release -SigningProfile dev51`，并行版另加 `-ParallelBuild` | `--signing-profile dev51` |
+| dev.50 普通版升级专用包 | `-Release -Dev50Upgrade` | `--android-track dev50 --previous-dev50-apk <旧版.apk>` |
+
+两种签名的普通版与并行版校验都支持 `--previous-apk` 指定同签名的上版普通包。默认构建采用 dev50 签名。发布前请核对下载文件名与证书。单独的 `-Dev50Upgrade` 保持原有文件名和包名限制。
+
+可在 Git 忽略的 `frontend/android/key.properties` 中写入 `dev50.storeFile=D:/keys/debug.keystore`，使用 UTF-8 和本机实际路径。`dev51.storeFile` 可单独指定原发布密钥。也可通过环境变量 `SMARTVPN_SIGNING_STORE`、`SMARTVPN_STORE_PASSWORD`、`SMARTVPN_KEY_ALIAS`、`SMARTVPN_KEY_PASSWORD` 覆盖本机设置。发布构建和校验工具均使用 `frontend/android/app/release-signers.properties` 中的公开证书指纹。不要提交密钥库或口令。
 
 将 Windows ZIP 与原签名 APK 按上方下载文件名放入 `dist` 目录，再以此前签发的原版 APK 为参照，检查签名、应用 ID、版本递增、架构和接口，并生成 SHA-256 清单。
 

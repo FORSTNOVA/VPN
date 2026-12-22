@@ -6,12 +6,14 @@
   The Rust host, engine, core and store are built for the selected ABIs before
   running Flutter. Use -ParallelBuild for the separate migration app or
   -Dev50Upgrade for an in-place update signed with the original dev.50 key.
-  All release builds check the selected signing certificate before packaging.
+  The default release profile is dev50. Select dev51 for compatible updates
+  to dev.51-56 first-release APKs. Both profiles support -ParallelBuild.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File android.ps1 -Release
   powershell -ExecutionPolicy Bypass -File android.ps1 -Release -ParallelBuild
   powershell -ExecutionPolicy Bypass -File android.ps1 -Release -Dev50Upgrade
+  powershell -ExecutionPolicy Bypass -File android.ps1 -Release -SigningProfile dev51
   powershell -ExecutionPolicy Bypass -File android.ps1 -Abi arm64-v8a,x86_64
 #>
 [CmdletBinding()]
@@ -23,6 +25,8 @@ param(
   [switch]$Release,
   [switch]$ParallelBuild,
   [switch]$Dev50Upgrade,
+  [ValidateSet('dev50','dev51')]
+  [string]$SigningProfile = 'dev50',
   [switch]$Offline
 )
 
@@ -33,6 +37,9 @@ $frontend = Join-Path $root 'frontend'
 $tools = Join-Path $root '.tools'
 $jniLibs = Join-Path $tools 'distribution-native/android/Rust'
 $Abi = @($Abi | ForEach-Object { $_ -split ',' } | Select-Object -Unique)
+if ($Dev50Upgrade -and $SigningProfile -ne 'dev50') {
+  throw 'The dev.50 upgrade requires the dev50 signing profile.'
+}
 if ($Dev50Upgrade -and ($ParallelBuild -or -not $Release -or ($Abi -join ',') -ne 'arm64-v8a')) {
   throw 'The dev.50 upgrade requires a standard ARM64 release build.'
 }
@@ -92,6 +99,7 @@ try {
              "--android-project-arg=smartvpnRustCoreEnabled=true",
              "--android-project-arg=disable-abi-filtering=true")
   if($ParallelBuild){$options+="--android-project-arg=smartvpnParallel=true"}
+  if($Release){$options+="--android-project-arg=smartvpnSigningProfile=$($SigningProfile.ToLowerInvariant())"}
   if($Dev50Upgrade){$options+="--android-project-arg=smartvpnDev50Upgrade=true"}
   if($NoPub){$options+='--no-pub'}
   & (Join-Path $tools 'flutter/bin/flutter.bat') build apk $mode "--target-platform=$targetPlatforms" @options
@@ -110,8 +118,13 @@ $out=Join-Path $root 'dist/android'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $filename = if ($Dev50Upgrade) {
   "SmartVPN-$version-android-arm64-dev50-upgrade.apk"
+} elseif ($Release -and ($Abi -join ',') -eq 'arm64-v8a') {
+  $kind=if($ParallelBuild){'-parallel'}else{''}
+  $suffix=if($SigningProfile -eq 'dev50'){'-signer-dev50'}else{''}
+  "SmartVPN-$version-android-arm64$kind$suffix.apk"
 } else {
   $variantName = if($ParallelBuild){"$variant-parallel"}else{$variant}
+  if($Release){$variantName+="-signer-$($SigningProfile.ToLowerInvariant())"}
   "SmartVPN-$version-$variantName-$($Abi -join '_').apk"
 }
 $dest=Join-Path $out $filename
