@@ -28,99 +28,111 @@ extension _ChecksPage on _HomePageState {
     }
   }
 
-  Widget _checksPage() => _PageBody(children: [
-        _stabilityEntry(),
-        const SizedBox(height:12),
-        if (_tunnelHealth.isNotEmpty) ...[
-          TunnelHealthCard(report: _tunnelHealth),
-          TextButton.icon(onPressed:()=>_openReplay(),icon:const Icon(Icons.timeline),label:const Text('故障回放与脱敏导出')),
-          const SizedBox(height: 12),
-        ],
-        _Panel(
-          child: ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.enhanced_encryption_outlined, color: Tokens.cyan),
-            trailing: const Icon(Icons.chevron_right),
-            title: const Text('备份与迁移'),
-            subtitle: const Text('加密导出、恢复预览和回滚'),
-            onTap: _busy ? null : _openBackupCenter,
-          ),
-        ),
+  Widget _checksPage() {
+    final hasTunnel = _connected && _connectionMode != 'system-proxy';
+    return _PageBody(children: [
+      if (hasTunnel) ...[
+        _tunSection(),
+        const SizedBox(height: 24),
+      ],
+      _stabilityEntry(),
+      const SizedBox(height: 12),
+      if (_tunnelHealth.isNotEmpty) ...[
+        TunnelHealthCard(report: _tunnelHealth),
+        TextButton.icon(
+            onPressed: () => _openReplay(),
+            icon: const Icon(Icons.timeline),
+            label: const Text('故障回放与脱敏导出')),
         const SizedBox(height: 12),
-        _SectionHeader(
-          title: '全面连接检测',
-          subtitle: 'DIAGNOSTIC_SUITE',
-          trailing: Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              FilledButton.icon(
-                onPressed: _diagnosing || _port == null ? null : _runDiagnose,
-                icon: const Icon(Icons.travel_explore_rounded, size: 16),
-                label: Text(_diagnosing ? '检测中…' : '开始检测'),
-              ),
-              OutlinedButton.icon(
-                onPressed: _diagnose == null ? null : _copyReport,
-                icon: const Icon(Icons.copy_all_rounded, size: 16),
-                label: const Text('复制报告'),
-              ),
-            ],
-          ),
+      ],
+      _Panel(
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.enhanced_encryption_outlined,
+              color: Tokens.cyan),
+          trailing: const Icon(Icons.chevron_right),
+          title: const Text('备份与迁移'),
+          subtitle: const Text('加密导出、恢复预览和回滚'),
+          onTap: _busy ? null : _openBackupCenter,
         ),
-        const Text(
-          '检查当前节点的出口地址、运营商、代理请求使用的 DNS 解析器、'
-          'UDP 与 TCP 出口一致性，以及关键目标服务连通性。未连接时会临时启动内核进行探测。',
-          style: Tokens.small,
-        ),
-        const SizedBox(height: 14),
-        if (_diagnose == null)
-          const _Panel(
-            child: _EmptyState(
-              text: '还没有检测结果。点击「开始检测」运行当前节点的完整网络诊断。',
+      ),
+      const SizedBox(height: 12),
+      _SectionHeader(
+        title: '全面连接检测',
+        subtitle: 'DIAGNOSTIC_SUITE',
+        trailing: Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            FilledButton.icon(
+              onPressed: _diagnosing || !_serviceReady ? null : _runDiagnose,
+              icon: const Icon(Icons.travel_explore_rounded, size: 16),
+              label: Text(_diagnosing ? '检测中…' : '开始检测'),
             ),
-          )
-        else ...[
-          _diagnoseNodeRow(_diagnose!),
-          const SizedBox(height: 12),
-          _egressPanel(_diagnose!),
-          const SizedBox(height: 16),
-          if (_diagnose!.quality.ipType.isNotEmpty) ...[
-            _ipQualityPanel(_diagnose!),
-            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: _diagnose == null ? null : _copyReport,
+              icon: const Icon(Icons.copy_all_rounded, size: 16),
+              label: const Text('复制报告'),
+            ),
           ],
-          _dnsPanel(_diagnose!),
+        ),
+      ),
+      const Text(
+        '检查当前节点的出口地址、运营商、代理请求使用的 DNS 解析器、'
+        'UDP 与 TCP 出口一致性，以及关键目标服务连通性。未连接时会临时启动内核进行探测。',
+        style: Tokens.small,
+      ),
+      const SizedBox(height: 14),
+      if (_diagnose == null)
+        const _Panel(
+          child: _EmptyState(
+            text: '还没有检测结果。点击「开始检测」运行当前节点的完整网络诊断。',
+          ),
+        )
+      else ...[
+        _diagnoseNodeRow(_diagnose!),
+        const SizedBox(height: 12),
+        _egressPanel(_diagnose!),
+        const SizedBox(height: 16),
+        if (_diagnose!.quality.ipType.isNotEmpty) ...[
+          _ipQualityPanel(_diagnose!),
           const SizedBox(height: 16),
-          _udpPanel(_diagnose!),
-          const SizedBox(height: 16),
-          _sitesPanel(_diagnose!),
         ],
-        const SizedBox(height: 24),
-        _routingPanel(),
-        const SizedBox(height: 24),
-        _pathCheckSection(),
-        const SizedBox(height: 24),
-        _speedSection(),
+        _dnsPanel(_diagnose!),
+        const SizedBox(height: 16),
+        _udpPanel(_diagnose!),
+        const SizedBox(height: 16),
+        _sitesPanel(_diagnose!),
+      ],
+      const SizedBox(height: 24),
+      _routingPanel(),
+      const SizedBox(height: 24),
+      _pathCheckSection(),
+      const SizedBox(height: 24),
+      _speedSection(),
+      if (!hasTunnel) ...[
         const SizedBox(height: 24),
         _tunSection(),
-      ]);
+      ],
+    ]);
+  }
 
-  Widget _diagnoseNodeRow(DiagnoseReport report) => Row(children: [
-        const Text('当前检测节点', style: Tokens.hint),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            report.node.isEmpty ? '未知' : report.node,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-          ),
-        ),
-        if (report.temporary)
-          const _Badge(
-            label: '临时测试内核',
-            color: Tokens.inkMuted,
-            tint: Tokens.idleTint,
-          ),
-      ]);
+  Widget _diagnoseNodeRow(DiagnoseReport report) => Wrap(
+        spacing: 10,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          const Text('当前检测节点', style: Tokens.hint),
+          Text(report.node.isEmpty ? '未知' : report.node,
+              style: Tokens.body.copyWith(fontWeight: FontWeight.w700)),
+          if (report.temporary)
+            const _Badge(
+              label: '临时测试内核',
+              color: Tokens.inkMuted,
+              tint: Tokens.idleTint,
+            ),
+        ],
+      );
 
   /// Where the traffic exits and who operates the IP address.
   Widget _egressPanel(DiagnoseReport report) {
@@ -201,39 +213,33 @@ extension _ChecksPage on _HomePageState {
               quality.isNative ||
               quality.isHosting) ...[
             const SizedBox(height: 6),
-            Row(children: [
-              const Text('网络特征标签', style: Tokens.hint),
-              const SizedBox(width: 10),
-              if (quality.isNative)
-                const _Badge(
-                    label: '原生IP', color: Tokens.ok, tint: Tokens.okTint),
-              if (quality.isHosting)
-                const Padding(
-                  padding: EdgeInsets.only(left: 6),
-                  child: _Badge(
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('网络特征标签', style: Tokens.hint),
+                if (quality.isNative)
+                  const _Badge(
+                      label: '原生 IP', color: Tokens.ok, tint: Tokens.okTint),
+                if (quality.isHosting)
+                  const _Badge(
                       label: '数据中心', color: Tokens.cyan, tint: Tokens.idleTint),
-                ),
-              if (quality.isProxy)
-                const Padding(
-                  padding: EdgeInsets.only(left: 6),
-                  child: _Badge(
+                if (quality.isProxy)
+                  const _Badge(
                       label: '已知代理', color: Tokens.warn, tint: Tokens.warnTint),
-                ),
-              if (quality.isVpn)
-                const Padding(
-                  padding: EdgeInsets.only(left: 6),
-                  child: _Badge(
-                      label: '商业VPN',
+                if (quality.isVpn)
+                  const _Badge(
+                      label: '商业 VPN',
                       color: Tokens.inkMuted,
                       tint: Tokens.idleTint),
-                ),
-              if (quality.isTor)
-                const Padding(
-                  padding: EdgeInsets.only(left: 6),
-                  child: _Badge(
-                      label: 'Tor节点', color: Tokens.bad, tint: Tokens.warnTint),
-                ),
-            ]),
+                if (quality.isTor)
+                  const _Badge(
+                      label: 'Tor 节点',
+                      color: Tokens.errorInk,
+                      tint: Tokens.badTint),
+              ],
+            ),
           ],
           const SizedBox(height: 8),
           const Text(
@@ -401,6 +407,7 @@ extension _ChecksPage on _HomePageState {
                     SizedBox(
                       width: 110,
                       child: TextField(
+                        key: const PageStorageKey('pathInterval'),
                         controller: _pathInterval,
                         enabled: !_pathSaving,
                         decoration: const InputDecoration(suffixText: '秒'),
@@ -426,33 +433,7 @@ extension _ChecksPage on _HomePageState {
               const SizedBox(height: 12),
               const Divider(),
               const SizedBox(height: 10),
-              Row(children: [
-                SizedBox(
-                  width: 140,
-                  child: TextField(
-                    controller: _pathLabel,
-                    enabled: !_pathSaving,
-                    decoration: const InputDecoration(labelText: '名称（可选）'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _pathURL,
-                    enabled: !_pathSaving,
-                    decoration: const InputDecoration(
-                      labelText: '自定义检测网址',
-                      hintText: 'https://…',
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                FilledButton.tonal(
-                  onPressed:
-                      _pathSaving ? null : () => unawaited(_addPathTarget()),
-                  child: const Text('添加'),
-                ),
-              ]),
+              _pathTargetForm(),
               const SizedBox(height: 6),
               Text(
                 '间隔允许范围 ${_pathLimits.minIntervalSec}–${_pathLimits.maxIntervalSec} 秒；'
@@ -466,18 +447,62 @@ extension _ChecksPage on _HomePageState {
         ],
       );
 
+  Widget _pathTargetForm() => LayoutBuilder(builder: (context, space) {
+        final name = TextField(
+          key: const PageStorageKey('pathLabel'),
+          controller: _pathLabel,
+          enabled: !_pathSaving,
+          textInputAction: TextInputAction.next,
+          decoration: const InputDecoration(labelText: '名称（可选）'),
+        );
+        final url = TextField(
+          key: const PageStorageKey('pathURL'),
+          controller: _pathURL,
+          enabled: !_pathSaving,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(
+            labelText: '自定义检测网址',
+            hintText: 'https://…',
+          ),
+        );
+        final add = FilledButton.tonal(
+          onPressed: _pathSaving ? null : () => unawaited(_addPathTarget()),
+          child: const Text('添加'),
+        );
+        if (space.maxWidth < 36 * MediaQuery.textScalerOf(context).scale(14)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [name, url, add],
+          );
+        }
+        return Row(spacing: 10, children: [
+          Flexible(flex: 2, child: name),
+          Expanded(flex: 3, child: url),
+          add,
+        ]);
+      });
+
   Widget _pathStatusPanel() => _Panel(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            const Text('上轮检测状态',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
-            const Spacer(),
-            if (_pathStatus.running)
-              const _Badge(label: '巡检中', color: Tokens.ok, tint: Tokens.okTint)
-            else
-              const _Badge(
-                  label: '空闲待命', color: Tokens.inkMuted, tint: Tokens.idleTint),
-          ]),
+          Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 10,
+              runSpacing: 6,
+              children: [
+                const Text('上轮检测状态',
+                    style:
+                        TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                if (_pathStatus.running)
+                  const _Badge(
+                      label: '巡检中', color: Tokens.ok, tint: Tokens.okTint)
+                else
+                  const _Badge(
+                      label: '空闲待命',
+                      color: Tokens.inkMuted,
+                      tint: Tokens.idleTint),
+              ]),
           const SizedBox(height: 10),
           if (!_pathStatus.hasRun)
             const Text('还没有检测记录。开启后会按间隔自动运行。', style: Tokens.hint)
@@ -489,7 +514,8 @@ extension _ChecksPage on _HomePageState {
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text('异常目标：${_pathStatus.failures.join(', ')}',
-                    style: const TextStyle(fontSize: 12.5, color: Tokens.bad)),
+                    style: const TextStyle(
+                        fontSize: 12.5, color: Tokens.errorInk)),
               ),
             if (_pathStatus.switched.isNotEmpty)
               Padding(
@@ -546,7 +572,7 @@ extension _ChecksPage on _HomePageState {
               padding: EdgeInsets.zero,
               size: 16,
               tooltip: '删除此网址',
-              color: Tokens.bad,
+              color: Tokens.errorInk,
               onPressed: _pathSaving ? null : () => _removePathTarget(target),
               icon: const Icon(Icons.delete_outline_rounded, size: 16),
             ),
@@ -616,33 +642,50 @@ extension _ChecksPage on _HomePageState {
 
   /// TUN route inspection section.
   Widget _tunSection() => Column(
+        key: _tunSectionKey,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _SectionHeader(
-            title: 'TUN 路径检查',
+            title: _androidOverview ? 'VPN 路径检查' : 'TUN 路径检查',
             subtitle: 'ROUTING_INTEGRITY',
             trailing: OutlinedButton.icon(
-              onPressed: _busy ? null : _runTunChecks,
+              onPressed: _busy || _checkingRoute || !_serviceReady
+                  ? null
+                  : _runTunChecks,
               icon: const Icon(Icons.fact_check_outlined, size: 16),
-              label: const Text('检查路径'),
+              label: Text(_checkingRoute ? '正在检查路径…' : '检查路径'),
             ),
           ),
-          const Text(
-            '在 TUN 模式下校验「系统直连路径」与「内核出口路径」：两者一致才证明整机流量确实经过内核。'
-            '同时确认虚拟网卡适配器、默认路由、DNS 劫持及节点直连排除配置。',
+          Text(
+            _androidOverview
+                ? '检查 VPN 隧道是否已建立，再通过当前代理线路发送 HTTPS 请求，验证能否收到响应。'
+                : '检查系统和内核的出口是否一致，以及虚拟网卡、默认路由、DNS 劫持和节点直连排除配置。',
             style: Tokens.small,
           ),
           const SizedBox(height: 12),
-          if (_tunChecks.isEmpty)
+          if (_checkingRoute)
+            _Panel(
+              child: Semantics(
+                liveRegion: true,
+                child: const Text('正在等待检查结果，可返回总览断开连接。', style: Tokens.body),
+              ),
+            )
+          else if (_routeCheckError case final error?)
+            _Notice(kind: _NoticeKind.bad, text: error)
+          else if (_tunChecks.isEmpty)
             _Panel(
               child: _EmptyState(
-                text: _connectionMode != 'tun'
-                    ? '路径检查只在 TUN 模式连接后才有意义。当前是系统代理模式。'
-                    : (_connected
-                        ? '还没有检查结果。点击「检查路径」运行一次。'
-                        : '路径检查只在 TUN 模式连接后才有意义。当前是 TUN 模式，但还没有连接。'),
-                actionLabel: _connectionMode == 'tun' ? null : '切换到 TUN',
-                onAction: _connectionMode == 'tun'
+                text: _androidOverview
+                    ? (_connected ? '点击「检查路径」验证当前线路。' : '连接 VPN 后即可检查代理线路。')
+                    : _connectionMode != 'tun'
+                        ? '路径检查只在 TUN 模式连接后才有意义。当前是系统代理模式。'
+                        : (_connected
+                            ? '还没有检查结果。点击「检查路径」运行一次。'
+                            : '路径检查只在 TUN 模式连接后才有意义。当前是 TUN 模式，但还没有连接。'),
+                actionLabel: _androidOverview || _connectionMode == 'tun'
+                    ? null
+                    : '切换到 TUN',
+                onAction: _androidOverview || _connectionMode == 'tun'
                     ? null
                     : () => _goTo(_AppPage.connect),
               ),
@@ -655,8 +698,10 @@ extension _ChecksPage on _HomePageState {
                   for (final check in _tunChecks) _tunCheckRow(check),
                   const SizedBox(height: 6),
                   Text(
-                    _tunChecksActive
-                        ? '出口一致表明系统所有应用流量确实进入隧道；不一致说明有流量绕过内核。'
+                    _androidOverview
+                        ? '验证使用当前代理出站。单独配置的应用或网站分流规则需分别检查。'
+                        : _tunChecksActive
+                        ? '出口一致表示本次检查使用了相同出口。请结合路由和排除配置判断其他应用的路径。'
                         : '当前不是 TUN 模式或尚未连接，以上显示为前置环境状态。',
                     style: Tokens.hint,
                   ),
@@ -666,85 +711,92 @@ extension _ChecksPage on _HomePageState {
         ],
       );
 
-  Widget _siteRow(SiteCheck site) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Row(children: [
-          Icon(
-            site.state == 'ok'
-                ? Icons.check_circle_rounded
-                : Icons.info_outline_rounded,
-            size: 18,
-            color: siteStateColor(site.state),
-          ),
-          const SizedBox(width: 10),
-          SizedBox(
-            width: 90,
-            child: Text(
-              site.name,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-          ),
-          SizedBox(
-            width: 80,
-            child: Text(
-              siteStateLabel(site.state),
-              style: TextStyle(fontSize: 12, color: siteStateColor(site.state)),
-            ),
-          ),
-          Expanded(child: Text(site.detail, style: Tokens.hint)),
-          if (site.latencyMs > 0)
-            Text('${site.latencyMs} ms',
-                style: Tokens.number.copyWith(color: Tokens.cyan)),
-          if (site.httpCode > 0) ...[
-            const SizedBox(width: 12),
-            SizedBox(
-              width: 44,
-              child: Text(
-                '${site.httpCode}',
-                textAlign: TextAlign.right,
-                style: Tokens.hint,
-              ),
-            ),
-          ],
-        ]),
-      );
+  Widget _siteRow(SiteCheck site) {
+    final color = siteStateColor(site.state);
+    final identity = Row(mainAxisSize: MainAxisSize.min, spacing: 8, children: [
+      Icon(
+          site.state == 'ok'
+              ? Icons.check_circle_rounded
+              : Icons.info_outline_rounded,
+          size: 18,
+          color: color),
+      Flexible(
+          child: Text(site.name,
+              style: Tokens.body.copyWith(fontWeight: FontWeight.w700))),
+    ]);
+    final result = Wrap(
+      spacing: 12,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(siteStateLabel(site.state),
+            style: Tokens.small.copyWith(color: color)),
+        if (site.latencyMs > 0)
+          Text('${site.latencyMs} ms',
+              style: Tokens.number.copyWith(color: Tokens.cyan)),
+        if (site.httpCode > 0)
+          Text('HTTP ${site.httpCode}', style: Tokens.hint),
+      ],
+    );
+    final detail = Text(site.detail, style: Tokens.hint);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: LayoutBuilder(builder: (context, space) {
+        if (space.maxWidth < 44 * MediaQuery.textScalerOf(context).scale(14)) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 5,
+            children: [identity, result, if (site.detail.isNotEmpty) detail],
+          );
+        }
+        return Row(spacing: 14, children: [
+          Expanded(flex: 2, child: identity),
+          Expanded(flex: 3, child: detail),
+          Expanded(flex: 3, child: result),
+        ]);
+      }),
+    );
+  }
 
   Widget _tunCheckRow(TunCheck check) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Icon(
-            check.state == 'ok'
-                ? Icons.check_circle_rounded
-                : check.state == 'warn'
-                    ? Icons.info_outline_rounded
-                    : Icons.error_outline_rounded,
-            size: 18,
-            color: tunCheckColor(check.state),
-          ),
-          const SizedBox(width: 10),
-          SizedBox(
-            width: 120,
-            child: Text(
-              check.name,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-          ),
-          Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(check.detail,
-                  style: const TextStyle(fontSize: 12.5, height: 1.4)),
-              if (check.value.isNotEmpty)
-                Text(check.value, style: Tokens.number),
-            ]),
-          ),
-          const SizedBox(width: 10),
-          _Badge(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: LayoutBuilder(builder: (context, space) {
+          final compact = space.maxWidth <
+              480 * MediaQuery.textScalerOf(context).scale(14) / 14;
+          final label = Text(check.name,
+              style: Tokens.body.copyWith(fontWeight: FontWeight.w700));
+          final detail =
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(check.detail, style: Tokens.small),
+            if (check.value.isNotEmpty) Text(check.value, style: Tokens.number),
+          ]);
+          final badge = _Badge(
             label: tunCheckLabel(check.state),
             color: tunCheckColor(check.state),
             tint: Tokens.idleTint,
             showDot: true,
-          ),
-        ]),
+          );
+          if (compact) {
+            return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [label, badge]),
+                  const SizedBox(height: 6),
+                  detail,
+                ]);
+          }
+          return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 14,
+              children: [
+                SizedBox(width: 150, child: label),
+                Expanded(child: detail),
+                badge,
+              ]);
+        }),
       );
 }

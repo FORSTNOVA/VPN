@@ -76,139 +76,170 @@ class _TerminalBrand extends StatelessWidget {
 }
 
 class _TerminalHeading extends StatelessWidget {
-  const _TerminalHeading(
-      {required this.page, required this.compact, this.trailing});
+  const _TerminalHeading({
+    required this.page,
+    required this.mobile,
+    required this.trailing,
+  });
+
   final _AppPage page;
-  final bool compact;
-  final Widget? trailing;
+  final bool mobile;
+  final Widget trailing;
 
   @override
   Widget build(BuildContext context) {
     final large = MediaQuery.textScalerOf(context).scale(14) > 18;
-    return Row(
-      children: [
-        ExcludeSemantics(
-          child: ColoredBox(
-            color: Tokens.yellow,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              child: Text((page.index + 1).toString().padLeft(2, '0'),
-                  style: Tokens.terminal.copyWith(
-                      fontSize: compact ? 15 : 18,
-                      color: Tokens.background,
-                      letterSpacing: 0.5)),
+    final home = page == _AppPage.connect;
+    return Row(children: [
+      if (mobile && home)
+        const Expanded(child: _TerminalBrand(compact: true))
+      else ...[
+        if (!large) ...[
+          ExcludeSemantics(
+            child: Text(
+              (page.index + 1).toString().padLeft(2, '0'),
+              style: Tokens.terminal
+                  .copyWith(fontSize: mobile ? 18 : 22, color: Tokens.yellow),
             ),
           ),
-        ),
-        const SizedBox(width: 10),
+          Container(
+              width: 2,
+              height: 19,
+              color: Tokens.yellow,
+              transform: Matrix4.skewX(-.24),
+              margin: const EdgeInsets.only(left: 12, right: 10)),
+        ],
         Expanded(
-            child: Wrap(
-          spacing: 10,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Semantics(
-                header: true,
-                child: Text(page.label,
-                    style: Tokens.pageTitle
-                        .copyWith(fontSize: compact ? 18 : 22))),
-            if (!large)
-              ExcludeSemantics(
-                  child: Text(page.englishCode,
-                      style: Tokens.terminal
-                          .copyWith(fontSize: compact ? 12 : 14))),
-          ],
-        )),
-        if (trailing case final status?) ...[
-          const SizedBox(width: 16),
-          status,
-        ] else if (!large)
-          const SizedBox(
-              width: 32,
-              child: _AkStripes(height: 8, color: Tokens.hairlineBright)),
+          child: Wrap(
+            spacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Semantics(
+                  header: true,
+                  child: Text(page.label,
+                      style: Tokens.pageTitle
+                          .copyWith(fontSize: mobile ? 18 : 22))),
+              if (!mobile && !large)
+                ExcludeSemantics(
+                    child: Text(page.englishCode,
+                        style: Tokens.terminal
+                            .copyWith(fontSize: 13, letterSpacing: 1.8))),
+            ],
+          ),
+        ),
       ],
-    );
+      const SizedBox(width: 8),
+      ConstrainedBox(
+          constraints: BoxConstraints(
+              maxWidth: mobile ? MediaQuery.sizeOf(context).width * .49 : 225),
+          child: trailing),
+    ]);
   }
 }
 
-/// Side navigation shares the same destinations and glyphs as the bottom bar.
+/// The same destinations and focus order are used in both sidebars.
 class _TerminalNavItem extends StatelessWidget {
-  const _TerminalNavItem(
-      {required this.page,
-      required this.selected,
-      required this.count,
-      required this.onTap});
+  const _TerminalNavItem({
+    required this.page,
+    required this.compact,
+    required this.selected,
+    required this.count,
+    required this.onTap,
+  });
+
   final _AppPage page;
+  final bool compact;
   final bool selected;
   final String? count;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
+    final large = MediaQuery.textScalerOf(context).scale(14) > 18;
     final fg = selected ? Tokens.background : Tokens.ink;
-    final secondary = selected ? const Color(0xFF4A535C) : Tokens.inkMuted;
+    final secondary = selected ? const Color(0xFF43505B) : Tokens.inkFaint;
+    final label = Text(page.label,
+        textAlign: compact ? TextAlign.center : TextAlign.start,
+        style: TextStyle(
+            color: fg,
+            fontSize: compact ? 12 : 15,
+            height: 1.25,
+            fontWeight: selected ? FontWeight.w800 : FontWeight.w600));
+    final icon = Icon(page.icon,
+        size: 22, color: selected ? Tokens.background : Tokens.inkMuted);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 2, 10, 2),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 10, vertical: 2),
       child: Semantics(
         selected: selected,
-        button: true,
-        child: Material(
-          color: selected ? Tokens.ink : Colors.transparent,
-          animationDuration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : const Duration(milliseconds: 120),
-          child: InkWell(
-            onTap: onTap,
-            hoverColor: selected ? Tokens.yellowTint : Tokens.surfaceElevated,
-            focusColor: Tokens.cyanTint,
+        child: Tooltip(
+          message: '${page.label}  Ctrl+${page.index + 1}',
+          excludeFromSemantics: true,
+          child: TextButton(
+            onPressed: onTap,
+            style: TextButton.styleFrom(
+              backgroundColor: selected ? Tokens.ink : Colors.transparent,
+              foregroundColor: fg,
+              overlayColor: Tokens.cyan,
+              padding: EdgeInsets.zero,
+              visualDensity: VisualDensity.standard,
+              minimumSize: const Size(48, 52),
+              shape: const BeveledRectangleBorder(
+                  borderRadius:
+                      BorderRadius.only(bottomRight: Radius.circular(8))),
+              animationDuration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 140),
+            ).copyWith(
+              side: WidgetStateProperty.resolveWith((states) =>
+                  states.contains(WidgetState.focused)
+                      ? BorderSide(
+                          color: selected ? Tokens.blue : Tokens.cyan, width: 2)
+                      : BorderSide.none),
+            ),
             child: Container(
-              padding: const EdgeInsets.fromLTRB(13, 11, 10, 11),
+              width: double.infinity,
               decoration: BoxDecoration(
                   border: Border(
                       left: BorderSide(
                           color: selected ? Tokens.yellow : Colors.transparent,
                           width: 4))),
-              child: Row(children: [
-                Icon(page.icon, color: fg, size: 22),
-                const SizedBox(width: 12),
-                Expanded(
-                    child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(page.label,
-                        style: TextStyle(
-                            color: fg,
-                            fontSize: 14,
-                            height: 1.25,
-                            fontWeight:
-                                selected ? FontWeight.w800 : FontWeight.w600)),
-                    const SizedBox(height: 3),
-                    ExcludeSemantics(
-                        child: Text(page.englishCode,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Tokens.terminal.copyWith(color: secondary))),
-                  ],
-                )),
-                if (count case final value?)
-                  Container(
-                    constraints: const BoxConstraints(maxWidth: 49),
-                    color:
-                        selected ? Tokens.background : Tokens.surfaceElevated,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-                    child: Text(value,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Tokens.terminal.copyWith(
-                            color: selected ? Tokens.yellow : Tokens.cyan,
-                            fontSize: 14)),
-                  )
-                else if (selected)
-                  const SizedBox(
-                      width: 20,
-                      child: _AkStripes(height: 12, color: Color(0x38252D34))),
-              ]),
+              padding: EdgeInsets.fromLTRB(
+                  compact ? 1 : 12, 10, compact ? 5 : 12, 10),
+              child: compact
+                  ? Column(mainAxisSize: MainAxisSize.min, children: [
+                      icon,
+                      const SizedBox(height: 5),
+                      label,
+                    ])
+                  : Row(children: [
+                      icon,
+                      const SizedBox(width: 14),
+                      Expanded(
+                          child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                            label,
+                            if (!large) ...[
+                              const SizedBox(height: 3),
+                              ExcludeSemantics(
+                                  child: Text(page.englishCode,
+                                      style: Tokens.terminal
+                                          .copyWith(color: secondary))),
+                            ],
+                          ])),
+                      if (count != null && !large)
+                        Padding(
+                            padding: const EdgeInsets.only(left: 4),
+                            child: Text(count!,
+                                style: Tokens.terminal
+                                    .copyWith(color: secondary, fontSize: 16)))
+                      else if (selected && !large)
+                        const SizedBox(
+                            width: 24,
+                            child: _AkStripes(
+                                height: 12, color: Color(0x40252D34))),
+                    ]),
             ),
           ),
         ),

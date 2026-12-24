@@ -58,13 +58,31 @@ impl Monitor {
         let Some(session) = self.session.as_mut() else {
             return Ok(json!({"available":false,"reason":"未连接"}));
         };
-        let mut active = Vec::with_capacity(session.active.len());
-        let mut samples = Vec::new();
+        let (up, down) = Self::record(&self.db, session, false)?;
+        let (last, last_up, last_down) = session.previous;
+        let seconds = last.elapsed().as_secs_f64();
+        session.previous = (Instant::now(), up, down);
+        Ok(json!({
+            "available":true, "uploadTotal":up, "downloadTotal":down,
+            "uploadRate":((up-last_up) as f64/seconds) as u64,
+            "downloadRate":((down-last_down) as f64/seconds) as u64,
+            "connectionCount":session.active.len(),
+        }))
+    }
+
+    fn record(db: &Store, session: &mut Session, finishing: bool) -> Result<(u64, u64), String> {
+        let rows = session.source.snapshot();
+        let mut active = Vec::with_capacity(if finishing {
+            0
+        } else {
+            session.active.len().min(rows.len())
+        });
+        let mut samples = Vec::with_capacity(rows.len());
         let mut finished = Vec::new();
         let (mut up, mut down) = (session.completed_up, session.completed_down);
         let (mut closed_up, mut closed_down) = (0, 0);
-        for row in session.source.snapshot() {
-            let closed = row.closed.load(Ordering::Acquire);
+        for row in rows {
+            let closed = finishing || row.closed.load(Ordering::Acquire);
             let u = row.upload.load(Ordering::Relaxed);
             let d = row.download.load(Ordering::Relaxed);
             let app = app_name(&row);
@@ -94,8 +112,7 @@ impl Monitor {
             }
         }
         let now = chrono::Local::now();
-        self.db
-            .record_traffic_snapshot(
+        db.record_traffic_snapshot(
                 &session.key,
                 &samples,
                 &now.format("%Y-%m-%dT%H").to_string(),
@@ -109,16 +126,8 @@ impl Monitor {
         session.source.acknowledge(&finished);
         session.completed_up += closed_up;
         session.completed_down += closed_down;
-        let (last, last_up, last_down) = session.previous;
-        let seconds = last.elapsed().as_secs_f64();
-        session.previous = (Instant::now(), up, down);
         session.active = active;
-        Ok(json!({
-            "available":true, "uploadTotal":up, "downloadTotal":down,
-            "uploadRate":((up-last_up) as f64/seconds) as u64,
-            "downloadRate":((down-last_down) as f64/seconds) as u64,
-            "connectionCount":session.active.len(),
-        }))
+        Ok((up, down))
     }
 
     pub(super) fn connection_rows(&self) -> Vec<Value> {
@@ -134,8 +143,10 @@ impl Monitor {
         }).collect()
     }
     pub(super) fn finish(&mut self) -> Result<(), String> {
-        self.sample()?;
-        self.session = None;
+        // A storage failure must be reported without retaining a dead router's flows.
+        if let Some(mut session) = self.session.take() {
+            Self::record(&self.db, &mut session, true)?;
+        }
         Ok(())
     }
 }
@@ -154,6 +165,26 @@ mod tests {
         net::{TcpListener, TcpStream},
         time::{timeout, Duration},
     };
+
+    #[test]
+    fn failed_last_write_still_releases_the_traffic_source() {
+        let home = std::env::temp_dir().join(format!("smartvpn-close-{}", rand::random::<u64>()));
+        std::fs::create_dir(&home).unwrap();
+        let mut monitor = Monitor::open(&home).unwrap();
+        let router = Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            Default::default(),
+        );
+        let source = Arc::downgrade(&router.traffic);
+        monitor.attach(router.traffic.clone());
+        drop(router);
+        monitor.db.close().unwrap();
+        assert!(monitor.finish().is_err());
+        assert!(source.upgrade().is_none());
+        assert!(monitor.session.is_none());
+        drop(monitor);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[tokio::test]
     async fn summary_and_detail_keep_the_same_sample_until_next_refresh() {

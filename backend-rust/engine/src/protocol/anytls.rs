@@ -4,8 +4,8 @@ use std::{
     collections::VecDeque,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{ready, Context, Poll},
+    sync::{Arc, Mutex, OnceLock},
+    task::{ready, Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -15,8 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, Rea
 
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
-        UdpPacketSocket,
+        BoxFuture, BoxedStream, ChainIssue, OutboundDialer, OutboundUdpDialer, ProxyConnector,
+        TargetAddr, UdpPacketSocket,
     },
     transport::tls::{TlsClient, TlsConfig},
 };
@@ -63,7 +63,7 @@ pub struct AnyTlsDialer {
 
 impl AnyTlsDialer {
     pub fn new(cfg: AnyTlsConfig) -> Self {
-        Self::with_underlay(cfg, Arc::new(DirectDialer))
+        Self::with_underlay(cfg, Arc::new(ProxyConnector))
     }
 
     pub fn with_underlay(cfg: AnyTlsConfig, underlay: Arc<dyn OutboundDialer>) -> Self {
@@ -86,7 +86,10 @@ impl AnyTlsDialer {
 
 fn push_frame(out: &mut Vec<u8>, cmd: u8, sid: u32, data: &[u8]) -> io::Result<()> {
     let len = u16::try_from(data.len()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "AnyTLS frame exceeds 65535 bytes")
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AnyTLS frame exceeds 65535 bytes",
+        )
     })?;
     out.push(cmd);
     out.extend_from_slice(&sid.to_be_bytes());
@@ -99,7 +102,10 @@ const UOT_MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
 
 impl OutboundDialer for AnyTlsDialer {
     fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
-        Box::pin(crate::hop_trace::verify_relay(self, Some("AnyTLS TLS 握手")))
+        Box::pin(crate::hop_trace::verify_relay(
+            self,
+            Some("AnyTLS TLS 握手"),
+        ))
     }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
@@ -118,7 +124,14 @@ impl OutboundDialer for AnyTlsDialer {
                     (session.inner, session.next_sid)
                 } else {
                     let raw = self.underlay.dial_tcp(&self.server).await?;
-                    let tls = self.tls.connect(raw, &self.server.host(), None).await?;
+                    let tls = match self.tls.connect(raw, &self.server.host(), None).await {
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            #[cfg(target_os = "android")]
+                            crate::android_network_log("AnyTLS TLS handshake timed out");
+                            return Err(io::Error::new(e.kind(), ChainIssue::EntryTlsTimeout));
+                        }
+                        result => result?,
+                    };
                     let padding_len: u16 = rand::thread_rng().gen_range(16..=64);
                     init.extend_from_slice(&self.password_sha256);
                     init.extend_from_slice(&padding_len.to_be_bytes());
@@ -178,6 +191,13 @@ enum FrameReadState {
     },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Output {
+    Data,
+    Flush,
+    Heartbeat,
+}
+
 pub struct AnyTlsStream {
     inner: Option<BoxedStream>,
     sid: u32,
@@ -191,6 +211,8 @@ pub struct AnyTlsStream {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_plain_len: usize,
+    heartbeat_waiter: Option<Waker>,
+    write_waiter: Option<Waker>,
     fin_queued: bool,
     fin_sent: bool,
 }
@@ -213,12 +235,20 @@ impl AnyTlsStream {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_plain_len: 0,
+            heartbeat_waiter: None,
+            write_waiter: None,
             fin_queued: false,
             fin_sent: false,
         }
     }
 
-    fn flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn drain(&mut self, cx: &mut Context<'_>, flush: bool) -> Poll<io::Result<()>> {
+        if self.corrupted {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AnyTLS stream failed",
+            )));
+        }
         while self.write_pos < self.write_buf.len() {
             match Pin::new(self.inner.as_mut().unwrap())
                 .poll_write(cx, &self.write_buf[self.write_pos..])
@@ -240,7 +270,35 @@ impl AnyTlsStream {
         }
         self.write_buf.clear();
         self.write_pos = 0;
+        if flush {
+            let result = ready!(Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx));
+            result.inspect_err(|_| self.corrupted = true)?;
+        }
         Poll::Ready(Ok(()))
+    }
+
+    // A heartbeat read can finish a partially written application frame, or the
+    // writer can flush a queued reply. The TLS writer retains only one waker.
+    // Wake the other half on completion, including a transport failure.
+    fn poll_output(&mut self, cx: &mut Context<'_>, source: Output) -> Poll<io::Result<()>> {
+        let result = self.drain(
+            cx,
+            source != Output::Data || self.heartbeat_waiter.is_some(),
+        );
+        let (caller, peer) = if source == Output::Heartbeat {
+            (&mut self.heartbeat_waiter, &mut self.write_waiter)
+        } else {
+            (&mut self.write_waiter, &mut self.heartbeat_waiter)
+        };
+        if result.is_pending() {
+            *caller = Some(cx.waker().clone());
+        } else {
+            *caller = None;
+            if let Some(waker) = peer.take() {
+                waker.wake();
+            }
+        }
+        result
     }
 }
 
@@ -289,7 +347,30 @@ impl AsyncRead for AnyTlsStream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
+        let stream = self.get_mut();
+        if stream.corrupted {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AnyTLS stream failed",
+            )));
+        }
+        let result = stream.read_frames(cx, out);
+        if let Poll::Ready(Err(_)) = &result {
+            stream.corrupted = true;
+            if let Some(waker) = stream.write_waiter.take() {
+                waker.wake();
+            }
+        }
+        result
+    }
+}
+
+impl AnyTlsStream {
+    fn read_frames(&mut self, cx: &mut Context<'_>, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self;
+        if this.heartbeat_waiter.is_some() {
+            ready!(this.poll_output(cx, Output::Heartbeat))?;
+        }
         loop {
             if this.plain_pos < this.plain_len {
                 let avail = &this.frame_buf[this.plain_pos..this.plain_len];
@@ -311,8 +392,7 @@ impl AsyncRead for AnyTlsStream {
                         buf,
                         filled,
                         "AnyTLS stream ended before a complete frame header"
-                    ))
-                    .inspect_err(|_| this.corrupted = true)?;
+                    ))?;
                     let cmd = buf[0];
                     let sid = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
                     let len = u16::from_be_bytes([buf[5], buf[6]]) as usize;
@@ -330,8 +410,7 @@ impl AsyncRead for AnyTlsStream {
                         &mut this.frame_buf,
                         filled,
                         "truncated AnyTLS frame payload"
-                    ))
-                    .inspect_err(|_| this.corrupted = true)?;
+                    ))?;
                     let cmd_val = *cmd;
                     let sid_val = *sid;
                     this.read_state = FrameReadState::Header {
@@ -349,20 +428,32 @@ impl AsyncRead for AnyTlsStream {
                             return Poll::Ready(Ok(()));
                         }
                         CMD_ALERT => {
-                            this.corrupted = true;
                             let msg = String::from_utf8_lossy(&this.frame_buf);
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::ConnectionRefused,
                                 format!("AnyTLS alert: {msg}"),
                             )));
                         }
+                        CMD_SYNACK if sid_val == this.sid && !this.frame_buf.is_empty() => {
+                            #[cfg(target_os = "android")]
+                            crate::android_network_log("AnyTLS upstream rejected stream open");
+                            // The server may include a private endpoint in its reason.
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "AnyTLS server rejected stream open (SYNACK)",
+                            )));
+                        }
+                        CMD_HEART_REQUEST => {
+                            push_frame(&mut this.write_buf, CMD_HEART_RESPONSE, sid_val, &[])?;
+                            ready!(this.poll_output(cx, Output::Heartbeat))?;
+                        }
                         CMD_WASTE
                         | CMD_SYNACK
                         | CMD_UPDATE_PADDING_SCHEME
-                        | CMD_HEART_REQUEST
                         | CMD_HEART_RESPONSE
-                        | CMD_SERVER_SETTINGS
-                        | _ => {}
+                        | CMD_SERVER_SETTINGS => {}
+                        // Frames for closed streams and unknown extension commands.
+                        _ => {}
                     }
                 }
             }
@@ -383,18 +474,12 @@ impl AsyncWrite for AnyTlsStream {
                 "write after AnyTLS FIN",
             )));
         }
-        if self.write_pos < self.write_buf.len() {
-            match self.as_mut().flush_write_buf(cx) {
-                Poll::Ready(Ok(())) => {
-                    let accepted = self.pending_plain_len;
-                    self.pending_plain_len = 0;
-                    if accepted > 0 {
-                        return Poll::Ready(Ok(accepted));
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
+        if self.corrupted || !self.write_buf.is_empty() || self.heartbeat_waiter.is_some() {
+            ready!(self.poll_output(cx, Output::Data))?;
+        }
+        if self.pending_plain_len != 0 {
+            // A reader may already have drained this frame while sending a pong.
+            return Poll::Ready(Ok(std::mem::take(&mut self.pending_plain_len)));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -406,7 +491,7 @@ impl AsyncWrite for AnyTlsStream {
         this.write_pos = 0;
         push_frame(&mut this.write_buf, CMD_PSH, sid, &buf[..take])?;
         this.pending_plain_len = take;
-        match self.as_mut().flush_write_buf(cx) {
+        match self.poll_output(cx, Output::Data) {
             Poll::Ready(Ok(())) => {
                 self.pending_plain_len = 0;
                 Poll::Ready(Ok(take))
@@ -417,9 +502,7 @@ impl AsyncWrite for AnyTlsStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.flush_write_buf(cx))?;
-        let result = ready!(Pin::new(self.inner.as_mut().unwrap()).poll_flush(cx));
-        Poll::Ready(result.inspect_err(|_| self.corrupted = true))
+        self.poll_output(cx, Output::Flush)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -443,23 +526,36 @@ impl OutboundUdpDialer for AnyTlsDialer {
         Box::pin(async move {
             let magic = TargetAddr::Domain(UOT_MAGIC_ADDRESS.to_string(), 0);
             let stream = self.dial_tcp(&magic).await?;
-            Ok(Box::new(AnyTlsUdpSocket {
-                stream: tokio::sync::Mutex::new(Some(stream)),
-                state: tokio::sync::Mutex::new(None),
-                reader: tokio::sync::Mutex::new(None),
-                writer: tokio::sync::Mutex::new(None),
-                ready: tokio::sync::Notify::new(),
-            }) as Box<dyn UdpPacketSocket>)
+            Ok(Box::new(AnyTlsUdpSocket::new(stream)) as Box<dyn UdpPacketSocket>)
         })
     }
 }
 
+struct UotWriter {
+    stream: WriteHalf<BoxedStream>,
+    frame: Vec<u8>,
+}
+
 struct AnyTlsUdpSocket {
-    stream: tokio::sync::Mutex<Option<BoxedStream>>,
-    state: tokio::sync::Mutex<Option<TargetAddr>>,
-    reader: tokio::sync::Mutex<Option<ReadHalf<BoxedStream>>>,
-    writer: tokio::sync::Mutex<Option<WriteHalf<BoxedStream>>>,
-    ready: tokio::sync::Notify,
+    peer: OnceLock<TargetAddr>,
+    reader: tokio::sync::Mutex<ReadHalf<BoxedStream>>,
+    writer: tokio::sync::Mutex<UotWriter>,
+}
+
+impl AnyTlsUdpSocket {
+    fn new(stream: BoxedStream) -> Self {
+        // Read AnyTLS control frames immediately. A rejected UDP stream must
+        // interrupt the relay even if QUIC has yet to send its first datagram.
+        let (reader, stream) = tokio::io::split(stream);
+        Self {
+            peer: OnceLock::new(),
+            reader: tokio::sync::Mutex::new(reader),
+            writer: tokio::sync::Mutex::new(UotWriter {
+                stream,
+                frame: Vec::new(),
+            }),
+        }
+    }
 }
 
 impl UdpPacketSocket for AnyTlsUdpSocket {
@@ -469,30 +565,35 @@ impl UdpPacketSocket for AnyTlsUdpSocket {
         target: &'a TargetAddr,
     ) -> BoxFuture<'a, io::Result<usize>> {
         Box::pin(async move {
-            let mut w_guard = self.writer.lock().await;
-            if w_guard.is_none() {
-                let mut stream = self.stream.lock().await.take().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "AnyTLS UoT stream already consumed")
-                })?;
-                let mut hdr = Vec::with_capacity(64);
-                hdr.push(0x01); // isConnect = true
-                target.write_socks_addr(&mut hdr)?;
-                stream.write_all(&hdr).await?;
-                stream.flush().await?;
-                let (r, w) = tokio::io::split(stream);
-                *self.state.lock().await = Some(target.clone());
-                *self.reader.lock().await = Some(r);
-                *w_guard = Some(w);
-                self.ready.notify_waiters();
+            let len = u16::try_from(payload.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "UDP payload too large")
+            })?;
+            let mut writer = self.writer.lock().await;
+            let UotWriter { stream, frame } = &mut *writer;
+            if !frame.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "previous AnyTLS UoT frame was interrupted",
+                ));
             }
-            let len = u16::try_from(payload.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "UDP payload too large"))?;
-            let mut pkt = Vec::with_capacity(2 + payload.len());
-            pkt.extend_from_slice(&len.to_be_bytes());
-            pkt.extend_from_slice(payload);
-            let w = w_guard.as_mut().expect("writer initialized");
-            w.write_all(&pkt).await?;
-            w.flush().await?;
+            // Connected UoT v2 writes the destination once for this whole flow.
+            if let Some(peer) = self.peer.get() {
+                if peer != target {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot change the peer of a connected AnyTLS UoT stream",
+                    ));
+                }
+            } else {
+                frame.push(0x01);
+                target.write_socks_addr(frame)?;
+                self.peer.set(target.clone()).expect("single UoT writer");
+            }
+            frame.extend_from_slice(&len.to_be_bytes());
+            frame.extend_from_slice(payload);
+            stream.write_all(frame).await?;
+            stream.flush().await?;
+            frame.clear();
             Ok(payload.len())
         })
     }
@@ -502,26 +603,16 @@ impl UdpPacketSocket for AnyTlsUdpSocket {
         output: crate::dialer::UdpBuffer<'a>,
     ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
         Box::pin(async move {
-            loop {
-                {
-                    let mut r_guard = self.reader.lock().await;
-                    if let Some(r) = r_guard.as_mut() {
-                        let mut len_buf = [0u8; 2];
-                        r.read_exact(&mut len_buf).await?;
-                        let len = output
-                            .read_frame(r, u16::from_be_bytes(len_buf), "AnyTLS UoT")
-                            .await?;
-                        let peer = self
-                            .state
-                            .lock()
-                            .await
-                            .clone()
-                            .unwrap_or_else(|| TargetAddr::Ip(([0, 0, 0, 0], 0).into()));
-                        return Ok((len, peer));
-                    }
-                }
-                self.ready.notified().await;
-            }
+            let mut reader = self.reader.lock().await;
+            let len = reader.read_u16().await?;
+            let peer = self.peer.get().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsolicited AnyTLS UoT packet before destination",
+                )
+            })?;
+            let n = output.read_frame(&mut *reader, len, "AnyTLS UoT").await?;
+            Ok((n, peer.clone()))
         })
     }
 }
@@ -547,6 +638,18 @@ mod tests {
                 Ok(Box::new(client) as BoxedStream)
             })
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_tls_is_distinct_from_no_udp_reply() {
+        let (dialer, server) = TestServer::new();
+        let error = dialer.dial_udp().await.err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.get_ref().unwrap().downcast_ref::<ChainIssue>(),
+            Some(&ChainIssue::EntryTlsTimeout)
+        );
+        assert_eq!(server.underlay.calls.load(Ordering::SeqCst), 1);
     }
 
     struct TestServer {
@@ -625,13 +728,100 @@ mod tests {
         }
     }
 
-    async fn assert_frame(peer: &mut TlsStream<DuplexStream>, cmd: u8, sid: u32, data: &[u8]) {
+    async fn assert_frame(peer: &mut (impl AsyncRead + Unpin), cmd: u8, sid: u32, data: &[u8]) {
         assert_eq!(peer.read_u8().await.unwrap(), cmd);
         assert_eq!(peer.read_u32().await.unwrap(), sid);
         assert_eq!(usize::from(peer.read_u16().await.unwrap()), data.len());
         let mut payload = vec![0; data.len()];
         peer.read_exact(&mut payload).await.unwrap();
         assert_eq!(payload, data);
+    }
+
+    #[tokio::test]
+    async fn v2_heartbeat_echoes_request_id_before_payload() {
+        let (io, mut peer) = tokio::io::duplex(32);
+        let mut client = AnyTlsStream::new(Box::new(io), 3, None);
+        let mut opening = Vec::new();
+        push_frame(&mut opening, CMD_SYNACK, 3, &[]).unwrap();
+        push_frame(&mut opening, CMD_HEART_REQUEST, 99, &[]).unwrap();
+        let remote = async {
+            peer.write_all(&opening).await.unwrap();
+            assert_frame(&mut peer, CMD_HEART_RESPONSE, 99, &[]).await;
+            let mut data = Vec::new();
+            push_frame(&mut data, CMD_PSH, 3, &[42]).unwrap();
+            peer.write_all(&data).await.unwrap();
+        };
+        let test = async {
+            let (reply, ()) = tokio::join!(client.read_u8(), remote);
+            assert_eq!(reply.unwrap(), 42);
+        };
+        tokio::time::timeout(Duration::from_secs(2), test)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_failed_synack_rejects_only_its_stream_and_prevents_reuse() {
+        let (io, mut peer) = tokio::io::duplex(128);
+        let pool = Arc::new(Mutex::new(VecDeque::new()));
+        let mut client = AnyTlsStream::new(Box::new(io), 3, Some(pool.clone()));
+        let mut frames = Vec::new();
+        push_frame(&mut frames, CMD_SYNACK, 2, b"old stream").unwrap();
+        push_frame(&mut frames, CMD_PSH, 3, &[10]).unwrap();
+        push_frame(
+            &mut frames,
+            CMD_SYNACK,
+            3,
+            b"remote error with private endpoint",
+        )
+        .unwrap();
+        push_frame(&mut frames, CMD_PSH, 3, &[99]).unwrap();
+        peer.write_all(&frames).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 10);
+        let err = client.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!err.to_string().contains("private endpoint"));
+        assert!(client.write_all(b"another request").await.is_err());
+        assert!(client.read_u8().await.is_err());
+        drop(client);
+        assert!(pool.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn v2_heartbeat_does_not_duplicate_or_interleave_a_partial_write() {
+        let (io, mut peer) = tokio::io::duplex(8);
+        let (mut reader, mut writer) = tokio::io::split(AnyTlsStream::new(Box::new(io), 4, None));
+        let data = [5u8; 1024];
+        let test = async {
+            let write = tokio::spawn(async move {
+                writer.write_all(&data).await.unwrap();
+                writer.write_all(&[7]).await.unwrap();
+                writer.flush().await.unwrap();
+            });
+            let mut initial = [0; 8];
+            peer.read_exact(&mut initial).await.unwrap();
+            let mut ping = Vec::new();
+            push_frame(&mut ping, CMD_HEART_REQUEST, 0, &[]).unwrap();
+            peer.write_all(&ping).await.unwrap();
+            let read = tokio::spawn(async move { reader.read_u8().await.unwrap() });
+            tokio::task::yield_now().await;
+            let mut wire = initial.to_vec();
+            wire.resize(HEADER_LEN + data.len(), 0);
+            peer.read_exact(&mut wire[initial.len()..]).await.unwrap();
+            let mut expected = Vec::new();
+            push_frame(&mut expected, CMD_PSH, 4, &data).unwrap();
+            assert_eq!(wire, expected);
+            assert_frame(&mut peer, CMD_HEART_RESPONSE, 0, &[]).await;
+            assert_frame(&mut peer, CMD_PSH, 4, &[7]).await;
+            let mut reply = Vec::new();
+            push_frame(&mut reply, CMD_PSH, 4, &[9]).unwrap();
+            peer.write_all(&reply).await.unwrap();
+            assert_eq!(read.await.unwrap(), 9);
+            write.await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), test)
+            .await
+            .unwrap();
     }
 
     async fn assert_open(peer: &mut TlsStream<DuplexStream>, sid: u32, target: &TargetAddr) {
@@ -709,15 +899,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uot_relay_reports_open_failure_before_the_first_packet() {
+        let (io, mut server) = tokio::io::duplex(128);
+        let sock = AnyTlsUdpSocket::new(Box::new(AnyTlsStream::new(Box::new(io), 1, None)));
+        let mut frames = Vec::new();
+        push_frame(&mut frames, CMD_SYNACK, 1, b"UDP rejected").unwrap();
+        server.write_all(&frames).await.unwrap();
+        let mut buf = [0u8; 16];
+        let refused = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn uot_relay_cannot_send_another_destination_to_the_first_peer() {
+        let (io, _server) = tokio::io::duplex(128);
+        let sock = AnyTlsUdpSocket::new(Box::new(io));
+        let first = TargetAddr::domain("one.test", 123);
+        let second = TargetAddr::domain("two.test", 123);
+        sock.send_to(b"one", &first).await.unwrap();
+        let err = sock.send_to(b"two", &second).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        sock.send_to(b"three", &first).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uot_cancelled_partial_frame_retires_the_writer() {
+        let (io, _server) = tokio::io::duplex(8);
+        let sock = AnyTlsUdpSocket::new(Box::new(io));
+        let peer = TargetAddr::domain("example.test", 443);
+        let mut send = sock.send_to(&[5; 128], &peer);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        drop(send);
+        let err = sock.send_to(&[6; 128], &peer).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
     async fn anytls_uot_connected_roundtrip() {
         let (client_io, mut server_io) = tokio::io::duplex(4096);
-        let sock = AnyTlsUdpSocket {
-            stream: tokio::sync::Mutex::new(Some(Box::new(client_io) as BoxedStream)),
-            state: tokio::sync::Mutex::new(None),
-            reader: tokio::sync::Mutex::new(None),
-            writer: tokio::sync::Mutex::new(None),
-            ready: tokio::sync::Notify::new(),
-        };
+        let sock = AnyTlsUdpSocket::new(Box::new(client_io));
         let target = TargetAddr::Ip("1.2.3.4:8443".parse().unwrap());
 
         let srv = tokio::spawn(async move {

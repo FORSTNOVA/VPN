@@ -9,6 +9,7 @@ mod node_ip;
 #[path = "../../../../shared/node_uri.rs"]
 mod node_uri;
 mod china;
+mod legacy_chains;
 mod regions;
 mod traffic;
 use smartvpn_store::traffic_archive;
@@ -98,11 +99,16 @@ enum MergeRequest<'a> {
     Nodes(&'a tasks::Progress),
 }
 
+struct ControlListener {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
 pub struct ControlPlane {
     pub port: u16,
     pub token: String,
     pub state: Arc<Mutex<RuntimeState>>,
-    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    listener: Mutex<Option<ControlListener>>,
     merge_lock: Mutex<()>,
     tasks: tasks::Tasks,
 }
@@ -133,7 +139,7 @@ impl ControlPlane {
             port,
             token,
             state,
-            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            listener: Mutex::new(None),
             merge_lock: Mutex::new(()),
             tasks: Default::default(),
         });
@@ -206,13 +212,29 @@ impl ControlPlane {
                 }
             }
         });
-        let cp_srv = Arc::clone(&cp);
-        tokio::spawn(async move {
+        let cp_srv = Arc::downgrade(&cp);
+        let shared = cp.state.clone();
+        let mut changes = smartvpn_engine::adaptive::subscribe();
+        let task = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
+                    Some(result) = clients.join_next(), if !clients.is_empty() => {
+                        if let Err(error) = result {
+                            eprintln!("control connection task failed (panic={})", error.is_panic());
+                            health.note(smartvpn_engine::tun::Incident::ControllerError, None, 0);
+                        }
+                    }
+                    revision = changes.changed() => {
+                        revision.expect("process-wide route publisher closed");
+                        let mut st = shared.lock().await;
+                        if let Err(error) = tunnel::sync_chain_status(&mut st) {
+                            st.push_event("error", "更新代理链状态失败", &error, false);
+                        }
+                    }
                     _ = health.terminal_failure() => {
-                        let mut st = cp_srv.state.lock().await;
+                        let mut st = shared.lock().await;
                         tunnel::reap_failed(&mut st).await;
                     }
                     accepted = listener.accept() => {
@@ -224,11 +246,14 @@ impl ControlPlane {
                                 continue;
                             }
                         };
-                        let cp_conn = Arc::clone(&cp_srv);
-                        tokio::spawn(async move {
+                        let cp_conn = cp_srv.clone();
+                        clients.spawn(async move {
                             let svc = hyper::service::service_fn(move |req| {
-                                let cp_req = Arc::clone(&cp_conn);
+                                let cp_req = cp_conn.upgrade();
                                 async move {
+                                    let Some(cp_req) = cp_req else {
+                                        return Ok(text_resp(StatusCode::SERVICE_UNAVAILABLE, "controller stopped"));
+                                    };
                                     let cp_err = Arc::clone(&cp_req);
                                     let res = tokio::spawn(async move { cp_req.handle(req).await }).await;
                                     match res {
@@ -260,21 +285,41 @@ impl ControlPlane {
                     }
                 }
             }
+            drop(listener);
+            clients.abort_all();
+            while let Some(result) = clients.join_next().await {
+                if let Err(error) = result {
+                    if !error.is_cancelled() {
+                        eprintln!("control connection task panicked during shutdown");
+                    }
+                }
+            }
+        });
+        *cp.listener.lock().await = Some(ControlListener {
+            stop: shutdown_tx,
+            task,
         });
 
         Ok(cp)
     }
 
     pub async fn shutdown(&self) {
+        // Closing the accept loop also releases its state and idle HTTP sockets.
+        // Wait for that ownership to end before returning to the platform.
+        if let Some(listener) = self.listener.lock().await.take() {
+            if listener.stop.send(()).is_err() {
+                eprintln!("control listener exited before shutdown");
+            }
+            if let Err(error) = listener.task.await {
+                eprintln!("control listener failed (panic={})", error.is_panic());
+            }
+        }
         {
             let mut st = self.state.lock().await;
             if let Err(e) = tunnel::stop_tun(&mut st).await {
                 eprintln!("shutdown: {e}");
             }
             let _ = st.save();
-        }
-        if let Some(tx) = self.shutdown_tx.lock().await.take() {
-            let _ = tx.send(());
         }
     }
 
@@ -441,17 +486,7 @@ impl ControlPlane {
                 json_resp(StatusCode::OK, tunnel::tun_status_json(&st))
             }
             (Method::POST, "/api/tun/check") => {
-                let st = self.state.lock().await;
-                let ok = st.connected && st.tun_handle.is_some();
-                json_resp(
-                    StatusCode::OK,
-                    json!({
-                        "ok": ok,
-                        "rustEngine": true,
-                        "interface": st.tunnel_report.as_ref().map(|r| r.interface.as_str()).unwrap_or(""),
-                        "message": if ok { "纯 Rust TUN 路径正常" } else { "未连接" }
-                    }),
-                )
+                json_resp(StatusCode::OK, tunnel::check_path(&self.state).await)
             }
             (Method::GET, "/api/nodes") => {
                 let st = self.state.lock().await;
@@ -826,12 +861,23 @@ impl ControlPlane {
             return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
         };
         let mut st = self.state.lock().await;
+        if st.pending_forwarding.is_some() {
+            return text_resp(StatusCode::CONFLICT, "正在验证代理链，请稍后再修改设置");
+        }
         let mut allow_lan = st.persisted.allow_lan;
-        if let Some(value) = obj.get("allowLan") {
-            let Some(enabled) = value.as_bool() else {
-                return text_resp(StatusCode::BAD_REQUEST, "allowLan must be boolean");
-            };
-            allow_lan = enabled;
+        let mut dns_protection = st.persisted.dns_protection;
+        let mut strict_privacy = st.persisted.strict_privacy;
+        for (name, setting) in [
+            ("allowLan", &mut allow_lan),
+            ("dnsProtection", &mut dns_protection),
+            ("strictPrivacy", &mut strict_privacy),
+        ] {
+            if let Some(value) = obj.get(name) {
+                let Some(enabled) = value.as_bool() else {
+                    return text_resp(StatusCode::BAD_REQUEST, &format!("{name} must be boolean"));
+                };
+                *setting = enabled;
+            }
         }
         let mut socks_port = st.persisted.socks_port;
         if let Some(value) = obj.get("socksPort") {
@@ -840,7 +886,14 @@ impl ControlPlane {
             };
             socks_port = port as u16;
         }
-        if st.connected && (allow_lan != st.persisted.allow_lan || socks_port != st.persisted.socks_port) {
+        // These policies are captured when the managed TUN and listener start.
+        // Reject a change before persisting any other fields in the same request.
+        if st.connected
+            && (allow_lan != st.persisted.allow_lan
+                || socks_port != st.persisted.socks_port
+                || dns_protection != st.persisted.dns_protection
+                || strict_privacy != st.persisted.strict_privacy)
+        {
             return text_resp(StatusCode::CONFLICT, "disconnect before changing tunnel settings");
         }
         let site_routes = if let Some(value) = obj.get("siteRoutes") {
@@ -891,12 +944,8 @@ impl ControlPlane {
         if let Some(v) = obj.get("webRTCProtection").and_then(|v| v.as_bool()) {
             st.persisted.webrtc_protection = v;
         }
-        if let Some(v) = obj.get("dnsProtection").and_then(|v| v.as_bool()) {
-            st.persisted.dns_protection = v;
-        }
-        if let Some(v) = obj.get("strictPrivacy").and_then(|v| v.as_bool()) {
-            st.persisted.strict_privacy = v;
-        }
+        st.persisted.dns_protection = dns_protection;
+        st.persisted.strict_privacy = strict_privacy;
         st.persisted.allow_lan = allow_lan;
         st.persisted.socks_port = socks_port;
         if let Err(e) = st.save() {
@@ -906,8 +955,7 @@ impl ControlPlane {
     }
 
     async fn handle_connect(&self) -> Response<Full<Bytes>> {
-        let mut st = self.state.lock().await;
-        if let Err(e) = tunnel::start_tun(&mut st).await {
+        if let Err(e) = tunnel::connect(&self.state).await {
             return text_resp(StatusCode::BAD_REQUEST, &format!("{e}\n"));
         }
         json_resp(StatusCode::OK, json!({"ok": true, "connected": true}))
@@ -1273,29 +1321,30 @@ impl ControlPlane {
     }
 
     async fn handle_save_chain_profile(&self, body: &[u8]) -> Response<Full<Bytes>> {
-        let Ok(val) = serde_json::from_slice::<Value>(body) else {
-            return text_resp(StatusCode::BAD_REQUEST, "invalid JSON\n");
-        };
-        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("Chain").trim().to_owned();
-        let original = val.get("original").and_then(|v| v.as_str()).unwrap_or("").trim().to_owned();
         #[derive(serde::Deserialize)]
-        struct Members {
+        struct ProfileEdit {
+            id: Option<String>,
+            name: String,
+            #[serde(default)]
+            original: String,
             #[serde(default)]
             sessions: std::collections::BTreeMap<String, String>,
             hops: Vec<String>,
             #[serde(default)]
             backups: std::collections::BTreeMap<String, Vec<String>>,
         }
-        let Ok(Members { hops, backups, sessions }) = serde_json::from_value(val.clone()) else {
-            return text_resp(StatusCode::BAD_REQUEST, "invalid chain members");
+        let ProfileEdit { id, name, original, hops, backups, sessions } = match serde_json::from_slice(body) {
+            Ok(edit) => edit,
+            Err(e) => return text_resp(StatusCode::BAD_REQUEST, &format!("代理链参数无效：{e}")),
         };
-        let mut used = std::collections::HashSet::new();
-        if !(2..=8).contains(&hops.len())
-            || backups.keys().any(|key| !hops.contains(key))
-            || hops.iter().chain(backups.values().flatten()).any(|n| n.trim().is_empty() || !used.insert(n))
-        {
-            return text_resp(StatusCode::BAD_REQUEST, "代理链需要 2 至 8 跳，首选和备用节点不可重复");
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return text_resp(StatusCode::BAD_REQUEST, "请填写代理链名称");
         }
+        let used = match state::validate_chain_members(&hops, &backups) {
+            Ok(used) => used,
+            Err(error) => return text_resp(StatusCode::BAD_REQUEST, error),
+        };
         let mut st = self.state.lock().await;
         let nodes = st.all_proxy_values();
         for (node, mode) in &sessions {
@@ -1303,36 +1352,32 @@ impl ControlPlane {
             let kind = proxy.and_then(|p| p["type"].as_str());
             let early_data = mode == "ws-early-data" && proxy.is_some_and(|p|
                 p["type"] == "vless" && p["network"] == "ws" && p["tls"] == true && p["reality-opts"].is_null());
-            if !used.contains(node) || !(early_data || matches!((kind, mode.as_str()),
+            if !used.contains(node.as_str()) || !(early_data || matches!((kind, mode.as_str()),
                 (Some("vmess" | "vless" | "ss" | "trojan"), "mux") |
                 (Some("hysteria2" | "hy2" | "tuic"), "keepalive"))) {
                 return text_resp(StatusCode::BAD_REQUEST, &format!("节点 {node} 不支持连接选项 {mode}"));
             }
         }
-        let previous = st.persisted.clone();
-        let existing_id = if !original.is_empty() {
-            st.persisted
-                .chains
-                .iter()
-                .find(|c| c.name == original)
-                .map(|c| c.id.clone())
+        // Resolve the draft identity under the same lock as the write. A name
+        // typed into a new draft must never select a profile to overwrite.
+        let original = original.trim();
+        let id = id.filter(|id| !id.is_empty());
+        let id = if original.is_empty() {
+            id.unwrap_or_else(|| format!("chain-{:032x}", rand::random::<u128>()))
         } else {
-            st.persisted
-                .chains
-                .iter()
-                .find(|c| c.name == name)
-                .map(|c| c.id.clone())
+            let Some(current) = st.persisted.chains.iter().find(|c| c.name == original) else {
+                return text_resp(StatusCode::CONFLICT, "原代理链已变更，请重新打开编辑器");
+            };
+            if id.is_some_and(|id| id != current.id) {
+                return text_resp(StatusCode::CONFLICT, "代理链标识和原名称不匹配");
+            }
+            current.id.clone()
         };
-        let id = val
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or(existing_id)
-            .unwrap_or_else(|| format!("chain-{}", chrono::Utc::now().timestamp_millis()));
-        st.persisted
-            .chains
-            .retain(|c| c.id != id && (original.is_empty() || c.name != original) && c.name != name);
+        if st.persisted.chains.iter().any(|c| c.name == name && c.id != id) {
+            return text_resp(StatusCode::CONFLICT, "代理链名称已存在，请使用其他名称");
+        }
+        let previous = st.persisted.clone();
+        st.persisted.chains.retain(|c| c.id != id);
         st.persisted.chains.push(ProxyChain {
             id: id.clone(),
             name,
@@ -2093,7 +2138,7 @@ impl ControlPlane {
                 .tun_handle
                 .and_then(|h| smartvpn_engine::ffi::tun_router(h).ok())
             {
-                if let Err(e) = tunnel::configure_router(&st, &router, true) {
+                if let Err(e) = tunnel::reconfigure_router(&st, &router) {
                     st.push_event("region", "地区候选未更新", &e, false);
                 }
             }
@@ -2365,6 +2410,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_dns_policy_is_validated_before_mutation_and_frozen_while_connected() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartvpn-uplink-settings-{}",
+            rand::random::<u64>()
+        ));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge))
+            .await
+            .unwrap();
+        for name in ["dnsProtection", "strictPrivacy"] {
+            for invalid in [Value::Null, json!(0), json!("true")] {
+                let patch = json!({"allowLan":true, (name):invalid});
+                let res = cp
+                    .handle_update_settings(patch.to_string().as_bytes())
+                    .await;
+                assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+                assert!(!cp.state.lock().await.persisted.allow_lan);
+            }
+        }
+        let enable = br#"{"dnsProtection":true,"strictPrivacy":true}"#;
+        assert_eq!(
+            cp.handle_update_settings(enable).await.status(),
+            StatusCode::OK
+        );
+        cp.state.lock().await.connected = true;
+        assert_eq!(
+            cp.handle_update_settings(enable).await.status(),
+            StatusCode::OK
+        );
+        for name in ["dnsProtection", "strictPrivacy"] {
+            let patch = json!({"connectionMode":"changed", (name):false});
+            let res = cp
+                .handle_update_settings(patch.to_string().as_bytes())
+                .await;
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            let state = cp.state.lock().await;
+            assert!(state.persisted.dns_protection && state.persisted.strict_privacy);
+            assert_ne!(state.persisted.connection_mode, "changed");
+        }
+        cp.shutdown().await;
+        drop(cp);
+        let reloaded = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
+        assert!(reloaded.persisted.dns_protection && reloaded.persisted.strict_privacy);
+        drop(reloaded);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn mixed_proxy_settings_validate_before_mutating_and_persist() {
         let dir = std::env::temp_dir().join(format!("smartvpn-proxy-settings-{}", rand::random::<u64>()));
         let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge)).await.unwrap();
@@ -2537,9 +2629,7 @@ mod tests {
         let (mut tx3, conn3) = hyper::client::conn::http1::handshake(TokioIo::new(stream3))
             .await
             .unwrap();
-        tokio::spawn(async move {
-            let _ = conn3.await;
-        });
+        let driver = tokio::spawn(conn3);
         let res3 = tx3.send_request(probe_req).await.unwrap();
         assert_eq!(res3.status(), 200);
         let body3 = res3.into_body().collect().await.unwrap().to_bytes();
@@ -2547,7 +2637,52 @@ mod tests {
         assert_eq!(json3["failureStage"], "准备代理路径");
 
         cp.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+            .await
+            .expect("idle local HTTP connection outlived shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(tx3.is_closed());
+        assert_eq!(Arc::strong_count(&cp.state), 1);
+        drop(cp);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chain_profile_rejects_conflicts_without_changing_saved_or_active_chains() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-edit-{}", rand::random::<u64>()));
+        let cp = ControlPlane::start(dir.clone(), Arc::new(NoopBridge)).await.unwrap();
+        for name in ["A", "B"] {
+            let edit = json!({"original":"", "name":name, "hops":["first", "second"]});
+            let save = cp.handle_save_chain_profile(&serde_json::to_vec(&edit).unwrap()).await;
+            assert_eq!(save.status(), StatusCode::OK);
+        }
+        let snapshot = cp.state.lock().await.state_json();
+        let edit = |original: &str, name: &str| {
+            serde_json::to_vec(&json!({
+                "original":original,"name":name,"hops":["second","first"]
+            })).unwrap()
+        };
+        for (original, name) in [("", " A "), ("A", "B"), ("missing", "C")] {
+            let result = cp.handle_save_chain_profile(&edit(original, name)).await;
+            assert_eq!(result.status(), StatusCode::CONFLICT);
+        }
+        let empty = cp.handle_save_chain_profile(&edit("", "  ")).await;
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        let unchanged = cp.state.lock().await.state_json();
+        for key in ["chain", "chains", "activeChainId", "appGroupChains"] {
+            assert_eq!(snapshot[key], unchanged[key]);
+        }
+        let saved = cp.handle_save_chain_profile(&edit("B", "C")).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        let renamed = cp.state.lock().await.state_json();
+        assert_eq!(renamed["activeChainId"], snapshot["activeChainId"]);
+        assert_eq!(renamed["chains"]["A"], json!(["first", "second"]));
+        assert_eq!(renamed["chains"]["C"], json!(["second", "first"]));
+        assert!(renamed["chains"].get("B").is_none());
+        cp.shutdown().await;
+        drop(cp);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

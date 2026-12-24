@@ -190,7 +190,7 @@ pub(super) fn handle(st: &mut RuntimeState, action: &str, body: &Value) -> Resul
     st.node_first_delays.clear();
     st.health.clear();
     st.chain_probes.clear();
-    st.probe_nodes.clear();
+    st.probe_nodes = Default::default();
     st.probe_chain = None;
     st.path_status = json!({"running":false});
     Ok(json!({"ok":true,"rollback":true}))
@@ -230,6 +230,9 @@ mod tests {
                 .get(cipher)
                 .cloned()
                 .ok_or("no such key".into())
+        }
+        fn tunnel_status(&self, _: i32, _: bool) -> Result<(), String> {
+            Ok(())
         }
         fn drop_tunnel(&self) {}
         fn describe_tunnel(&self) -> Option<TunnelReport> {

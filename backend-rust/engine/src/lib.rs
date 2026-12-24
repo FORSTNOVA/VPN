@@ -22,7 +22,10 @@ pub mod process_win;
 #[cfg(windows)]
 mod windows_routes;
 mod proxy_group;
-pub use proxy_group::{default_latency_target, probe_delay, probe_latency_pair, LatencyError, CDN_LATENCY_URL, DEFAULT_LATENCY_URL};
+pub use proxy_group::{
+    default_latency_target, probe_delay, probe_latency_pair, verify_forwarding, ForwardingCheck,
+    LatencyError, CDN_LATENCY_URL, DEFAULT_LATENCY_URL,
+};
 pub mod traffic;
 pub mod tun;
 

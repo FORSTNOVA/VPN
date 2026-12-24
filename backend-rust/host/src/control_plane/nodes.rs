@@ -161,7 +161,7 @@ pub fn path_router(
         } else {
             None
         };
-        if let Some(target) = target.filter(|_| state.probe_nodes == proxies) {
+        if let Some(target) = target.filter(|_| state.probe_nodes.as_ref() == proxies.as_slice()) {
             let live = smartvpn_engine::ffi::tun_router(handle).map_err(|e| e.to_string())?;
             let dialer = live
                 .outbounds
@@ -336,7 +336,7 @@ mod tests {
             let mut state = RuntimeState::load(&dir, Arc::new(NoopBridge)).unwrap();
             let mut proxy = json!({"name":"demo","type":"socks5","server":"127.0.0.1","port":1080});
             state.persisted.merged_proxies = vec![proxy.clone()];
-            state.probe_nodes = state.all_proxy_values();
+            state.probe_nodes = state.all_proxy_values().into();
             state.tun_handle = Some(-1);
             let hops = ["demo".to_owned()];
             assert!(path_router(&state, &hops, &Default::default()).is_err());

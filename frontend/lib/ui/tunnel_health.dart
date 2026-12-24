@@ -65,6 +65,7 @@ class TunnelHealthCard extends StatelessWidget {
       child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
+          key: const PageStorageKey('tunnel'),
           tilePadding: EdgeInsets.zero,
           childrenPadding: const EdgeInsets.only(bottom: 8),
           leading: const Icon(Icons.monitor_heart_outlined, color: Tokens.cyan),

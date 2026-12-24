@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use super::vless::{ProxyTransport, VlessSecurity};
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
+        BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, ProxyConnector, TargetAddr,
         UdpPacketSocket,
     },
     transport::tls::TlsConfig,
@@ -29,7 +29,7 @@ pub struct TrojanDialer {
 
 impl TrojanDialer {
     pub fn new(cfg: TrojanConfig) -> Self {
-        Self::with_underlay(cfg, Arc::new(DirectDialer))
+        Self::with_underlay(cfg, Arc::new(ProxyConnector))
     }
 
     pub fn with_underlay(cfg: TrojanConfig, underlay: Arc<dyn OutboundDialer>) -> Self {

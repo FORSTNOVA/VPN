@@ -15,6 +15,7 @@ static jclass g_bridge = NULL;
 static jmethodID g_seal = NULL;
 static jmethodID g_open = NULL;
 static jmethodID g_protect = NULL;
+static jmethodID g_tunnel_status = NULL;
 static jmethodID g_drop_tunnel = NULL;
 static jmethodID g_describe_tunnel = NULL;
 static jmethodID g_resolve_owner_package = NULL;
@@ -77,6 +78,7 @@ int smartvpn_jni_bridge_init(const char *class_name) {
     if (!(g_seal = (*env)->GetStaticMethodID(env, local, "seal", "(Ljava/lang/String;)Ljava/lang/String;")) ||
         !(g_open = (*env)->GetStaticMethodID(env, local, "open", "(Ljava/lang/String;)Ljava/lang/String;")) ||
         !(g_protect = (*env)->GetStaticMethodID(env, local, "protect", "(I)Z")) ||
+        !(g_tunnel_status = (*env)->GetStaticMethodID(env, local, "tunnelStatus", "(IZ)Z")) ||
         !(g_drop_tunnel = (*env)->GetStaticMethodID(env, local, "dropTunnel", "()V")) ||
         !(g_describe_tunnel = (*env)->GetStaticMethodID(env, local, "describeTunnelNow", "()Ljava/lang/String;")) ||
         !(g_resolve_owner_package = (*env)->GetStaticMethodID(env, local, "resolveOwnerPackage",
@@ -111,8 +113,8 @@ static char *copy_string(JNIEnv *env, jstring value) {
     return copy;
 }
 
-int smartvpn_jni_protect(int fd) {
-    if (g_bridge == NULL || g_protect == NULL) {
+static int call_boolean_method(jmethodID method, const jvalue *args) {
+    if (g_bridge == NULL || method == NULL) {
         return -1;
     }
     int attached = 0;
@@ -120,7 +122,7 @@ int smartvpn_jni_protect(int fd) {
     if (env == NULL) {
         return -1;
     }
-    jboolean ok = (*env)->CallStaticBooleanMethod(env, g_bridge, g_protect, (jint)fd);
+    jboolean ok = (*env)->CallStaticBooleanMethodA(env, g_bridge, method, args);
     if ((*env)->ExceptionCheck(env)) {
         clear_exception(env);
         detach_if_needed(attached);
@@ -128,6 +130,16 @@ int smartvpn_jni_protect(int fd) {
     }
     detach_if_needed(attached);
     return ok == JNI_TRUE ? 0 : -1;
+}
+
+int smartvpn_jni_protect(int fd) {
+    const jvalue args[] = {{.i = fd}};
+    return call_boolean_method(g_protect, args);
+}
+
+int smartvpn_jni_tunnel_status(int fd, int forwarding) {
+    const jvalue args[] = {{.i = fd}, {.z = forwarding ? JNI_TRUE : JNI_FALSE}};
+    return call_boolean_method(g_tunnel_status, args);
 }
 
 int smartvpn_jni_protect_cb(int fd) {

@@ -1160,8 +1160,16 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('renders the rail and the connection page', (tester) async {
+    Future<void> pumpWideWindow(WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
       await pumpApp(tester);
+    }
+
+    testWidgets('renders the rail and the connection page', (tester) async {
+      await pumpWideWindow(tester);
 
       expect(find.text('SmartVPN'), findsOneWidget);
       expect(find.text('未连接'), findsWidgets);
@@ -1182,11 +1190,11 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('every sub-page renders its own controls', (tester) async {
-      await pumpApp(tester);
+      await pumpWideWindow(tester);
 
       await tester.tap(navItem('线路'));
       await tester.pumpAndSettle();
-      expect(find.text('选择模式'), findsOneWidget);
+      expect(find.text('智能选路 · 手动'), findsOneWidget);
       expect(find.text('测全部节点'), findsOneWidget);
       expect(find.text('搜索节点名称'), findsOneWidget);
       expect(find.text('添加节点'), findsOneWidget);
@@ -1253,12 +1261,12 @@ void main() {
       expect(find.text('订阅诊断'), findsOneWidget);
       expect(find.text('获取节点'), findsOneWidget);
       // With no local service there is no saved list to draw.
-      expect(find.text('已保存的订阅'), findsNothing);
+      expect(find.text('已保存的订阅源'), findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('adding a node asks for a link and reports a refusal',
         (tester) async {
-      await pumpApp(tester);
+      await pumpWideWindow(tester);
       await tester.tap(navItem('线路'));
       await tester.pumpAndSettle();
 
@@ -1358,9 +1366,11 @@ void main() {
       expect(find.text('本机'), findsOneWidget);
 
       for (final label in ['线路', '流量', '保护策略', '工具', '订阅', '总览']) {
+        await tester.ensureVisible(navItem(label));
+        await tester.pumpAndSettle();
         await tester.tap(navItem(label));
         await tester.pumpAndSettle();
-        expect(find.text(label), findsWidgets);
+        expect(find.text(label), findsAtLeastNWidgets(2));
       }
     });
 
@@ -1402,9 +1412,11 @@ void main() {
 
       await pumpApp(tester);
       for (final label in ['流量', '线路', '保护策略', '工具', '订阅', '总览']) {
+        await tester.ensureVisible(navItem(label));
+        await tester.pumpAndSettle();
         await tester.tap(navItem(label));
         await tester.pumpAndSettle();
-        expect(find.text(label), findsWidgets);
+        expect(find.text(label), findsAtLeastNWidgets(2));
       }
     });
 

@@ -146,6 +146,7 @@ extension _SubscriptionPage on _HomePageState {
       _Panel(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           TextField(
+            key: const PageStorageKey('subscription'),
             controller: _subscription,
             enabled: !_connected && !_busy,
             decoration: InputDecoration(
@@ -197,6 +198,7 @@ extension _SubscriptionPage on _HomePageState {
       _Panel(
         padding: EdgeInsets.zero,
         child: ExpansionTile(
+            key: const PageStorageKey('kernel'),
             title: const Text('内核与底层环境'),
             subtitle: const Text('代理内核、权限与 TUN 配置'),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
@@ -224,6 +226,7 @@ extension _SubscriptionPage on _HomePageState {
               ] else ...[
                 if (_rustKernel == null && _mihomoResolved.isNotEmpty)
                   TextField(
+                    key: const PageStorageKey('mihomo'),
                     controller: _mihomo,
                     enabled: !_connected && !_busy,
                     decoration: InputDecoration(
@@ -267,6 +270,7 @@ extension _SubscriptionPage on _HomePageState {
                 ]),
                 const SizedBox(height: 12),
                 TextField(
+                  key: const PageStorageKey('wintun'),
                   controller: _wintun,
                   enabled: !_connected && !_busy,
                   decoration: const InputDecoration(
@@ -309,7 +313,7 @@ extension _SubscriptionPage on _HomePageState {
     final active = !needsLink && entry.url == _savedSubscriptionUrl;
     final blocked = _busy || _kernelRunning;
     final uinfo = entry.userInfo;
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    final narrow = Tokens.compactContent(context);
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 6),

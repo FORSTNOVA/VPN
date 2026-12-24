@@ -6,6 +6,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -133,10 +134,68 @@ impl fmt::Display for TargetAddr {
     }
 }
 
+/// Failures of the shared transport, independent of the requested destination.
+/// Only these fixed descriptions may reach the status UI and connection journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainIssue {
+    SetupTimeout,
+    EntryTlsTimeout,
+    SetupFailed,
+    NoHandshakeReply,
+    SilentRelay,
+    RelayClosed,
+}
+
+impl ChainIssue {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SetupTimeout => "代理链建连超时",
+            Self::EntryTlsTimeout => "AnyTLS 节点的 TLS 握手超时",
+            Self::SetupFailed => "代理链建连失败",
+            Self::NoHandshakeReply => "HY2 握手数据已交给前置代理，6 秒内未收到 UDP 回包",
+            Self::SilentRelay => "代理链的 HY2 中继未收到 QUIC 回包",
+            Self::RelayClosed => "代理链的 HY2 中继连接已关闭",
+        }
+    }
+}
+
+impl std::fmt::Display for ChainIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ChainIssue {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainFault {
+    pub issue: ChainIssue,
+    pub retrying: bool,
+}
+
 /// Outbound TCP dialer implemented by direct sockets and all proxy protocols.
 /// Wrapping an `underlay: Arc<dyn OutboundDialer>` inside any protocol dialer
 /// enables arbitrary multi-hop chaining without extra local proxy ports.
 pub trait OutboundDialer: Send + Sync {
+    /// A current fault on a shared chain transport, if this dialer owns one.
+    fn chain_fault(&self) -> Option<ChainFault> {
+        None
+    }
+    fn chain_issue(&self) -> Option<ChainIssue> {
+        self.chain_fault().map(|fault| fault.issue)
+    }
+    /// The router owns maintenance only while this outbound is selected and permitted.
+    fn maintain_chain(
+        self: Arc<Self>,
+        _uplink: Arc<tokio::sync::Notify>,
+    ) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
+    /// Only the physical first hop resolves its own peer. A relay carries the name upstream.
+    #[cfg(windows)]
+    fn is_physical_connector(&self) -> bool {
+        false
+    }
     /// Independent peer handshake, or a verified relay when the protocol has no acknowledgement.
     fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
         Box::pin(crate::hop_trace::verify_relay(self, None))
@@ -149,15 +208,45 @@ pub trait OutboundDialer: Send + Sync {
 
 pub type SocketProtectHook = extern "C" fn(i32) -> i32;
 
-static PROTECT: std::sync::RwLock<Option<SocketProtectHook>> = std::sync::RwLock::new(None);
+#[derive(Clone, Copy)]
+pub(crate) struct Uplink {
+    pub protect: Option<SocketProtectHook>,
+    #[cfg(any(unix, test))]
+    pub system_proxy_dns: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Destination,
+    ProxyServer,
+}
+
+impl Uplink {
+    pub const IDLE: Self = Self {
+        protect: None,
+        #[cfg(any(unix, test))]
+        system_proxy_dns: false,
+    };
+
+    #[cfg(any(target_os = "android", test))]
+    fn encrypted_lookup(self, endpoint: Endpoint) -> bool {
+        self.protect.is_some() && !(matches!(endpoint, Endpoint::ProxyServer) && self.system_proxy_dns)
+    }
+}
+
+static UPLINK: std::sync::RwLock<Uplink> = std::sync::RwLock::new(Uplink::IDLE);
+
+pub(crate) fn set_uplink(uplink: Uplink) {
+    *UPLINK.write().unwrap() = uplink;
+}
 
 /// Install a process-wide protector. Return 1 for VpnService.protect success, 0 or negative on failure.
 pub fn set_socket_protect_hook(hook: Option<SocketProtectHook>) {
-    *PROTECT.write().unwrap() = hook;
+    set_uplink(Uplink { protect: hook, ..Uplink::IDLE });
 }
 
 pub fn protect_socket_fd(fd: i32) -> io::Result<()> {
-    let hook = *PROTECT.read().unwrap();
+    let hook = UPLINK.read().unwrap().protect;
     if let Some(protect) = hook {
         let result = protect(fd);
         if result != 1 {
@@ -203,21 +292,37 @@ pub(crate) fn bind_windows_egress(socket: &impl std::os::windows::io::AsRawSocke
     Ok(())
 }
 
-pub(crate) async fn resolve_endpoint((host, port): (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
-    #[cfg(any(windows, target_os = "android"))]
-    if let Ok(ip) = host.parse() {
-        return Ok(vec![SocketAddr::new(ip, port)].into_iter());
-    }
-    #[cfg(windows)]
-    let protected = WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire) != 0
+#[cfg(windows)]
+pub(crate) fn uses_protected_dns() -> io::Result<bool> {
+    Ok(WINDOWS_EGRESS.load(std::sync::atomic::Ordering::Acquire) != 0
         || match crate::windows_routes::tun_captures_default_ipv4() {
             Ok(captured) => captured,
             // On an IPv6-only network SmartVPN's IPv4 split routes cannot capture DNS.
             Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable => false,
             Err(e) => return Err(e),
-        };
+        })
+}
+
+pub(crate) async fn resolve_endpoint(endpoint: (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+    resolve(endpoint, Endpoint::Destination).await
+}
+
+/// The application is excluded from its Android VPN. Resolve only the physical
+/// proxy peer on that same uplink when system DNS is selected. The next hop
+/// stays a domain carried by the preceding proxy.
+pub(crate) async fn resolve_proxy_endpoint(endpoint: (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+    resolve(endpoint, Endpoint::ProxyServer).await
+}
+
+async fn resolve((host, port): (&str, u16), _endpoint: Endpoint) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+    #[cfg(any(windows, target_os = "android"))]
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![SocketAddr::new(ip, port)].into_iter());
+    }
+    #[cfg(windows)]
+    let protected = uses_protected_dns()?;
     #[cfg(target_os = "android")]
-    let protected = PROTECT.read().unwrap().is_some();
+    let protected = UPLINK.read().unwrap().encrypted_lookup(_endpoint);
     #[cfg(any(windows, target_os = "android"))]
     if protected {
         let address = crate::domestic::bootstrap_address(host).await?.0;
@@ -274,20 +379,34 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectDialer;
 
+pub(crate) struct ProxyConnector;
+
 impl OutboundDialer for DirectDialer {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(async move {
-            let stream = match target {
-                TargetAddr::Ip(addr) => connect_addresses(std::iter::once(*addr)).await?,
-                TargetAddr::Domain(host, port) => {
-                    connect_addresses(crate::dialer::resolve_endpoint((host.as_str(), *port)).await?)
-                        .await?
-                }
-            };
-            stream.set_nodelay(true)?;
-            Ok(Box::new(stream) as BoxedStream)
-        })
+        Box::pin(dial_socket(target, Endpoint::Destination))
     }
+}
+
+impl OutboundDialer for ProxyConnector {
+    #[cfg(windows)]
+    fn is_physical_connector(&self) -> bool {
+        true
+    }
+
+    fn dial_tcp<'a>(&'a self, server: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(dial_socket(server, Endpoint::ProxyServer))
+    }
+}
+
+async fn dial_socket(target: &TargetAddr, endpoint: Endpoint) -> io::Result<BoxedStream> {
+    let stream = match target {
+        TargetAddr::Ip(addr) => connect_addresses(std::iter::once(*addr)).await?,
+        TargetAddr::Domain(host, port) => {
+            connect_addresses(resolve((host, *port), endpoint).await?).await?
+        }
+    };
+    stream.set_nodelay(true)?;
+    Ok(Box::new(stream))
 }
 
 /// A fixed caller supplies its own capacity. TUN and chained transports
@@ -367,6 +486,20 @@ pub trait OutboundUdpDialer: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_physical_proxy_can_use_uplink_dns_during_vpn() {
+        extern "C" fn protect(_: i32) -> i32 { 1 }
+        let protected = Uplink { protect: Some(protect), system_proxy_dns: false };
+        let system = Uplink { system_proxy_dns: true, ..protected };
+        for endpoint in [Endpoint::ProxyServer, Endpoint::Destination] {
+            assert!(!Uplink::IDLE.encrypted_lookup(endpoint));
+            assert!(protected.encrypted_lookup(endpoint));
+        }
+        assert!(!system.encrypted_lookup(Endpoint::ProxyServer));
+        assert!(system.encrypted_lookup(Endpoint::Destination));
+        assert!(system.protect.is_some());
+    }
     use tokio::net::TcpListener;
 
     #[tokio::test]

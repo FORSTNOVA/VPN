@@ -78,7 +78,7 @@ fn to_wind(addr: &TargetAddr) -> WindAddr {
 async fn resolve(server: &TargetAddr) -> io::Result<SocketAddr> {
     match server {
         TargetAddr::Ip(addr) => Ok(*addr),
-        TargetAddr::Domain(host, port) => crate::dialer::resolve_endpoint((host.as_str(), *port))
+        TargetAddr::Domain(host, port) => crate::dialer::resolve_proxy_endpoint((host.as_str(), *port))
             .await?
             .next()
             .ok_or_else(|| io::Error::other("TUIC server has no address")),

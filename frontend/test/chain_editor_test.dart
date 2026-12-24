@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/services.dart';
+import 'package:smartvpn_windows/tokens.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/ui/chain_editor.dart';
@@ -8,7 +10,120 @@ import 'package:smartvpn_windows/ui/platform_check.dart';
 import 'package:smartvpn_windows/ui/hop_trace.dart';
 
 void main() {
-  testWidgets('seven platform results scroll on a phone and API keys have a distinct status', (tester) async {
+  Future<void> openProfile(WidgetTester tester,
+      {required Future<void> Function(String, List<String>,
+              Map<String, List<String>>, Map<String, String>)
+          save}) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      theme: Tokens.theme(),
+      home: Scaffold(
+          body: Builder(
+              builder: (context) => TextButton(
+                    onPressed: () =>
+                        Navigator.of(context).push<bool>(MaterialPageRoute(
+                      builder: (_) => ChainEditor(
+                        available: const ['入口节点', '出口节点', '备选节点'],
+                        initialName: '日常',
+                        initialHops: const ['入口节点', '出口节点'],
+                        initialBackups: const {
+                          '出口节点': ['备选节点']
+                        },
+                        initialSessions: const {'出口节点': 'keepalive'},
+                        sessionTypes: const {'出口节点': 'hysteria2'},
+                        book: ProbeBook(
+                            (_) => throw StateError('unexpected probe')),
+                        speeds: SpeedBook((_, __) =>
+                            throw StateError('unexpected speed test')),
+                        save: save,
+                      ),
+                    )),
+                    child: const Text('打开代理链'),
+                  ))),
+    ));
+    await tester.tap(find.text('打开代理链'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'Back protects a changed session and an exact undo exits without prompting',
+      (tester) async {
+    await openProfile(tester,
+        save: (_, __, ___, ____) async => fail('unexpected save'));
+    final toggle = find.widgetWithText(SwitchListTile, 'QUIC 长连接保活');
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('放弃未保存的改动？'), findsOneWidget);
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.text('未保存'), findsNothing);
+    await tester.tap(find.byTooltip('取消并返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开代理链'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'Ctrl+S serializes the reordered draft and blocks duplicate saves and back',
+      (tester) async {
+    final pending = Completer<void>();
+    var saves = 0;
+    await openProfile(tester, save: (name, hops, backups, sessions) async {
+      saves++;
+      expect(name, '日常');
+      expect(hops, ['出口节点', '入口节点']);
+      expect(backups, {
+        '出口节点': ['备选节点']
+      });
+      expect(sessions, {'出口节点': 'keepalive'});
+      await pending.future;
+    });
+    await tester.tap(find.byTooltip('下移').first);
+    await tester.pumpAndSettle();
+    expect(find.text('未保存'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyS);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('保存中'), findsOneWidget);
+    expect(saves, 1);
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('打开代理链'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets(
+      'failed save keeps draft visible and explicit discard leaves it unsaved',
+      (tester) async {
+    await openProfile(tester,
+        save: (_, __, ___, ____) async => throw Exception('名称已被使用'));
+    await tester.enterText(find.byType(TextField), '副本');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('名称已被使用').hitTestable(), findsOneWidget);
+    expect(find.text('副本'), findsOneWidget);
+    await tester.tap(find.byTooltip('取消并返回'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('放弃改动'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开代理链'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+      'seven platform results scroll on a phone and API keys have a distinct status',
+      (tester) async {
     await tester.binding.setSurfaceSize(const Size(360, 640));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     const names = ['ChatGPT', 'Netflix', 'YouTube', 'Claude', 'Gemini', 'Disney+', 'OpenAI API'];
@@ -70,8 +185,11 @@ void main() {
     await tester.ensureVisible(down);
     await tester.tap(down);
     await tester.pumpAndSettle();
-    final check = find.text('平台可用性检测');
+    // Reordering can put the header above the viewport.
+    final check = find.text('平台可用性检测', skipOffstage: false);
     await tester.ensureVisible(check);
+    await tester.pumpAndSettle();
+    expect(check.hitTestable(), findsOneWidget);
     await tester.tap(check);
     await tester.pumpAndSettle();
     expect(sent, {'hops':['B','A'], 'backups':{'A':['C']}, 'sessions':{'C':'mux'}});

@@ -135,6 +135,11 @@ public final class CoreBridge {
         }
     }
 
+    public static boolean tunnelStatus(int fd, boolean forwarding) {
+        SmartVpnService current = service;
+        return current != null && current.tunnelStatus(fd, forwarding);
+    }
+
     public static boolean systemOwnsVpn() {
         SmartVpnService current = service;
         return current != null && (current.systemStarted ||

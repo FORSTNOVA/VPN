@@ -6,7 +6,7 @@ part of '../main.dart';
 /// 2. Real-time active connection monitor (活跃连接流、实时带宽速率)
 extension _TrafficPage on _HomePageState {
   Widget _trafficPage() {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    final narrow = Tokens.compactContent(context);
 
     final rows = _traffic.connections;
     return ListView.builder(
@@ -476,42 +476,21 @@ extension _TrafficPage on _HomePageState {
               children: [
                 IconButton(
                   tooltip: '上一时段',
-                  icon: const Icon(Icons.chevron_left_rounded, size: 18),
+                  icon: const Icon(Icons.chevron_left_rounded),
                   onPressed: () => _shiftHistoryPeriod(-1),
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.all(6),
-                  constraints: const BoxConstraints(),
                 ),
-                InkWell(
-                  onTap: _pickHistoryDate,
-                  child: Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.calendar_today_rounded,
-                            size: 13, color: Tokens.yellow),
-                        const SizedBox(width: 6),
-                        Text(
-                          _historyDateDisplay(),
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: Tokens.ink,
-                          ),
-                        ),
-                      ],
-                    ),
+                Flexible(
+                  child: TextButton.icon(
+                    onPressed: _pickHistoryDate,
+                    icon: const Icon(Icons.calendar_today_rounded, size: 16),
+                    label: Text(_historyDateDisplay(),
+                        textAlign: TextAlign.center),
                   ),
                 ),
                 IconButton(
                   tooltip: '下一时段',
-                  icon: const Icon(Icons.chevron_right_rounded, size: 18),
+                  icon: const Icon(Icons.chevron_right_rounded),
                   onPressed: () => _shiftHistoryPeriod(1),
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.all(6),
-                  constraints: const BoxConstraints(),
                 ),
               ],
             ),
@@ -544,7 +523,8 @@ extension _TrafficPage on _HomePageState {
                 else
                   const SizedBox(width: 16),
                 const SizedBox(width: 8),
-                Text(
+                Flexible(
+                    child: Text(
                   '${two(h)}:00 - ${two(h)}:59',
                   style: TextStyle(
                     fontFamily: 'Consolas',
@@ -553,12 +533,13 @@ extension _TrafficPage on _HomePageState {
                         h == _historyHour ? FontWeight.w700 : FontWeight.w500,
                     color: h == _historyHour ? Tokens.yellow : Tokens.ink,
                   ),
-                ),
+                )),
               ],
             ),
           ),
       ],
       child: Container(
+        constraints: const BoxConstraints(minHeight: 48),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
         decoration: BoxDecoration(
           color: Tokens.surfaceElevated,
@@ -570,7 +551,8 @@ extension _TrafficPage on _HomePageState {
           children: [
             const Icon(Icons.schedule_rounded, size: 14, color: Tokens.yellow),
             const SizedBox(width: 6),
-            Text(
+            Flexible(
+                child: Text(
               '${two(_historyHour)}:00 - ${two(_historyHour)}:59',
               style: const TextStyle(
                 fontFamily: 'Consolas',
@@ -579,7 +561,7 @@ extension _TrafficPage on _HomePageState {
                 fontWeight: FontWeight.w600,
                 color: Tokens.yellow,
               ),
-            ),
+            )),
             const SizedBox(width: 4),
             const Icon(Icons.arrow_drop_down_rounded,
                 size: 16, color: Tokens.inkMuted),
@@ -872,7 +854,9 @@ extension _TrafficPage on _HomePageState {
                       ),
                     ),
                   ),
-                  const Text('// BANDWIDTH', style: Tokens.akBilingualEn),
+                  if (!Tokens.compactContent(context))
+                    const ExcludeSemantics(
+                        child: Text('BANDWIDTH', style: Tokens.akBilingualEn)),
                 ]),
                 const SizedBox(height: 14),
                 _Stats(items: [

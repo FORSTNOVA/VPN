@@ -1313,7 +1313,7 @@ String tunCheckLabel(String state) => switch (state) {
 Color tunCheckColor(String state) => switch (state) {
       'ok' => Tokens.ok,
       'warn' => Tokens.warn,
-      'fail' => Tokens.bad,
+      'fail' => Tokens.errorInk,
       _ => Tokens.idle,
     };
 
@@ -1323,7 +1323,7 @@ Color siteStateColor(String state) => switch (state) {
       'restricted' => Tokens.warn,
       // A pass that stopped early must not look like a measured failure.
       'skipped' => Tokens.inkFaint,
-      _ => Tokens.bad,
+      _ => Tokens.errorInk,
     };
 
 String siteStateLabel(String state) => switch (state) {
@@ -1524,7 +1524,7 @@ String protectionStateLabel({
   if (mode == 'vpn') {
     // Android carries everything through the system's VPN service, so there is
     // no setting to have got out of step: either the tunnel is up or it is not.
-    return tunActive ? '已连接 · VPN 全设备' : '内核运行中，VPN 隧道未就绪';
+    return tunActive ? '已连接 · VPN' : '内核运行中，VPN 隧道未就绪';
   }
   if (mode == 'tun') {
     return tunActive ? '已连接 · TUN 全设备' : '内核运行中，TUN 未就绪';
@@ -1539,16 +1539,16 @@ String protectionStateDetail({
   required bool tunActive,
   required bool proxyEnabled,
 }) {
-  if (!connected) return '连接后本机流量按所选节点转发。';
+  if (!connected) return '连接后按所选线路和分流规则转发。';
   if (blocked) return '同地区没有可用节点，SmartVPN 不会跨地区直连，正在等待节点恢复。';
   if (mode == 'vpn') {
     return tunActive
-        ? '系统 VPN 已接管全部应用的流量，它们都经过所选节点。'
+        ? '按分流规则选择出口。'
         : 'VPN 隧道尚未就绪，连接时会先向系统申请授权。';
   }
   if (mode == 'tun') {
     return tunActive
-        ? 'TUN 已接管系统流量，不使用系统代理的程序也在隧道内。'
+        ? 'TUN 已接管系统流量，按分流规则选择出口。'
         : 'TUN 尚未接管流量，点击连接会先检查管理员权限与 wintun.dll。';
   }
   return proxyEnabled

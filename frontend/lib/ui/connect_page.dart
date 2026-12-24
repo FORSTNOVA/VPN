@@ -71,11 +71,29 @@ extension _ConnectPage on _HomePageState {
         : Icons.power_settings_new_rounded;
   }
 
+  void _inspectCurrentRoute() {
+    _goTo(_AppPage.checks);
+    unawaited(_runTunChecks());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _page == _AppPage.checks) {
+        Scrollable.ensureVisible(_tunSectionKey.currentContext!,
+            alignment: .05);
+      }
+    });
+  }
+
   Widget _overview() {
     final hops = _homeProbeHops;
     final speedPath = _speeds.key(hops, _homeSpeedBackups);
     final tunMode = _connectionMode == 'tun';
-    final hasNoNodes = _nodes.isEmpty && _savedSubscriptions.isEmpty;
+    final needsSetup = _subscriptionsLoaded &&
+        !_connected &&
+        !_chainEnabled &&
+        !_busy &&
+        _connectionIssue == null &&
+        _nodes.isEmpty &&
+        _savedSubscriptionUrl.isEmpty &&
+        _savedSubscriptions.isEmpty;
 
     final (brief, color, _) = _connectionStatus;
     final changing = _connectionChange != null;
@@ -128,15 +146,23 @@ extension _ConnectPage on _HomePageState {
       effective: effective,
       changing: changing,
       stateColor: color,
-      stateLabel: changing || _connectionIssue != null
-          ? brief
-          : protectionStateLabel(
-              connected: _connected,
-              blocked: _blocked,
-              mode: _connectionMode,
-              tunActive: _tunActive,
-              proxyEnabled: _proxyEnabled,
-            ),
+      setup: needsSetup
+          ? (
+              importLink: () => _goTo(_AppPage.subscription),
+              add: _showAddNodeDialog,
+            )
+          : null,
+      stateLabel: needsSetup
+          ? '配置第一条线路'
+          : !effective
+              ? brief
+              : protectionStateLabel(
+                  connected: _connected,
+                  blocked: _blocked,
+                  mode: _connectionMode,
+                  tunActive: _tunActive,
+                  proxyEnabled: _proxyEnabled,
+                ),
       statusIcon: _statusIcon,
       busy: _busy,
       serviceReady: _serviceReady,
@@ -172,7 +198,9 @@ extension _ConnectPage on _HomePageState {
       statusDetail: switch (_connectionChange) {
         _ConnectionChange.start => '正在建立所选线路，完成后将更新接管状态。',
         _ConnectionChange.stop => '正在释放连接并恢复网络设置。',
-        null when _recovering => '正在恢复隧道，可断开连接取消重试。',
+        null when needsSetup => '导入已有订阅，或手动添加一个节点。',
+        null when _recovering => '正在尝试恢复隧道。',
+        null when _chainIssue != null => '代理链转发异常，请检查当前路径。',
         null when _connectionIssue != null => '请查看连接诊断记录，确认故障原因后重新连接。',
         null => protectionStateDetail(
             connected: _connected,
@@ -183,80 +211,32 @@ extension _ConnectPage on _HomePageState {
           ),
       },
     );
-    final sideBySide = MediaQuery.sizeOf(context).width >= 1100 &&
+    final sideBySide = !needsSetup &&
+        Tokens.contentWidth(context) >= 884 &&
         MediaQuery.textScalerOf(context).scale(14) <= 16;
     return _PageBody(children: [
       command,
-      const SizedBox(height: 16),
-      if (sideBySide)
-        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(flex: 56, child: route),
-          const SizedBox(width: 16),
-          Expanded(flex: 44, child: _quickControls(tunMode)),
-        ])
-      else
-        route,
-      if (_connected && _routeMode == 'fixed') ...[
+      if (_connectionIssue case final issue?) ...[
         const SizedBox(height: 12),
-        _Panel(child: _exitDetails()),
-      ],
-      ..._quotaWarnings(),
-      // 3. Compact Real Telemetry Row (Shown when kernel is active or telemetry available)
-      if (_connected && _overviewTraffic.available) ...[
-        const SizedBox(height: 14),
-        _Panel(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: _Stats(items: [
-                  ('上行速率', rateLabel(_overviewTraffic.uploadRate)),
-                  ('下行速率', rateLabel(_overviewTraffic.downloadRate)),
-                  ('本次上行', byteLabel(_overviewTraffic.uploadTotal)),
-                  ('本次下行', byteLabel(_overviewTraffic.downloadTotal)),
-                  ('当前连接', '${_overviewTraffic.connectionCount}'),
-                ]),
-              ),
-              IconButton(
-                tooltip: '查看连接明细',
-                icon: const Icon(Icons.arrow_forward_rounded, size: 16),
-                onPressed: () => _goTo(_AppPage.traffic),
-              ),
-            ],
-          ),
-        ),
-      ],
-
-      // 4. Actionable First-run Empty State (When no nodes or subscriptions are configured)
-      if (hasNoNodes) ...[
-        const SizedBox(height: 14),
-        _Panel(
-          padding: const EdgeInsets.all(20),
-          child: _EmptyState(
-            illustration: ClipRRect(
-              borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-              child: Image.asset(
-                'assets/amiya_chibi.png',
-                height: 52,
-                cacheHeight: (52 * MediaQuery.devicePixelRatioOf(context)).ceil(),
-                fit: BoxFit.contain,
-                errorBuilder: (_, __, ___) => const Icon(
-                  Icons.hub_outlined,
-                  size: 48,
-                  color: Tokens.yellow,
+        _Notice(
+          text: issue,
+          kind: _recovering ? _NoticeKind.warn : _NoticeKind.bad,
+          action: _chainIssue != null &&
+                  _connectionMode != 'system-proxy' &&
+                  !_recovering
+              ? TextButton.icon(
+                  onPressed:
+                      _busy || _checkingRoute ? null : _inspectCurrentRoute,
+                  icon: const Icon(Icons.fact_check_outlined, size: 18),
+                  label: Text(_checkingRoute ? '正在检查路径…' : '检查当前路径'),
+                )
+              : TextButton(
+                  onPressed: () => _goTo(_AppPage.checks),
+                  child: const Text('查看诊断'),
                 ),
-              ),
-            ),
-            text: '终端就绪 · 尚未配置节点或订阅。\n导入订阅链接或添加自定义节点后即可开始守护网络。',
-            actionLabel: '导入订阅链接',
-            onAction: () => _goTo(_AppPage.subscription),
-            secondaryActionLabel: '添加自定义节点',
-            onSecondaryAction: () => unawaited(_showAddNodeDialog()),
-          ),
         ),
       ],
-
-      // 5. System Notices (Blocked, Proxy tampered, Sweep note)
+      // Keep recovery actions visible before route details and telemetry.
       if (_blocked) ...[
         const SizedBox(height: 14),
         _Notice(
@@ -293,6 +273,29 @@ extension _ConnectPage on _HomePageState {
         ),
       ],
 
+      if (!needsSetup) const SizedBox(height: 16),
+      if (sideBySide)
+        Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Expanded(flex: 56, child: route),
+          const SizedBox(width: 16),
+          Expanded(flex: 44, child: _quickControls(tunMode)),
+        ])
+      else if (!needsSetup)
+        route,
+      if (_connected && _routeMode == 'fixed') ...[
+        const SizedBox(height: 12),
+        _Panel(child: _exitDetails()),
+      ],
+      ..._quotaWarnings(),
+
+      if (_connected && _overviewTraffic.available) ...[
+        const SizedBox(height: 14),
+        _SessionTraffic(
+          snapshot: _overviewTraffic,
+          onOpen: () => _goTo(_AppPage.traffic),
+        ),
+      ],
+
       if (!sideBySide) ...[
         const SizedBox(height: 16),
         _quickControls(tunMode),
@@ -301,6 +304,7 @@ extension _ConnectPage on _HomePageState {
       _Panel(
         padding: EdgeInsets.zero,
         child: ExpansionTile(
+            key: const PageStorageKey('system'),
             leading: const Icon(TerminalIcons.settings, size: 19),
             title: const Text('高级与系统设置', style: Tokens.section),
             childrenPadding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
@@ -316,7 +320,7 @@ extension _ConnectPage on _HomePageState {
               if (_supportsLanProxy) _proxyPortTile(),
               if (_androidOverview)
                 const Text(
-                  '连接由系统的 VPN 服务承载：授权之后，全部应用的流量都会经过 SmartVPN。',
+                  '系统授权后由 VPN 接管流量。应用和网站按分流规则选择出口。',
                   style: Tokens.small,
                 )
               else ...[
@@ -452,38 +456,45 @@ extension _ConnectPage on _HomePageState {
         ],
         _ControlGrid.routing(children: [
           if (_supportsLanProxy)
-            FilterChip(
-              label: const Center(heightFactor: 1, child: Text('允许局域网')),
+            _RoutingSetting(
+              label: '允许局域网',
               tooltip: '允许局域网和热点设备通过本机代理端口（HTTP / SOCKS5）上网。',
               selected: _allowLan,
-              onSelected: editable
-                  ? (v) => _setConnectionMode(_connectionMode, allowLan: v)
+              connected: _connected,
+              onChanged: editable
+                  ? (value) =>
+                      _setConnectionMode(_connectionMode, allowLan: value)
                   : null,
             ),
           if (tunMode || _androidOverview) ...[
-            FilterChip(
-              label: const Center(heightFactor: 1, child: Text('国内加速')),
+            _RoutingSetting(
+              label: '国内加速',
               tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',
               selected: _domesticWeb,
-              onSelected: editable
-                  ? (v) => _setConnectionMode(_connectionMode, domesticWeb: v)
+              connected: _connected,
+              onChanged: editable
+                  ? (value) =>
+                      _setConnectionMode(_connectionMode, domesticWeb: value)
                   : null,
             ),
-            FilterChip(
-              label: const Center(heightFactor: 1, child: Text('WebRTC 防泄露')),
+            _RoutingSetting(
+              label: 'WebRTC 防泄露',
               tooltip: '公网 UDP 经节点中继，节点不支持时阻断。',
               selected: _webRTCProtection,
-              onSelected: editable
-                  ? (v) =>
-                      _setConnectionMode(_connectionMode, webRTCProtection: v)
+              connected: _connected,
+              onChanged: editable
+                  ? (value) => _setConnectionMode(_connectionMode,
+                      webRTCProtection: value)
                   : null,
             ),
-            FilterChip(
-              label: const Center(heightFactor: 1, child: Text('DNS 防泄露')),
+            _RoutingSetting(
+              label: 'DNS 防泄露',
               tooltip: '国内名单走国内加密 DNS，其他域名经节点加密解析。',
               selected: _dnsProtection,
-              onSelected: editable
-                  ? (v) => _setConnectionMode(_connectionMode, dnsProtection: v)
+              connected: _connected,
+              onChanged: editable
+                  ? (value) =>
+                      _setConnectionMode(_connectionMode, dnsProtection: value)
                   : null,
             ),
           ],

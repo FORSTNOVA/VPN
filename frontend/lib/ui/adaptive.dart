@@ -24,9 +24,9 @@ extension _AdaptiveRouting on _HomePageState {
         null => '未识别（$_routeMode）',
       };
 
-  Widget _adaptiveButton() => OutlinedButton.icon(
+  Widget _adaptiveButton({bool compact = false}) => OutlinedButton.icon(
         onPressed: _busy ? null : _showAdaptive,
-        icon: const Icon(Icons.alt_route, size: 16),
+        icon: compact ? null : const Icon(Icons.alt_route, size: 16),
         label: Text('智能选路 · $_routeModeLabel'),
       );
 
@@ -158,6 +158,7 @@ extension _AdaptiveRouting on _HomePageState {
 
   Widget _candidatePanel(List<Map> paths) {
     return ExpansionTile(
+      key: const PageStorageKey('candidates'),
       tilePadding: EdgeInsets.zero,
       childrenPadding: const EdgeInsets.only(bottom: 8),
       expandedCrossAxisAlignment: CrossAxisAlignment.start,

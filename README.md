@@ -2,23 +2,30 @@
 
 SmartVPN 是面向 Windows 和 Android 的智能分流代理客户端。你可以导入多个订阅，为网站或应用分组指定直连、单个节点或 2–8 跳代理链。Windows 支持系统代理和 TUN，Android 通过系统 VPN 接管流量。
 
-## 下载 v0.5.4-dev.58（预发布）
+## 下载 v0.5.4-dev.59（预发布）
 
 | 当前环境 | 下载 | 安装方法 |
 |---|---|---|
-| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，再运行 `smartvpn_windows.exe` |
-| Android ARM64，dev.50 普通版、dev.56 的 dev50 签名普通版或 dev.57 普通版 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
-| Android ARM64，全新安装 | [同一份原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-android-arm64-dev50-upgrade.apk) | 安装后请继续选用 dev.50 原签名升级包 |
+| Windows x64 | [便携 ZIP](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.59/SmartVPN-0.5.4-dev.59-windows-x64.zip) | 从托盘完全退出，备份并保留 `SmartVPN-data`，将压缩包内容覆盖到原目录，再运行 `smartvpn_windows.exe` |
+| Android ARM64，dev.50、dev.56 原签名版、dev.57 或 dev.58 普通版 | [dev.50 原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.59/SmartVPN-0.5.4-dev.59-android-arm64-dev50-upgrade.apk) | 直接覆盖安装，无需 Root。请勿卸载旧版或清除数据 |
+| Android ARM64，全新安装 | [同一份原签名 APK](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.59/SmartVPN-0.5.4-dev.59-android-arm64-dev50-upgrade.apk) | 安装后请继续选用 dev.50 原签名升级包 |
 
-dev.58 仅提供 dev50 签名普通版。它可以覆盖 dev.56 的 `dev50-upgrade` 和 `signer-dev50` 两种普通版。已安装 dev51 签名普通版或任何并行版的用户，请保留原应用，继续选择同包名、同证书的更新。
+**dev.59 仅提供 dev.50 原签名普通版。** dev.56 文件名含 `dev50-upgrade` 或 `signer-dev50` 的普通版都能直接升级。dev.51–56 的 dev51 签名普通版和所有并行版无法用这个 APK 覆盖，请保留原应用和数据，等待同包名、同证书的更新。
 
-[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.58/SmartVPN-0.5.4-dev.58-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.58) · [对应源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.58) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.58/CHANGELOG.md)
+[SHA-256 校验文件](https://github.com/FORSTNOVA/VPN/releases/download/v0.5.4-dev.59/SmartVPN-0.5.4-dev.59-SHA256SUMS.txt) · [发布说明](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.59) · [对应源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.59) · [完整变更记录](https://github.com/FORSTNOVA/VPN/blob/v0.5.4-dev.59/CHANGELOG.md)
 
-### dev.56 双签名下载与升级范围
+### dev.59 更新
+
+- **排查断流**　总览会分别提示代理未生效、代理链异常和恢复中。遇到异常时，可在 VPN 或 TUN 模式下点「检查当前路径」。系统已接管流量并不保证每个网站都可达。
+- **代理链保活**　如果第二跳使用 Hysteria 2，可在代理链编辑器中为这一跳开启「QUIC 长连接保活」。会话失效后会按间隔重试原线路。上游持续无回包时仍可能中断，已断开的连接需要重新建立。
+- **终端界面**　手机底栏保留常用入口，宽屏自动切换侧栏。代理链支持拖动排序、重名检查和放弃修改确认。Windows 按 Ctrl+F 搜索节点，Ctrl+S 保存代理链。[查看界面与操作说明](frontend/TERMINAL_UI.md)
+
+<details>
+<summary>dev.56 双签名下载与升级范围</summary>
 
 [dev.56 发布说明与校验值](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56) · [本次补发的构建源码](https://github.com/FORSTNOVA/VPN/tree/4bf71385eeeb8f18c3d96674e850ee7e1b1399c5)
 
-已使用 dev.57 或 dev.58 的用户请勿降级。dev.50 普通版可直接升级，无需 Root。请先保留订阅链接，不要卸载应用或清除数据。
+已使用 dev.57 及以上版本的用户请勿降级。dev.50 普通版可直接升级，无需 Root。请先保留订阅链接，不要卸载应用或清除数据。
 
 | 当前安装情况 | 下载 dev.56（Android ARM64） | 可覆盖范围 |
 |---|---|---|
@@ -33,9 +40,11 @@ dev.58 仅提供 dev50 签名普通版。它可以覆盖 dev.56 的 `dev50-upgra
 - **dev50 签名**的证书 SHA-256 以 `6b1f5a9eb54a` 开头，文件名含 `signer-dev50` 或 `dev50-upgrade`。
 - **dev51 签名**的证书 SHA-256 以 `d9786fcc6749` 开头，沿用 dev.56 首次发布的 `android-arm64.apk` 和 `android-arm64-parallel.apk`。
 
+</details>
+
 ### 可选迁移到并行版（dev.56）
 
-仅在需要独立应用时使用[并行版](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56)。dev.50 用户可直接覆盖升级至 dev.58，再在「诊断与工具 → 备份与迁移」导出加密备份，在并行版中恢复。下列只读 Root 迁移仅适用于仍运行 dev.50 的设备。
+仅在需要独立应用时使用[并行版](https://github.com/FORSTNOVA/VPN/releases/tag/v0.5.4-dev.56)。dev.50 用户可直接覆盖升级至 dev.59，再在「工具 → 备份与迁移」导出加密备份，在并行版中恢复。下列只读 Root 迁移仅适用于仍运行 dev.50 的设备。
 
 1. 保留原版 dev.50。先在旧版「订阅 → 分享订阅」中确认能取得原始链接，妥善保管，勿上传截图或发给他人。
 2. 断开旧版的 VPN，打开「SmartVPN 并行版 → 诊断与工具 → 备份与迁移 → Root 迁移 dev.50」。设置至少 10 个字符的回滚口令，点击「授权只读并预览」。
@@ -49,7 +58,7 @@ Root 入口仅识别当前 Android 用户下官方发布的 `com.smartvpn.client
 
 在 Windows 或 Android 的「工具 → 备份与迁移」选择导出或恢复 `.svpn` 文件。恢复前会预览来源和内容，确认后替换本机配置。仅保留最近一次恢复前的加密副本，使用该次恢复口令。请把日常备份另存到安全位置，口令丢失无法找回。跨平台恢复后请核对应用分组、连接模式和局域网共享，应用包名和 Windows 进程名不会自动转换。
 
-dev.58 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 117，使用 dev.50 的签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
+dev.59 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 118，使用 dev.50 的签名。Android 新版的本地配置会在首次启动时升级成加密格式，旧版本无法直接读取。Windows 便携数据目录仍使用本机原有格式，应当作为敏感数据保管。
 
 ### 近期更新
 
@@ -134,7 +143,7 @@ dev.58 原签名 APK 的应用 ID 为 `com.smartvpn.client`，版本码为 117�
 
 ## 构建与测试
 
-要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.58 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.58)。在仓库根目录的 PowerShell 中执行以下命令。
+要构建与上述预发布包对应的代码，请使用 [v0.5.4-dev.59 源码](https://github.com/FORSTNOVA/VPN/tree/v0.5.4-dev.59)。在仓库根目录的 PowerShell 中执行以下命令。
 
 ```powershell
 # Rust 单元测试

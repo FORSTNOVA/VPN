@@ -188,7 +188,7 @@ class _RouteTile extends StatelessWidget {
       child: InkWell(
         onTap: onTap,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
+          constraints: const BoxConstraints(minHeight: 48),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             child: Row(children: [
@@ -368,6 +368,128 @@ class _ControlGrid extends StatelessWidget {
   }
 }
 
+/// Active settings are legible readouts. A disabled FilterChip fades its text
+/// and makes the current protection settings hard to check.
+class _RoutingSetting extends StatelessWidget {
+  const _RoutingSetting({
+    required this.label,
+    required this.tooltip,
+    required this.selected,
+    required this.connected,
+    required this.onChanged,
+  });
+
+  final String label, tooltip;
+  final bool selected, connected;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!connected) {
+      return FilterChip(
+        label: Center(heightFactor: 1, child: Text(label)),
+        tooltip: tooltip,
+        selected: selected,
+        onSelected: onChanged,
+      );
+    }
+    final color = selected ? Tokens.ok : Tokens.inkFaint;
+    return Semantics(
+      label: label,
+      value: selected ? '已开启' : '已关闭',
+      readOnly: true,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: tooltip,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 36),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          color: Tokens.surfaceElevated,
+          child: Row(spacing: 6, children: [
+            Expanded(
+                child: Text(label,
+                    style: Tokens.small.copyWith(color: Tokens.ink))),
+            Icon(
+                selected
+                    ? Icons.check_circle_outline
+                    : Icons.remove_circle_outline,
+                color: color,
+                size: 15),
+            Text(selected ? '开' : '关',
+                style: Tokens.hint.copyWith(color: color)),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// The whole summary opens the detailed view, including its numeric values.
+class _SessionTraffic extends StatelessWidget {
+  const _SessionTraffic({required this.snapshot, required this.onOpen});
+  final TrafficSnapshot snapshot;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final scale = MediaQuery.textScalerOf(context).scale(15) / 15;
+    return _Panel(
+      padding: EdgeInsets.zero,
+      child: Tooltip(
+        message: '查看连接明细',
+        child: InkWell(
+          onTap: onOpen,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            child: LayoutBuilder(builder: (context, space) {
+              final wide = space.maxWidth >= 680 * scale;
+              const title =
+                  Row(mainAxisSize: MainAxisSize.min, spacing: 8, children: [
+                Icon(TerminalIcons.traffic, size: 18, color: Tokens.cyan),
+                Flexible(child: Text('实时流量', style: Tokens.section)),
+              ]);
+              const arrow = Icon(Icons.arrow_forward_rounded,
+                  size: 18, color: Tokens.inkMuted);
+              final summary = LayoutBuilder(builder: (context, area) {
+                final columns =
+                    wide ? 5 : (area.maxWidth >= 202 * scale ? 2 : 1);
+                return _Stats(
+                  columnWidth: (area.maxWidth - 12 * (columns - 1)) / columns,
+                  spacing: 12,
+                  items: [
+                    ('上行速率', rateLabel(snapshot.uploadRate)),
+                    ('下行速率', rateLabel(snapshot.downloadRate)),
+                    ('本次上行', byteLabel(snapshot.uploadTotal)),
+                    ('本次下行', byteLabel(snapshot.downloadTotal)),
+                    if (wide) ('当前连接', '${snapshot.connectionCount}'),
+                  ],
+                );
+              });
+              if (wide) {
+                return Row(spacing: 20, children: [
+                  title,
+                  Expanded(child: summary),
+                  arrow,
+                ]);
+              }
+              return Column(spacing: 12, children: [
+                Row(spacing: 8, children: [
+                  const Expanded(child: title),
+                  Expanded(
+                      child: Text('${snapshot.connectionCount} 个连接',
+                          textAlign: TextAlign.right, style: Tokens.hint)),
+                  arrow,
+                ]),
+                summary,
+              ]);
+            }),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Station artwork stays static when measurements or connection state change.
 class _RelayBackdrop extends StatelessWidget {
   const _RelayBackdrop({required this.compact, required this.largeText});
@@ -386,7 +508,7 @@ class _RelayBackdrop extends StatelessWidget {
           return Image.asset(
             'assets/relay_station.jpg',
             fit: BoxFit.cover,
-            alignment: const Alignment(0.2, -0.90),
+            alignment: const Alignment(0.31, -0.89),
             excludeFromSemantics: true,
             cacheWidth: switch (pixels) {
               <= 1024 => 1024,
@@ -399,11 +521,11 @@ class _RelayBackdrop extends StatelessWidget {
             decoration: BoxDecoration(
           gradient: LinearGradient(
             colors: [
-              const Color(0xFA0E131A),
-              const Color(0xD61A212B),
-              dense ? const Color(0xAD0C1219) : const Color(0x000D151E),
+              const Color(0xFA0C131D),
+              const Color(0xDA111B28),
+              dense ? const Color(0xBC0C1219) : const Color(0x060D151E),
             ],
-            stops: [0, compact ? .53 : .34, compact ? .82 : .66],
+            stops: [0, compact ? .55 : .40, compact ? .86 : .66],
           ),
         )),
       ]),
@@ -417,6 +539,7 @@ class _PowerSwitchHero extends StatelessWidget {
     required this.connected,
     required this.busy,
     required this.serviceReady,
+    required this.setup,
     required this.probe,
     required this.onToggle,
     required this.statusDetail,
@@ -430,6 +553,7 @@ class _PowerSwitchHero extends StatelessWidget {
   final bool connected, busy, changing, effective;
   final IconData statusIcon;
   final bool serviceReady;
+  final ({VoidCallback importLink, VoidCallback add})? setup;
   final Widget probe;
   final VoidCallback onToggle;
   final String statusDetail, stateLabel;
@@ -437,21 +561,78 @@ class _PowerSwitchHero extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final disabled = busy || changing || !serviceReady;
-    final ringColor = changing ? Tokens.yellow : stateColor;
+    final progress = changing ? .5 : (effective ? 1.0 : 0.0);
+    final color = changing || setup != null ? Tokens.yellow : stateColor;
     final reduced = MediaQuery.disableAnimationsOf(context);
-    final target = changing ? 0.5 : (effective ? 1.0 : 0.0);
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    final setupActions = setup;
+    final action = FilledButton.icon(
+      style: FilledButton.styleFrom(
+        backgroundColor: connected ? Tokens.ink : Tokens.yellow,
+        foregroundColor: Tokens.background,
+        disabledBackgroundColor: Tokens.surfaceElevated,
+        disabledForegroundColor: changing ? Tokens.yellow : Tokens.inkMuted,
+        visualDensity: VisualDensity.standard,
+        minimumSize: const Size(192, 50),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        textStyle:
+            Tokens.body.copyWith(fontSize: 15, fontWeight: FontWeight.w800),
+        shape: const BeveledRectangleBorder(
+          borderRadius: BorderRadius.only(bottomRight: Radius.circular(13)),
+        ),
+      ).copyWith(
+        side: WidgetStateProperty.resolveWith((s) =>
+            s.contains(WidgetState.focused)
+                ? const BorderSide(color: Tokens.blue, width: 3)
+                : BorderSide.none),
+      ),
+      onPressed: setupActions != null
+          ? setupActions.importLink
+          : busy || changing || !serviceReady
+              ? null
+              : onToggle,
+      icon: Icon(
+          setupActions != null
+              ? TerminalIcons.subscriptions
+              : changing
+                  ? Icons.sync_rounded
+                  : connected
+                      ? Icons.stop_rounded
+                      : Icons.power_settings_new,
+          size: 21),
+      label: Text(setupActions != null
+          ? '导入订阅链接'
+          : changing
+              ? stateLabel
+              : connected
+                  ? '断开代理连接'
+                  : '启动代理连接'),
+    );
     return ColoredBox(
       color: Tokens.rail,
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        LayoutBuilder(builder: (context, constraints) {
-          final compact = constraints.maxWidth < 560;
-          final large = MediaQuery.textScalerOf(context).scale(16) > 18;
-          final padding = compact ? 16.0 : 28.0;
-          final width = constraints.maxWidth;
-          final contentWidth = compact
-              ? (large ? width - 2 * padding : width * .67 - padding)
-              : math.min(440.0, width * .54 - padding);
+        LayoutBuilder(builder: (context, space) {
+          final compact = space.maxWidth < 620;
+          final large = scale > 1.18;
+          final padding = compact ? 18.0 : 32.0;
+          final insets = EdgeInsets.symmetric(
+              horizontal: padding, vertical: compact ? 20 : 28);
+          final available = space.deflate(insets).maxWidth;
+          final textWidth = compact
+              ? large
+                  ? available
+                  : math.max(available * .74, math.min(available, 216.0))
+              : math.min(available * .55, 510.0);
+          final state = Semantics(
+            header: true,
+            liveRegion: true,
+            child: Text(stateLabel,
+                style: Tokens.pageTitle.copyWith(
+                  fontSize: compact ? (effective ? 18 : 22) : 30,
+                  height: 1.2,
+                  letterSpacing: .1,
+                )),
+          );
           return Stack(children: [
             Positioned.fill(
                 child: _RelayBackdrop(compact: compact, largeText: large)),
@@ -459,119 +640,98 @@ class _PowerSwitchHero extends StatelessWidget {
                 left: 0,
                 top: 0,
                 bottom: 0,
-                child: ColoredBox(
-                    color: ringColor, child: const SizedBox(width: 3))),
+                child:
+                    ColoredBox(color: color, child: const SizedBox(width: 4))),
+            Positioned(
+                right: 0,
+                bottom: 0,
+                child: ExcludeSemantics(
+                    child: SizedBox(
+                        width: compact ? 48 : 82,
+                        child: const _AkStripes(
+                            height: 7, color: Tokens.yellow)))),
             Padding(
-              padding: EdgeInsets.symmetric(
-                  horizontal: padding, vertical: compact ? 17 : 24),
+              padding: insets,
               child: SizedBox(
-                width: contentWidth,
+                width: textWidth,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Row(children: [
                       ExcludeSemantics(
-                        child: RepaintBoundary(
-                          child: TweenAnimationBuilder<double>(
-                            tween: Tween(begin: target, end: target),
-                            duration: reduced
-                                ? Duration.zero
-                                : const Duration(milliseconds: 360),
-                            curve: Curves.easeOutCubic,
-                            builder: (_, progress, child) => CustomPaint(
-                              painter: _ConnectionRingPainter(
-                                progress: progress,
-                                ringColor: ringColor,
-                                connected: effective,
-                              ),
-                              child: child,
+                          child: RepaintBoundary(
+                        child: TweenAnimationBuilder<double>(
+                          tween: Tween(begin: progress, end: progress),
+                          duration: reduced
+                              ? Duration.zero
+                              : const Duration(milliseconds: 320),
+                          curve: Curves.easeOutCubic,
+                          builder: (_, value, child) => CustomPaint(
+                            painter: _ConnectionRingPainter(
+                              progress: value,
+                              ringColor: color,
+                              connected: effective,
                             ),
-                            child: SizedBox.square(
-                              dimension: compact ? 40 : 55,
-                              child: Icon(statusIcon,
-                                  size: compact ? 18 : 25, color: ringColor),
-                            ),
+                            child: child,
+                          ),
+                          child: SizedBox.square(
+                            dimension: compact ? 40 : 54,
+                            child: Icon(statusIcon,
+                                size: compact ? 19 : 26, color: color),
                           ),
                         ),
-                      ),
-                      SizedBox(width: compact ? 7 : 12),
+                      )),
+                      SizedBox(width: compact ? 8 : 14),
                       Expanded(
                           child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          ExcludeSemantics(
-                              child: Text('CONNECTION',
-                                  style: Tokens.terminal.copyWith(
-                                      color: ringColor,
-                                      letterSpacing: 1.8,
-                                      fontSize: compact ? 10 : 12))),
-                          const SizedBox(height: 3),
-                          Semantics(
-                            liveRegion: true,
-                            child: Text(stateLabel,
-                                softWrap: true,
-                                style: TextStyle(
-                                  fontSize:
-                                      compact ? (width < 320 ? 16 : 17) : 25,
-                                  fontWeight: FontWeight.w800,
-                                  color: Tokens.ink,
-                                  height: 1.24,
-                                )),
-                          ),
+                          if (!large) ...[
+                            ExcludeSemantics(
+                                child: Text(
+                                    setupActions == null
+                                        ? 'CONNECTION'
+                                        : 'QUICK START',
+                                    style: Tokens.terminal.copyWith(
+                                        color: color,
+                                        letterSpacing: 2.1,
+                                        fontSize: compact ? 11 : 13))),
+                            const SizedBox(height: 4),
+                          ],
+                          state,
                         ],
                       )),
                     ]),
-                    SizedBox(height: compact ? 9 : 12),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                        minHeight: MediaQuery.textScalerOf(context)
-                                .scale(compact ? 12 : 13) *
-                            3,
-                      ),
-                      child: Text(statusDetail,
-                          style: Tokens.small.copyWith(
-                              color: const Color(0xFFDFE7EE),
-                              fontSize: compact ? 12 : 13)),
-                    ),
-                    SizedBox(height: compact ? 13 : 18),
-                    SizedBox(
-                      width: compact ? 178 : 208,
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor:
-                              connected ? Tokens.ink : Tokens.yellow,
-                          foregroundColor: Tokens.background,
-                          disabledBackgroundColor: Tokens.surfaceElevated,
-                          disabledForegroundColor:
-                              changing ? Tokens.yellow : Tokens.inkMuted,
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 11),
-                          shape: const BeveledRectangleBorder(
-                              borderRadius: BorderRadius.only(
-                                  bottomRight: Radius.circular(10))),
-                          side: BorderSide.none,
-                        ),
-                        onPressed: disabled ? null : onToggle,
-                        icon: Icon(
-                            changing
-                                ? Icons.sync_rounded
-                                : (connected
-                                    ? Icons.stop_rounded
-                                    : Icons.power_settings_new),
-                            size: 20),
-                        label: Text(changing
-                            ? stateLabel
-                            : (connected ? '断开代理连接' : '启动代理连接')),
-                      ),
-                    ),
+                    SizedBox(height: compact ? 10 : 14),
+                    Text(statusDetail,
+                        style: Tokens.body.copyWith(
+                            fontSize: compact ? 13 : 14,
+                            color: const Color(0xFFDEE7EE))),
+                    SizedBox(height: compact ? 18 : 24),
+                    if (setupActions != null)
+                      Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            action,
+                            TextButton.icon(
+                              icon: const Icon(Icons.add, size: 18),
+                              onPressed: setupActions.add,
+                              label: const Text('添加自定义节点'),
+                            ),
+                          ])
+                    else if (compact)
+                      SizedBox(width: double.infinity, child: action)
+                    else
+                      action,
                   ],
                 ),
               ),
             ),
           ]);
         }),
-        const Divider(),
-        probe,
+        if (setupActions == null) ...[const Divider(), probe],
       ]),
     );
   }
