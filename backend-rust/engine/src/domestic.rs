@@ -260,6 +260,47 @@ pub(crate) async fn bootstrap_address(name: &str) -> io::Result<(IpAddr, u32)> {
         .await
 }
 
+#[derive(Debug)]
+struct DnsStatus(u16);
+
+impl std::fmt::Display for DnsStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DNS status {}", self.0)
+    }
+}
+
+impl std::error::Error for DnsStatus {}
+
+#[cfg(windows)]
+async fn query_peer<F, Fut>(query: F) -> io::Result<(IpAddr, u32)>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = io::Result<(IpAddr, u32)>>,
+{
+    // SERVFAIL is transient. Do not retry negative DNS answers or a bad TLS identity.
+    match query().await {
+        Err(e) if matches!(e.get_ref().and_then(|s| s.downcast_ref::<DnsStatus>()), Some(DnsStatus(2))) => {
+            eprintln!("WSS bootstrap DNS returned SERVFAIL, retrying the same resolver once");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            query().await.map_err(|retry| {
+                io::Error::new(retry.kind(), format!("DNS SERVFAIL, retry failed: {retry}"))
+            })
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn bootstrap_family(name: &str, ipv6: bool) -> io::Result<(IpAddr, u32)> {
+    let kind = if ipv6 { 28 } else { 1 };
+    query_peer(|| async {
+        alidns()
+            .lookup_types(&DirectDialer, name, &TlsConfig::default(), &[kind])
+            .await
+    })
+    .await
+}
+
 async fn exchange(tx: &mut Sender, req: http::Request<Empty<Bytes>>) -> io::Result<Bytes> {
     let response = tx
         .send_request(req)
@@ -358,6 +399,16 @@ impl<'a> DohEndpoint<'a> {
         name: &str,
         tls: &TlsConfig,
     ) -> io::Result<(IpAddr, u32)> {
+        self.lookup_types(resolver, name, tls, &[1, 28]).await
+    }
+
+    async fn lookup_types(
+        &self,
+        resolver: &dyn OutboundDialer,
+        name: &str,
+        tls: &TlsConfig,
+        kinds: &[u16],
+    ) -> io::Result<(IpAddr, u32)> {
         let query: String = name
             .bytes()
             .map(|b| {
@@ -368,7 +419,7 @@ impl<'a> DohEndpoint<'a> {
                 }
             })
             .collect();
-        for kind in [1, 28] {
+        for &kind in kinds {
             let req = http::Request::get(format!("{}?name={query}&type={kind}", self.path))
                 .header("Host", self.server_name)
                 .header("Accept", "application/dns-json")
@@ -393,10 +444,7 @@ impl<'a> DohEndpoint<'a> {
             }
             let reply: Reply = serde_json::from_slice(&bytes)?;
             if reply.status != 0 {
-                return Err(io::Error::other(format!(
-                    "domestic classification DNS status {}",
-                    reply.status
-                )));
+                return Err(io::Error::other(DnsStatus(reply.status)));
             }
             let mut owner = name.trim_end_matches('.');
             let mut ttl = 300;
@@ -422,7 +470,7 @@ impl<'a> DohEndpoint<'a> {
                 ttl = ttl.min(alias.ttl);
             }
         }
-        Err(io::Error::other("no address for domestic classification"))
+        Err(io::Error::new(io::ErrorKind::NotFound, "DNS answer has no requested address type"))
     }
 }
 
@@ -628,6 +676,52 @@ pub(crate) mod tests {
                 break;
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(start_paused = true)]
+    async fn peer_dns_only_retries_servfail_once() {
+        for (status, attempts) in [(2, 2), (3, 1), (5, 1)] {
+            let count = AtomicUsize::new(0);
+            let result = query_peer(|| async {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other(DnsStatus(status)))
+            }).await;
+            assert!(result.unwrap_err().to_string().contains(&format!("DNS status {status}")));
+            assert_eq!(count.load(Ordering::SeqCst), attempts);
+        }
+        let count = AtomicUsize::new(0);
+        let recovered = query_peer(|| async {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::other(DnsStatus(2)));
+            }
+            Ok(("2001:db8::10".parse().unwrap(), 90))
+        }).await.unwrap();
+        assert_eq!(recovered.1, 90);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn family_queries_keep_dns_answers_separate() {
+        let (server, client) = MockDoh::new().await;
+        let steps = [
+            ("dual.test", 28, Some("2001:db8::1")),
+            ("dual.test", 1, Some("192.0.2.7")),
+            ("v4.test", 28, None),
+        ];
+        let lookup = async {
+            for (name, kind, expected) in steps {
+                let answer = client.overseas.lookup_types(server.as_ref(), name, &client.tls, &[kind]).await;
+                match expected {
+                    Some(ip) => assert_eq!(answer.unwrap().0, ip.parse::<IpAddr>().unwrap()),
+                    None => assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::NotFound),
+                }
+            }
+        };
+        timeout(Duration::from_secs(4), async {
+            tokio::join!(server.serve(&steps), lookup);
+        }).await.unwrap();
+        server.assert_connections(1);
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
+        BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, ProxyConnector, TargetAddr,
         UdpPacketSocket,
     },
     transport::{
@@ -24,6 +24,9 @@ use crate::{
         ws::{connect_ws, WsConfig},
     },
 };
+
+#[cfg(windows)]
+mod windows_wss;
 
 const VLESS_VERSION: u8 = 0x00;
 const CMD_TCP: u8 = 0x01;
@@ -63,6 +66,8 @@ pub(super) struct ProxyTransport {
     underlay: Arc<dyn OutboundDialer>,
     security: Security,
     network: VlessNetwork,
+    #[cfg(windows)]
+    wss_answers: std::sync::OnceLock<Box<windows_wss::Answers>>,
 }
 
 impl ProxyTransport {
@@ -83,6 +88,8 @@ impl ProxyTransport {
             underlay,
             security,
             network,
+            #[cfg(windows)]
+            wss_answers: std::sync::OnceLock::new(),
         }
     }
 
@@ -100,6 +107,17 @@ impl ProxyTransport {
         header: &[u8],
         splice: Option<Arc<SpliceFlags>>,
     ) -> io::Result<BoxedStream> {
+        // Never race early data, an inner hop, or an explicit IP. Only the
+        // successful WebSocket receives the protocol header and destination.
+        #[cfg(windows)]
+        if let (TargetAddr::Domain(name, port), Security::Tls(tls), VlessNetwork::Ws(_) | VlessNetwork::WsHeaders(..)) =
+            (&self.server, &self.security, &self.network)
+        {
+            if self.underlay.is_physical_connector() && name.parse::<std::net::IpAddr>().is_err() {
+                let stream = windows_wss::open(self, tls, name, *port).await?;
+                return send_header(stream, header).await;
+            }
+        }
         let stream = self.connect(splice).await?;
         self.network
             .wrap_with_header(stream, &self.host, header)
@@ -109,7 +127,7 @@ impl ProxyTransport {
 
 impl VlessNetwork {
     async fn wrap_with_header(&self, stream: BoxedStream, host: &str, header: &[u8]) -> io::Result<BoxedStream> {
-        let mut wrapped = match self {
+        let wrapped = match self {
             VlessNetwork::WsEarlyData(ws, headers) => {
                 return crate::transport::ws::connect_ws_early(stream, host, ws, headers, header).await;
             }
@@ -120,12 +138,16 @@ impl VlessNetwork {
             }
             VlessNetwork::Grpc(grpc) => connect_grpc(stream, host, grpc).await?,
         };
-        if !header.is_empty() {
-            wrapped.write_all(header).await?;
-            wrapped.flush().await?;
-        }
-        Ok(wrapped)
+        send_header(wrapped, header).await
     }
+}
+
+async fn send_header(mut stream: BoxedStream, header: &[u8]) -> io::Result<BoxedStream> {
+    if !header.is_empty() {
+        stream.write_all(header).await?;
+        stream.flush().await?;
+    }
+    Ok(stream)
 }
 
 #[derive(Clone, Debug)]
@@ -155,7 +177,7 @@ pub struct VlessDialer {
 
 impl VlessDialer {
     pub fn new(cfg: VlessConfig) -> Self {
-        Self::with_underlay(cfg, Arc::new(DirectDialer))
+        Self::with_underlay(cfg, Arc::new(ProxyConnector))
     }
 
     pub fn with_underlay(cfg: VlessConfig, underlay: Arc<dyn OutboundDialer>) -> Self {

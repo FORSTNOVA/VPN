@@ -8,7 +8,7 @@ extension _RegionPage on _HomePageState {
     final job = _regionJob;
     final pool = _regionPool;
     final verified = _regionNodes.where((node) => node.usable).length;
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    final narrow = Tokens.compactContent(context);
 
     return _PageBody(children: [
       _SectionHeader(
@@ -48,24 +48,29 @@ extension _RegionPage on _HomePageState {
         highlighted: _lockedRegion.isNotEmpty,
         accentColor: _lockedRegion.isNotEmpty ? Tokens.yellow : Tokens.cyan,
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            const Text('保护策略状态',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-            const Spacer(),
-            if (_lockedRegion.isNotEmpty)
-              const _Badge(
-                label: '已激活同地区容灾',
-                color: Tokens.ok,
-                tint: Tokens.okTint,
-                showDot: true,
-              )
-            else
-              const _Badge(
-                label: '全局自动分流',
-                color: Tokens.inkMuted,
-                tint: Tokens.idleTint,
-              ),
-          ]),
+          Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 10,
+              runSpacing: 6,
+              children: [
+                const Text('保护策略状态',
+                    style:
+                        TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+                if (_lockedRegion.isNotEmpty)
+                  const _Badge(
+                    label: '已激活同地区容灾',
+                    color: Tokens.ok,
+                    tint: Tokens.okTint,
+                    showDot: true,
+                  )
+                else
+                  const _Badge(
+                    label: '全局自动分流',
+                    color: Tokens.inkMuted,
+                    tint: Tokens.idleTint,
+                  ),
+              ]),
           const SizedBox(height: 12),
           const Divider(),
           const SizedBox(height: 12),

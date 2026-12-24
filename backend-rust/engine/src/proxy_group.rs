@@ -171,6 +171,130 @@ pub async fn probe_latency_pair(
     endpoint: &str,
     timeout_ms: u64,
 ) -> Result<(u64, u64), LatencyError> {
+    let [first, warm] =
+        http_samples(node, endpoint, timeout_ms, [Sample::First, Sample::Reuse]).await?;
+    Ok((first, warm))
+}
+
+#[derive(Debug)]
+pub struct ForwardingCheck {
+    pub elapsed_ms: u64,
+    pub relay_rechecked: bool,
+}
+
+/// Verify the live outbound. Both independent destinations run concurrently
+/// through this same dialer. Dropping the losing future cancels its HTTP driver.
+pub async fn verify_forwarding(node: &Dialer) -> io::Result<ForwardingCheck> {
+    verify_targets(node, [DEFAULT_LATENCY_URL, CDN_LATENCY_URL], 12_000).await
+}
+
+async fn verify_targets(
+    node: &Dialer,
+    targets: [&str; 2],
+    timeout_ms: u64,
+) -> io::Result<ForwardingCheck> {
+    let start = Instant::now();
+    let relay_rechecked = match verify_pair(node, targets, timeout_ms).await {
+        Ok(()) => false,
+        Err(error) if !error.shared_loss => return Err(io::Error::other(error.detail)),
+        Err(_) => {
+            // The two probes shared one retired transport. Only the health check
+            // can redial, with the same outbound and targets. No user data is replayed.
+            #[cfg(target_os = "android")]
+            crate::android_network_log("HY2 relay retired: rechecking the same outbound");
+            verify_pair(node, targets, timeout_ms.min(6_000))
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "HY2 中继无 QUIC 回包，原线路重新验证失败。{}",
+                        error.detail
+                    ))
+                })?;
+            true
+        }
+    };
+    Ok(ForwardingCheck {
+        elapsed_ms: start.elapsed().as_millis().max(1) as u64,
+        relay_rechecked,
+    })
+}
+
+struct PairFailure {
+    shared_loss: bool,
+    detail: String,
+}
+
+async fn verify_pair(
+    node: &Dialer,
+    targets: [&str; 2],
+    timeout_ms: u64,
+) -> Result<(), PairFailure> {
+    use crate::protocol::hysteria2::SilentRelay;
+
+    let mut checks = FuturesUnordered::new();
+    for endpoint in targets {
+        checks.push(async move {
+            (
+                endpoint,
+                http_samples(node, endpoint, timeout_ms, [Sample::Forwarding]).await,
+            )
+        });
+    }
+    let mut failures = Vec::new();
+    let mut retired = Vec::new();
+    while let Some((endpoint, result)) = checks.next().await {
+        match result {
+            Ok([_]) => return Ok(()),
+            Err(e) => {
+                // Persist only the public test target and stage, never a private proxy address.
+                if let Some(issue) = e
+                    .source
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<crate::dialer::ChainIssue>())
+                {
+                    failures.push(format!("{endpoint} {}时{issue}", e.stage));
+                    continue;
+                }
+                let cause = match e
+                    .source
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<SilentRelay>())
+                {
+                    Some(relay) => {
+                        retired.push(*relay);
+                        "时 HY2 中继未收到 QUIC 回包"
+                    }
+                    None => match e.source.kind() {
+                        io::ErrorKind::TimedOut => "超时",
+                        io::ErrorKind::ConnectionRefused => "被拒绝",
+                        io::ErrorKind::InvalidData if e.stage == "转发验证" => {
+                            "未返回 HTTP 204"
+                        }
+                        _ => "失败",
+                    },
+                };
+                failures.push(format!("{endpoint} {}{cause}", e.stage));
+            }
+        }
+    }
+    Err(PairFailure {
+        shared_loss: matches!(retired.as_slice(), [a, b] if a == b),
+        detail: failures.join("；"),
+    })
+}
+
+enum Sample {
+    First,
+    Reuse,
+    Forwarding,
+}
+
+async fn http_samples<const N: usize>(
+    node: &Dialer,
+    endpoint: &str,
+    timeout_ms: u64,
+    samples: [Sample; N],
+) -> Result<[u64; N], LatencyError> {
     let mut stage = "校验测速网址";
     let url = endpoint
         .parse::<http::Uri>()
@@ -191,14 +315,17 @@ pub async fn probe_latency_pair(
                 .await
                 .map_err(io::Error::other)?;
         let _driver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(connection));
-        let mut elapsed = [0; 2];
-        for (i, label) in ["first", "unified"].iter().enumerate() {
-            stage = if i == 0 {
-                "首次 HTTP 请求"
-            } else {
-                "复用连接请求"
+        let mut elapsed = [0; N];
+        for (i, sample) in samples.into_iter().enumerate() {
+            let (name, method) = match sample {
+                Sample::First => ("首次 HTTP 请求", http::Method::HEAD),
+                Sample::Reuse => ("复用连接请求", http::Method::HEAD),
+                Sample::Forwarding => ("转发验证", http::Method::GET),
             };
-            let request = http::Request::head(url.path_and_query().map_or("/", |p| p.as_str()))
+            stage = name;
+            let request = http::Request::builder()
+                .method(method)
+                .uri(url.path_and_query().map_or("/", |p| p.as_str()))
                 .header(http::header::HOST, url.authority().unwrap().as_str())
                 .body(http_body_util::Empty::<bytes::Bytes>::new())
                 .map_err(io::Error::other)?;
@@ -206,19 +333,23 @@ pub async fn probe_latency_pair(
             let response = sender
                 .send_request(request)
                 .await
-                .map_err(|e| io::Error::other(format!("{label} latency request: {e}")))?;
-            if !response.status().is_success() {
-                return Err(io::Error::other(format!(
-                    "{label} latency HTTP {}",
-                    response.status()
-                )));
+                .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
+            let valid = match sample {
+                Sample::Forwarding => response.status() == http::StatusCode::NO_CONTENT,
+                Sample::First | Sample::Reuse => response.status().is_success(),
+            };
+            if !valid {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{name} HTTP {}", response.status()),
+                ));
             }
             elapsed[i] = since.elapsed().as_millis().max(1) as u64;
             if i == 0 {
                 first_ms = Some(elapsed[i]);
             }
         }
-        Ok((elapsed[0], elapsed[1]))
+        Ok(elapsed)
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))
@@ -535,6 +666,134 @@ mod failover_test {
     use super::*;
     use crate::dialer::DirectDialer;
     use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_shared_retired_relay_gets_one_fresh_validation() {
+        use crate::protocol::hysteria2::SilentRelay;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LostRelay {
+            calls: AtomicUsize,
+            second_id: Option<usize>,
+            recover: bool,
+        }
+        impl OutboundDialer for LostRelay {
+            fn dial_tcp<'a>(
+                &'a self,
+                target: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                Box::pin(async move {
+                    let i = self.calls.fetch_add(1, Ordering::Relaxed);
+                    assert!(i < 4, "must stop after one fresh validation");
+                    if i >= 2 && self.recover {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        return Responses.dial_tcp(target).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    match if i % 2 == 0 {
+                        Some(1234567)
+                    } else {
+                        self.second_id
+                    } {
+                        Some(id) => Err(io::Error::new(io::ErrorKind::TimedOut, SilentRelay(id))),
+                        None => Err(io::Error::new(io::ErrorKind::TimedOut, "private address")),
+                    }
+                })
+            }
+        }
+        for (second_id, recover, expected) in [
+            (Some(1234567), true, 4),
+            (Some(1234567), false, 4),
+            (Some(999), true, 2),
+            (None, true, 2),
+        ] {
+            let fixture = Arc::new(LostRelay {
+                calls: AtomicUsize::new(0),
+                second_id,
+                recover,
+            });
+            let dialer: Dialer = fixture.clone();
+            let urls = [
+                "http://ok.test/generate_204",
+                "http://other.test/generate_204",
+            ];
+            let result = verify_targets(&dialer, urls, 100).await;
+            assert_eq!(fixture.calls.load(Ordering::Relaxed), expected);
+            if recover && expected == 4 {
+                let proof = result.unwrap();
+                assert!(proof.relay_rechecked);
+                assert_eq!(proof.elapsed_ms, 30);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("QUIC"));
+                assert!(!error.contains("1234567") && !error.contains("private address"));
+            }
+        }
+    }
+
+    struct Responses;
+    impl OutboundDialer for Responses {
+        fn dial_tcp<'a>(
+            &'a self,
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+            Box::pin(async move {
+                let status = match target.host().as_str() {
+                    "portal.test" => "200 OK",
+                    "redirect.test" => "302 Found",
+                    "ok.test" | "other.test" => "204 No Content",
+                    "slow.test" => return std::future::pending().await,
+                    other => panic!("unrequested target {other}"),
+                };
+                let (client, mut peer) = tokio::io::duplex(512);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    while !req.ends_with(b"\r\n\r\n") {
+                        req.push(peer.read_u8().await.unwrap());
+                    }
+                    assert!(req.starts_with(b"GET /generate_204 HTTP/1.1\r\n"));
+                    peer.write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                Ok(Box::new(client) as BoxedStream)
+            })
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn forwarding_requires_a_204_and_shares_one_deadline() {
+        let dialer: Dialer = Arc::new(Responses);
+        let portal = "http://portal.test/generate_204";
+        let redirect = "http://redirect.test/generate_204";
+        let valid = "http://ok.test/generate_204";
+        let slow = "http://slow.test/generate_204";
+        let err = verify_targets(&dialer, [portal, redirect], 100)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string().matches("未返回 HTTP 204").count(), 2);
+        let start = Instant::now();
+        assert!(
+            !verify_targets(&dialer, [slow, valid], 100)
+                .await
+                .unwrap()
+                .relay_rechecked
+        );
+        assert!(start.elapsed() < Duration::from_millis(100));
+        let err = verify_targets(&dialer, [slow, slow], 100)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string().matches("超时").count(), 2);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        // A plaintext 204 cannot satisfy a real HTTPS probe.
+        let untrusted: Dialer = Arc::new(Delayed(Duration::ZERO));
+        assert!(verify_forwarding(&untrusted)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("TLS 握手"));
+    }
 
     struct Delayed(Duration);
     impl OutboundDialer for Delayed {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +19,10 @@ class _Service {
 
   final Map<String, dynamic> state;
   final trafficRequests = <String>[];
+  final selection = <String>[];
+  final profileWrites = <Map<String, dynamic>>[];
+  int routeChecks = 0;
+  Completer<Map<String, dynamic>>? pendingRouteCheck;
   List<Map<String, dynamic>> connections = const [];
   Completer<void>? pendingTraffic;
   final patches = <Map<String, dynamic>>[];
@@ -43,9 +48,61 @@ class _Service {
         },
       };
     }
+    if (method == 'POST' && route == '/api/tun/check') {
+      routeChecks++;
+      if (pendingRouteCheck case final pending?) return pending.future;
+      return {
+        'active': true,
+        'checks': [
+          {'name': '代理路径', 'state': 'fail', 'detail': '未收到响应'}
+        ]
+      };
+    }
+    if (method == 'PUT' && route == '/api/nodes/chain/profile') {
+      profileWrites.add(body!);
+      return {'ok': true};
+    }
+    if (method == 'PUT' && route == '/api/nodes/chain') {
+      state['chain'] = body!;
+      profileWrites.add(body);
+      return {'ok': true};
+    }
+    if (method == 'PUT' && route == '/api/nodes/select') {
+      final name = body!['name'] as String;
+      selection.add(name);
+      state['selectedNode'] = name;
+      state['chain'] = {'enabled': false};
+      return {'ok': true};
+    }
     return switch ((method, route)) {
       ('GET', '/api/state') => state,
       ('POST', '/api/connect') => await connect.future,
+      ('POST', '/api/diagnose') => {
+          'node': '入口 · Example A → Example B · 出口',
+          'temporary': true,
+          'egress': {
+            'ipv4': '192.0.2.8',
+            'ipv6': '2001:db8:1111:1234:2345:6789:abcd:89ef'
+          },
+          'quality': {
+            'ipType': '数据中心网络',
+            'fraudScore': 81,
+            'riskLevel': '高风险',
+            'isHosting': true,
+            'isProxy': true,
+            'isVpn': true,
+            'isTor': true
+          },
+          'sites': [
+            {
+              'name': '服务可用性检测',
+              'state': 'redirect',
+              'httpCode': 302,
+              'latencyMs': 1234,
+              'detail': '站点跳转到身份验证页面'
+            },
+          ],
+        },
       ('POST', '/api/disconnect') => await disconnect.future,
       ('GET', '/api/diagnostics/replay') => {
         'captures': [
@@ -65,16 +122,22 @@ class _Service {
         ]
       },
       ('GET', final url) when url.startsWith('/api/traffic/history?') => {
-        'rows':[], 'group':'app', 'archived':true,
-      },
-      ('PUT', '/api/tuning') => save({'tuning':body!}),
+          'rows': [],
+          'group': 'app',
+          'archived': true,
+        },
+      ('PUT', '/api/tuning') => save({'tuning': body!}),
+      ('GET', '/api/subscriptions') => {
+          'subscriptions': [],
+          'running': state['connected'] == true,
+        },
       ('GET', '/api/nodes') => {'nodes': nodes},
       ('GET', '/api/nodes/probes') => {'results': []},
       ('GET', '/api/regions') => {'lockedRegion': state['lockedRegion']},
       ('GET', '/api/tun') => {'mode': state['connectionMode']},
       ('GET', '/api/subscription/policy') => {'groups': [], 'rules': []},
       ('GET', '/api/cfnext/panels') => {'panels': []},
-      ('GET', '/api/logs') => {
+      ('GET', '/api/events?include=logs') => {
           'events': [],
           'serviceLogs': [],
           'kernelLogs': []
@@ -126,6 +189,7 @@ Future<_Service> _pumpHome(WidgetTester tester, Map<String, dynamic> state,
 
 Future<void> tap(WidgetTester tester, Finder target) async {
   await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
   await tester.tap(target);
   await tester.pumpAndSettle();
 }
@@ -134,6 +198,462 @@ Finder nav(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  for (final (size, scale, platform) in const [
+    (Size(320, 720), 2.0, TargetPlatform.android),
+    (Size(640, 320), 1.3, TargetPlatform.android),
+    (Size(839, 840), 1.4, TargetPlatform.android),
+    (Size(840, 720), 1.4, TargetPlatform.windows),
+    (Size(1280, 840), 1.5, TargetPlatform.windows),
+  ]) {
+    testWidgets('terminal workflows fit $size at $scale', (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await _pumpHome(
+          tester,
+          {
+            'connected': true,
+            'connectionMode':
+                platform == TargetPlatform.windows ? 'tun' : 'vpn',
+            'tunActive': true,
+            'lockedRegion': '日本',
+            'chain': {
+              'enabled': true,
+              'name': '专线',
+              'hops': ['A', 'B']
+            },
+            'chains': {
+              '专线': ['A', 'B']
+            },
+            'chainSessions': {
+              '专线': {'B': 'keepalive'}
+            },
+            'routing': {
+              'active': ['A', 'B']
+            },
+          },
+          size: size,
+          nodes: const [
+            {'name': 'A', 'type': 'trojan'},
+            {'name': 'B', 'type': 'hysteria2'},
+            {
+              'name': '长节点名 · 02 · service edge name',
+              'type': 'socks5',
+              'manual': true
+            },
+          ]);
+      await tap(tester, find.text('代理链 (2跳)'));
+      await tap(tester, find.text('查看 / 编辑'));
+      final toggle = find.text('QUIC 长连接保活');
+      final viewport = find
+          .descendant(
+              of: find.byType(ReorderableListView),
+              matching: find.byType(Scrollable))
+          .first;
+      await tester.scrollUntilVisible(toggle, 150, scrollable: viewport);
+      await tester.pumpAndSettle();
+      expect(toggle.hitTestable(), findsOneWidget);
+      await tap(tester, find.byTooltip('取消并返回'));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      for (final (i, label) in ['线路', '订阅', '流量', '保护策略', '工具', '日志'].indexed) {
+        if (size.width < Tokens.mobileBreakpoint) {
+          if (i > 2) {
+            await tap(tester, nav('更多'));
+            await tap(tester, find.text(i == 5 ? '日志中心' : label).last);
+          } else {
+            await tap(tester, nav(label));
+          }
+        } else {
+          await tap(tester, find.byTooltip('$label  Ctrl+${i + 2}'));
+        }
+        expect(find.byTooltip('返回总览'), findsOneWidget, reason: label);
+      }
+      expect(find.byTooltip('刷新日志'), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+  testWidgets('Android cold layout recovers from a zero-sized initial view',
+      (tester) async {
+    await _pumpHome(tester, {'connectionMode': 'vpn'},
+        size: Size.zero, nodes: const []);
+    tester.view.physicalSize = const Size(384, 832);
+    await tester.pumpAndSettle();
+    expect(find.text('导入订阅链接').hitTestable(), findsOneWidget);
+    expect(find.text('启动代理连接'), findsNothing);
+    await tap(tester, nav('线路'));
+    expect(find.text('搜索节点名称'), findsOneWidget);
+    expect(find.byType(TextField).hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  Future<void> ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(key);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets(
+      'Windows shortcuts keep the route search through resize and respect modals',
+      (tester) async {
+    await _pumpHome(tester, {},
+        size: const Size(1280, 800),
+        nodes: const [
+          {'name': 'Tokyo', 'type': 'vless'},
+          {'name': 'Osaka', 'type': 'trojan'},
+        ]);
+    await ctrl(tester, LogicalKeyboardKey.keyF);
+    expect(find.byType(EditableText), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'Osaka');
+    await tester.pumpAndSettle();
+    for (final width in [840.0, 839.0, 600.0, 599.0]) {
+      tester.view.physicalSize = Size(width, 790);
+      await tester.pumpAndSettle();
+      final field = tester.widget<EditableText>(find.byType(EditableText));
+      expect(field.focusNode.hasFocus, isTrue);
+      expect(field.controller.text, 'Osaka');
+      expect(find.text('1 / 2'), findsOneWidget);
+      expect(find.byType(NavigationBar),
+          width < 600 ? findsOneWidget : findsNothing);
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.text('Tokyo'), findsOneWidget);
+    await tap(tester, find.byTooltip('线路工具'));
+    await ctrl(tester, LogicalKeyboardKey.digit3);
+    expect(find.text('按来源'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('搜索节点名称'), findsOneWidget);
+    await ctrl(tester, LogicalKeyboardKey.digit1);
+    expect(find.text('启动代理连接'), findsOneWidget);
+    await ctrl(tester, LogicalKeyboardKey.digit2);
+    expect(find.text('搜索节点名称'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets(
+      'Android Back returns to overview and restores the expanded section',
+      (tester) async {
+    await _pumpHome(tester, {'connectionMode': 'vpn'},
+        size: const Size(390, 844));
+    await tap(tester, find.text('高级与系统设置'));
+    final port = find.text('代理端口（HTTP / SOCKS5）');
+    await tester.ensureVisible(port);
+    await tester.pumpAndSettle();
+    expect(port.hitTestable(), findsOneWidget);
+    await tap(tester, nav('线路'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(port.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'empty profile gives setup actions without attempting a connection',
+      (tester) async {
+    final service =
+        await _pumpHome(tester, {'connectionMode': 'vpn'}, nodes: const []);
+    expect(find.text('启动代理连接'), findsNothing);
+    expect(find.text('添加自定义节点'), findsOneWidget);
+    await tap(tester, find.text('导入订阅链接'));
+    expect(find.text('内核与底层环境'), findsOneWidget);
+    expect(service.patches, isEmpty);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'chain recovery opens and runs one path check without changing the route',
+      (tester) async {
+    final service = await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'vpn',
+          'connected': true,
+          'tunActive': true,
+          'routing': {
+            'active': ['A', 'B'],
+            'chainIssue': '第二跳超时',
+            'chainRetrying': true
+          },
+        },
+        size: const Size(360, 760));
+    await tap(tester, find.text('检查当前路径'));
+    expect(service.routeChecks, 1);
+    expect(find.text('VPN 路径检查').hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(find.text('VPN 路径检查')).dy, lessThan(140));
+    expect(find.text('网速检测').hitTestable(), findsNothing);
+    expect(find.text('未收到响应').hitTestable(), findsOneWidget);
+    expect(find.text('已连接'), findsNothing);
+    await tap(tester, find.byTooltip('返回总览'));
+    expect(find.text('代理链异常'), findsOneWidget);
+    expect(service.patches, isEmpty);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'a pending check leaves Disconnect enabled and rejects obsolete results',
+      (tester) async {
+    final service = await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'vpn',
+          'connected': true,
+          'tunActive': true,
+          'routing': {
+            'active': ['A', 'B'],
+            'chainIssue': '第二跳超时'
+          },
+        },
+        size: const Size(390, 844));
+    final response =
+        service.pendingRouteCheck = Completer<Map<String, dynamic>>();
+    await tap(tester, find.text('检查当前路径'));
+    expect(find.text('正在检查路径…').hitTestable(), findsOneWidget);
+    expect(
+        tester
+            .widget<OutlinedButton>(
+                find.widgetWithText(OutlinedButton, '正在检查路径…'))
+            .onPressed,
+        isNull);
+    await tap(tester, find.byTooltip('返回总览'));
+    await tap(tester, find.text('断开代理连接'));
+    expect(find.text('正在断开'), findsWidgets);
+    service.state
+        .addAll({'connected': false, 'tunActive': false, 'routing': {}});
+    service.disconnect.complete({'ok': true});
+    await tester.pumpAndSettle();
+    response.complete({
+      'active': true,
+      'checks': [
+        {'name': '旧路径', 'state': 'ok', 'detail': '旧路径正常'}
+      ]
+    });
+    await tester.pumpAndSettle();
+    await tap(tester, find.text('诊断与工具'));
+    expect(find.text('旧路径正常'), findsNothing);
+    expect(find.text('检查期间连接或线路已变化，请重新检查。'), findsOneWidget);
+    expect(service.routeChecks, 1);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'path check reports an invalid service response and can be retried',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'connectionMode': 'vpn',
+      'connected': true,
+      'tunActive': true,
+      'routing': {'chainIssue': '第二跳超时'},
+    });
+    final response =
+        service.pendingRouteCheck = Completer<Map<String, dynamic>>();
+    await tap(tester, find.text('检查当前路径'));
+    response.complete({'active': true, 'checks': []});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('路径检查响应缺少有效的检查项'), findsOneWidget);
+    service.pendingRouteCheck = null;
+    await tap(tester, find.text('检查路径'));
+    expect(find.textContaining('路径检查响应缺少有效的检查项'), findsNothing);
+    expect(find.text('未收到响应'), findsOneWidget);
+    expect(find.text('未通过'), findsOneWidget);
+    expect(service.routeChecks, 2);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'tapping telemetry values opens traffic without changing the route',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'connectionMode': 'vpn',
+      'connected': true,
+      'tunActive': true,
+    });
+    expect(find.textContaining('按分流规则选择出口'), findsOneWidget);
+    expect(find.text('0 个连接'), findsOneWidget);
+    await tap(tester, find.text('本次下行'));
+    expect(find.text('前置用量与额度'), findsOneWidget);
+    expect(service.trafficRequests, contains('/api/traffic'));
+    expect(service.patches, isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  Future<_Service> openChains(
+      WidgetTester tester, TargetPlatform platform) async {
+    final android = platform == TargetPlatform.android;
+    final service = await _pumpHome(
+        tester,
+        {
+          'connectionMode': android ? 'vpn' : 'tun',
+          'connected': true,
+          'tunActive': true,
+          'edition': 'rust-pure',
+          'kernel': android ? 'smartvpn-engine' : 'clash-rs',
+          'chain': {
+            'enabled': true,
+            'name': '主链',
+            'hops': ['A', 'B']
+          },
+          'chains': {
+            '主链': ['A', 'B'],
+            '备用链': ['B', 'A']
+          },
+          'chainSessions': {
+            '主链': {'B': 'keepalive'}
+          },
+          'chainBackups': <String, dynamic>{},
+        },
+        size: const Size(390, 844),
+        nodes: const [
+          {'name': 'A', 'type': 'socks5'},
+          {'name': 'B', 'type': 'hysteria2'},
+        ]);
+    await tap(tester, find.text('代理链 (2跳)'));
+    return service;
+  }
+
+  for (final platform in [TargetPlatform.windows, TargetPlatform.android]) {
+    testWidgets(
+        'draft name conflicts and the save action match the $platform host',
+        (tester) async {
+      final service = await openChains(tester, platform);
+      await tap(tester, find.text('查看 / 编辑').first);
+      expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '保存'))
+              .onPressed,
+          isNull);
+      await tester.enterText(find.byType(TextField), '  备用链  ');
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('保存'));
+      expect(find.text('代理链名称已存在，请使用其他名称'), findsOneWidget);
+      expect(service.profileWrites, isEmpty);
+      await tap(tester, find.byTooltip('取消并返回'));
+      await tap(tester, find.text('放弃改动'));
+      await tap(tester, find.text('查看 / 编辑').last);
+      final android = platform == TargetPlatform.android;
+      expect(find.text(android ? '保存并选用' : '保存'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '备用二');
+      await tester.pumpAndSettle();
+      await tap(tester, find.text(android ? '保存并选用' : '保存'));
+      if (android) {
+        expect(service.profileWrites, isEmpty);
+        await tap(tester, find.text('继续编辑'));
+        expect(find.text('备用二'), findsOneWidget);
+        await tap(tester, find.text('保存并选用'));
+        await tap(tester, find.text('保存并应用'));
+      }
+      expect(service.profileWrites, [
+        {
+          'original': '备用链',
+          'name': '备用二',
+          'hops': ['B', 'A'],
+          'sessions': {},
+          'backups': {}
+        },
+      ]);
+      expect(tester.takeException(), isNull);
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+
+  testWidgets(
+      'switching a live saved chain can be cancelled before a single write',
+      (tester) async {
+    final service = await openChains(tester, TargetPlatform.android);
+    await tap(tester, find.text('选用'));
+    await tap(tester, find.text('保持当前线路'));
+    expect(service.profileWrites, isEmpty);
+    await tap(tester, find.text('选用'));
+    await tap(tester, find.text('确认切换'));
+    expect(service.profileWrites, [
+      {
+        'name': '备用链',
+        'hops': ['B', 'A'],
+        'enabled': true
+      }
+    ]);
+    expect(tester.getTopLeft(find.text('备用链')).dy,
+        lessThan(tester.getTopLeft(find.text('主链')).dy));
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('populated diagnostic report fits large text and a small phone',
+      (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _pumpHome(tester, {'connectionMode': 'vpn'},
+        size: const Size(320, 720));
+    await tap(tester, find.text('诊断与工具'));
+    await tap(tester, find.text('开始检测'));
+    expect(find.text('数据中心网络'), findsOneWidget);
+    expect(find.text('站点跳转到身份验证页面'), findsOneWidget);
+    expect(find.text('1234 ms'), findsOneWidget);
+    expect(find.textContaining('302'), findsOneWidget);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Android primary actions meet the 48 dp touch target guideline',
+      (tester) async {
+    await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'vpn',
+          'connected': true,
+          'tunActive': true,
+          'chain': {
+            'enabled': true,
+            'name': '主链',
+            'hops': ['A', 'B']
+          },
+          'chains': {
+            '主链': ['A', 'B']
+          },
+          'chainSessions': {
+            '主链': {'B': 'keepalive'}
+          },
+        },
+        size: const Size(390, 844),
+        nodes: const [
+          {'name': 'A', 'type': 'socks5'},
+          {'name': 'B', 'type': 'hysteria2'},
+        ]);
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await tap(tester, nav('线路'));
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await tap(tester, find.text('代理链 (2跳)'));
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+    await tap(tester, find.text('查看 / 编辑'));
+    await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets(
+      'switching from a chain requires explicit confirmation and keeps the saved chain',
+      (tester) async {
+    final service = await _pumpHome(tester, {
+      'chain': {
+        'name': '一号',
+        'enabled': true,
+        'hops': ['A', 'B']
+      },
+      'chains': {
+        '一号': ['A', 'B']
+      },
+    }, nodes: const [
+      {'name': 'A', 'type': 'vless'},
+      {'name': 'B', 'type': 'hysteria2'},
+    ]);
+    await tap(tester, nav('线路'));
+    await tap(tester, find.byTooltip('选用 B'));
+    await tap(tester, find.text('保留代理链'));
+    expect(service.selection, isEmpty);
+    expect(find.text('代理链 (2跳)'), findsOneWidget);
+    await tap(tester, find.byTooltip('选用 B'));
+    await tap(tester, find.text('改用单节点'));
+    expect(service.selection, ['B']);
+    expect(find.text('已选'), findsOneWidget);
+    expect(find.text('代理链 (2跳)'), findsNothing);
+    expect(service.state['chains'], {
+      '一号': ['A', 'B']
+    });
+    expect(tester.takeException(), isNull);
+  });
+
   for (final (size, platform) in [
     (const Size(683, 360), TargetPlatform.android),
     (const Size(780, 398), TargetPlatform.android),
@@ -213,14 +733,14 @@ void main() {
           'connectionMode': 'tun',
           'adaptive': {'mode': 'manual'},
         },
-        size: const Size(699, 740));
+        size: const Size(599, 740));
     await tap(tester, nav('更多'));
     expect(find.text('阿米娅桌面助手'), findsOneWidget);
     Navigator.of(tester.element(find.text('阿米娅桌面助手'))).pop();
     await tester.pumpAndSettle();
     await tap(tester, nav('线路'));
     expect(find.byType(NavigationBar), findsOneWidget);
-    tester.view.physicalSize = const Size(700, 740);
+    tester.view.physicalSize = const Size(600, 740);
     await tester.pumpAndSettle();
     expect(find.byType(NavigationBar), findsNothing);
     expect(find.byTooltip('桌宠设置'), findsOneWidget);
@@ -385,23 +905,26 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('recovery agrees across desktop rail, header and tray',
+  testWidgets('recovery has a single desktop heading and agrees with tray',
       (tester) async {
-    final service = await _pumpHome(tester, {
-      'connected': true,
-      'activeNode': 'A',
-      'connectionMode': 'tun',
-      'tunActive': true,
-      'tunnelHealth': {'recovering': true},
-    }, size: const Size(1180, 800));
-    expect(find.text('恢复中'), findsNWidgets(3));
+    final service = await _pumpHome(
+        tester,
+        {
+          'connected': true,
+          'activeNode': 'A',
+          'connectionMode': 'tun',
+          'tunActive': true,
+          'tunnelHealth': {'recovering': true},
+        },
+        size: const Size(1180, 800));
+    expect(find.text('恢复中'), findsOneWidget);
     expect(find.text('已连接'), findsNothing);
     expect(service.tray.last['tooltip'], 'SmartVPN · 恢复中');
     // The native menu still needs to offer Disconnect during recovery.
     expect(service.tray.last['connected'], isTrue);
     await tester.tap(find.text('断开代理连接'));
     await tester.pump();
-    expect(find.text('正在断开'), findsNWidgets(4));
+    expect(find.text('正在断开'), findsNWidgets(2));
     service.state.addAll({
       'connected': false,
       'tunActive': false,
@@ -431,6 +954,25 @@ void main() {
         isNotNull);
   });
 
+  testWidgets('chain renewal keeps the tunnel available for disconnect',
+      (tester) async {
+    await _pumpHome(tester, {
+      'connected': true,
+      'connectionMode': 'tun',
+      'tunActive': true,
+      'activeNode': 'A',
+      'routing': {
+        'active': ['A', 'B'],
+        'chainIssue': 'AnyTLS 节点的 TLS 握手超时',
+        'chainRetrying': true,
+      },
+    });
+    expect(find.textContaining('VPN 仍开启，正在按原代理链重连。'), findsOneWidget);
+    expect(find.textContaining('新请求会重新建立会话'), findsNothing);
+    expect(find.text('断开代理连接'), findsOneWidget);
+    expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
+  });
+
   for (final (label, state) in <(String, Map<String, dynamic>)>[
     ('已阻断', {'blocked': true}),
     (
@@ -446,6 +988,16 @@ void main() {
       }
     ),
     ('代理未生效', {'tunActive': false}),
+    (
+      '代理链异常',
+      {
+        'routing': {
+          'active': ['A', 'B'],
+          'chainIssue': '代理链建连超时',
+          'chainRetrying': false,
+        }
+      }
+    ),
   ]) {
     testWidgets('no protected indicator when $label', (tester) async {
       await _pumpHome(tester, {
@@ -459,6 +1011,11 @@ void main() {
         ...state,
       });
       expect(find.text(label), findsWidgets);
+      if (label == '代理链异常') {
+        expect(find.textContaining('代理链建连超时。VPN 仍开启'), findsOneWidget);
+        expect(find.textContaining('新请求会重新建立会话'), findsOneWidget);
+        expect(find.text('断开代理连接'), findsOneWidget);
+      }
       expect(find.byIcon(Icons.verified_user_outlined), findsNothing);
       expect(find.text('当前线路'), findsNothing);
       await tap(tester, nav('线路'));
@@ -718,7 +1275,8 @@ void main() {
       };
     };
     await tap(tester, nav('线路'));
-    await tap(tester, find.text('生成 WARP'));
+    await tap(tester, find.byTooltip('线路工具'));
+    await tap(tester, find.text('生成 WARP 节点'));
     await tap(tester, find.text('同意并生成'));
     expect(find.textContaining('日本 JP'), findsNWidgets(2));
     expect(find.textContaining('203.0.113.1'), findsNWidgets(2));
@@ -770,14 +1328,17 @@ void main() {
     expect(find.text('新建代理链'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await tap(tester, find.text('订阅分流'));
+    await tap(tester, find.byTooltip('线路工具'));
+    await tap(tester, find.text('订阅分组与分流'));
     expect(find.text('订阅分组与分流'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
+    await tap(tester, find.byTooltip('线路工具'));
     await tap(tester, find.text('CFNext 面板'));
     expect(find.widgetWithText(AlertDialog, 'CFNext 面板'), findsOneWidget);
     await tap(tester, find.text('关闭'));
-    await tap(tester, find.text('生成 WARP'));
+    await tap(tester, find.byTooltip('线路工具'));
+    await tap(tester, find.text('生成 WARP 节点'));
     expect(find.text('同意并生成'), findsOneWidget);
     await tap(tester, find.text('取消'));
     await tap(tester, find.byTooltip('线路工具'));
@@ -808,7 +1369,8 @@ void main() {
     expect(find.text('全面连接检测'), findsOneWidget);
   });
 
-  testWidgets('more sheet places destinations in two columns at 360px',
+  testWidgets(
+      'more sheet gives policy a full row and places tools next to logs at 360px',
       (tester) async {
     await _pumpHome(tester, {'lockedRegion': 'JP'});
     await tap(tester, nav('更多'));
@@ -816,10 +1378,11 @@ void main() {
     final region = tester.getRect(card('保护策略'));
     final tools = tester.getRect(card('工具'));
     final logs = tester.getRect(card('日志中心'));
-    expect(region.top, tools.top);
-    expect(region.right, lessThan(tools.left));
-    expect(logs.left, region.left);
-    expect(logs.top, greaterThan(region.bottom));
+    expect(region.left, tools.left);
+    expect(region.right, logs.right);
+    expect(tools.top, greaterThan(region.bottom));
+    expect(tools.top, logs.top);
+    expect(tools.right, lessThan(logs.left));
     expect(find.text('已锁定 JP'), findsOneWidget);
     await tap(tester, card('日志中心'));
     expect(find.byTooltip('刷新日志'), findsOneWidget);
@@ -856,13 +1419,23 @@ void main() {
 
   testWidgets('Android shows the bound port while sharing at 390px',
       (tester) async {
-    await _pumpHome(tester, {
-      'connectionMode': 'vpn', 'connected': true, 'tunActive': true,
-      'allowLan': true, 'socksPort': 0, 'mixedPort': 32109, 'elevated': false,
-    }, size: const Size(390, 844));
-    final chip = tester.widget<FilterChip>(find.widgetWithText(FilterChip, '允许局域网'));
-    expect(chip.selected, isTrue);
-    expect(chip.onSelected, isNull);
+    await _pumpHome(
+        tester,
+        {
+          'connectionMode': 'vpn',
+          'connected': true,
+          'tunActive': true,
+          'allowLan': true,
+          'socksPort': 0,
+          'mixedPort': 32109,
+          'elevated': false,
+        },
+        size: const Size(390, 844));
+    final lan = find.bySemanticsLabel('允许局域网');
+    await tester.ensureVisible(lan);
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(lan).value, '已开启');
+    expect(find.widgetWithText(FilterChip, '允许局域网'), findsNothing);
     await tap(tester, find.text('高级与系统设置'));
     expect(find.text('0.0.0.0:32109 · 断开后可修改'), findsOneWidget);
     expect(find.textContaining('Windows 防火墙'), findsNothing);
@@ -962,10 +1535,15 @@ void main() {
                 .onSelectionChanged,
             isNull);
       }
-      expect(find.byType(FilterChip), findsNWidgets(4));
-      for (final chip
-          in tester.widgetList<FilterChip>(find.byType(FilterChip))) {
-        expect(chip.onSelected, isNull);
+      expect(find.byType(FilterChip), findsNothing);
+      for (final label in ['允许局域网', '国内加速', 'WebRTC 防泄露', 'DNS 防泄露']) {
+        final field = find.bySemanticsLabel(label);
+        await tester.ensureVisible(field);
+        await tester.pumpAndSettle();
+        final semantics = tester.getSemantics(field);
+        expect(semantics.value, label == '国内加速' ? '已开启' : '已关闭');
+        expect(semantics.getSemanticsData().hasAction(SemanticsAction.tap),
+            isFalse);
       }
       for (final label in ['网址分流 (0)', '软件分组 (0/0)']) {
         expect(

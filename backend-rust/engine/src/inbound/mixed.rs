@@ -36,9 +36,23 @@ impl MixedServer {
 
     pub async fn serve_monitored(self, health: crate::tun::TunnelHealth) -> io::Result<()> {
         let mut delay = Duration::from_millis(50);
+        // Each client owns a router reference. Dropping the listener must also
+        // cancel idle handshakes and live relays, including on a manual reconnect.
+        let mut clients = tokio::task::JoinSet::<()>::new();
         loop {
+            let incoming = tokio::select! {
+                Some(result) = clients.join_next(), if !clients.is_empty() => {
+                    if let Err(error) = result {
+                        use crate::tun::Incident;
+                        let incident = if error.is_panic() { Incident::FlowPanic } else { Incident::FlowCancelled };
+                        health.note(incident, None, 0);
+                    }
+                    continue;
+                }
+                incoming = self.listener.accept() => incoming,
+            };
             // A single cancelled TCP accept must not tear down the paired TUN.
-            let (client, src) = match self.listener.accept().await {
+            let (client, src) = match incoming {
                 Ok(pair) => pair,
                 Err(error) => {
                     health.note(crate::tun::Incident::ListenerError, error.raw_os_error(), 0);
@@ -50,7 +64,7 @@ impl MixedServer {
             delay = Duration::from_millis(50);
             let router = self.router.clone();
             let health = health.clone();
-            tokio::spawn(async move {
+            clients.spawn(async move {
                 if let Err(e) = handle(client, src, &router).await {
                     health.remote_error(&e);
                 }
@@ -403,6 +417,38 @@ async fn handle(mut client: TcpStream, src: SocketAddr, router: &Router) -> io::
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn aborting_server_releases_router_with_incomplete_socks_clients() {
+        let router = Arc::new(Router::new(
+            crate::rule::RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            Default::default(),
+        ));
+        let weak = Arc::downgrade(&router);
+        let proxy = MixedServer::bind("127.0.0.1:0".parse().unwrap(), router)
+            .await
+            .unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = tokio::spawn(proxy.serve());
+        timeout(Duration::from_secs(3), async {
+            let mut clients = Vec::new();
+            for _ in 0..8 {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.write_all(&[5, 1, 0]).await.unwrap();
+                assert_eq!(client.read_u16().await.unwrap(), 0x0500);
+                clients.push(client);
+            }
+            assert_eq!(weak.strong_count(), 1 + clients.len());
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            for mut client in clients {
+                assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            }
+            assert!(weak.upgrade().is_none());
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn early_sniff_only_waits_for_incomplete_requests() {

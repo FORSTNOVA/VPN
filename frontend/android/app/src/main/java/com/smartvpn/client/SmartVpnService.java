@@ -82,10 +82,13 @@ public class SmartVpnService extends VpnService {
     private ConnectivityManager.NetworkCallback vpnCallback;
     private ConnectivityManager.NetworkCallback adaptiveNetworkCallback;
     private final android.os.Handler networkHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private long uplinkGeneration;
+    private volatile long uplinkGeneration;
+    private volatile String physicalTransport = "unknown";
     private final Runnable uplinkChanged = () -> {
         if (tunnel == null || adaptiveNetworkCallback == null) return;
         uplinkGeneration++;
+        android.util.Log.i("SmartVPN", "physical uplink changed: " + physicalTransport
+                + ", generation " + uplinkGeneration);
         reportTunnel();
     };
 
@@ -151,9 +154,11 @@ public class SmartVpnService extends VpnService {
                 http.setRequestMethod("POST");
                 http.setRequestProperty("Authorization", "Bearer " + record.getString("token"));
                 if (http.getResponseCode() != 200) throw new java.io.IOException("connect failed");
-                new android.os.Handler(getMainLooper()).post(() -> {
-                    if (tunnel != null) updateNotification("已连接");
-                });
+                if (!BuildConfig.SMARTVPN_RUST_CORE_ENABLED) {
+                    new android.os.Handler(getMainLooper()).post(() -> {
+                        if (tunnel != null) updateNotification("已连接");
+                    });
+                }
             } catch (Exception error) {
                 android.util.Log.w("SmartVPN", "always-on connection failed");
                 new android.os.Handler(getMainLooper()).post(() -> stopSelfResult(startId));
@@ -196,11 +201,9 @@ public class SmartVpnService extends VpnService {
             // protected as well, so the guarantee does not rest on the exclusion
             // being honoured.
             builder.addDisallowedApplication(getPackageName());
-        } catch (Exception error) {
-            // Recorded rather than fatal: without the exclusion the protected
-            // sockets still work, and what would stop working is fetching a
-            // subscription while connected.
-            android.util.Log.w("SmartVPN", "could not exclude this app from its own tunnel: " + error);
+        } catch (android.content.pm.PackageManager.NameNotFoundException error) {
+            // Entry DNS must use the same physical network as the protected sockets.
+            return "无法从 VPN 中排除本应用，已停止建立隧道：" + error.getMessage();
         }
         ParcelFileDescriptor established = builder.establish();
         if (established == null) {
@@ -211,16 +214,33 @@ public class SmartVpnService extends VpnService {
                 ? established.getFd() : established.detachFd();
         tunnel = established;
         android.util.Log.i("SmartVPN", "tunnel established, descriptor " + tunnelFd);
-        watchNetworks();
+        try {
+            watchNetworks();
+        } catch (RuntimeException error) {
+            // ConnectivityManager also reports callback quota failures as RuntimeException.
+            IOException teardown = closeTunnel();
+            String reason = "无法监听 VPN 网络变化：" + error;
+            return teardown == null ? reason : reason + "；关闭隧道失败：" + teardown;
+        }
         String report = describeTunnel();
         String refusal = CoreBridge.setTunnel(true, tunnelFd, report);
         if (refusal == null || refusal.isEmpty()) {
-            updateNotification("已连接");
+            updateNotification(BuildConfig.SMARTVPN_RUST_CORE_ENABLED ? "正在连接代理线路" : "已连接");
             return null;
         }
         String reason = readError(refusal);
         closeTunnel();
         return "隧道已建立，但本地服务无法使用它：" + reason;
+    }
+
+    // Establishing a VPN interface only hands off the descriptor. Rust confirms
+    // the live route independently, after the chain has forwarded HTTPS.
+    boolean tunnelStatus(int fd, boolean forwarding) {
+        return new android.os.Handler(getMainLooper()).post(() -> {
+            if (tunnel != null && tunnelFd == fd) {
+                updateNotification(forwarding ? "已连接" : "代理链异常，VPN 仍开启");
+            }
+        });
     }
 
     /**
@@ -251,16 +271,7 @@ public class SmartVpnService extends VpnService {
                 }
             }
             report.put("uplinkGeneration", uplinkGeneration);
-            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-            Network network = cm == null ? null : cm.getActiveNetwork();
-            NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
-            String uplink = "unknown";
-            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) uplink = "wifi";
-                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) uplink = "cellular";
-                else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) uplink = "ethernet";
-            }
-            report.put("uplinkType", uplink);
+            report.put("uplinkType", physicalTransport);
             report.put("routes", routes);
             report.put("dns", dns);
             android.util.Log.w("SmartVPN", "tunnel network: interface " + report.optString("interface")
@@ -306,7 +317,10 @@ public class SmartVpnService extends VpnService {
             return;
         }
         android.util.Log.i("SmartVPN", "reporting tunnel, descriptor " + tunnelFd);
-        CoreBridge.setTunnel(true, tunnelFd, describeTunnel());
+        String refusal = CoreBridge.setTunnel(true, tunnelFd, describeTunnel());
+        if (refusal != null && !refusal.isEmpty()) {
+            android.util.Log.e("SmartVPN", "network update rejected: " + readError(refusal));
+        }
     }
 
     /**
@@ -321,21 +335,15 @@ public class SmartVpnService extends VpnService {
      */
     private void watchNetworks() {
         ConnectivityManager manager = getSystemService(ConnectivityManager.class);
-        if (manager == null) {
-            return;
-        }
+        if (manager == null) throw new IllegalStateException("ConnectivityManager unavailable");
         if (BuildConfig.SMARTVPN_RUST_CORE_ENABLED) {
-            try {
-                watchPhysicalDefault(manager);
-            } catch (RuntimeException error) {
-                adaptiveNetworkCallback = null;
-                android.util.Log.w("SmartVPN", "could not observe the default network", error);
-            }
+            watchPhysicalDefault(manager);
         }
         NetworkRequest tunnelRequest = new NetworkRequest.Builder()
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                 .build();
-        vpnCallback = new ConnectivityManager.NetworkCallback() {
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
                 if (vpnCallback == this) reportTunnel();
@@ -346,30 +354,42 @@ public class SmartVpnService extends VpnService {
                 if (vpnCallback == this) reportTunnel();
             }
         };
-        try {
-            manager.registerNetworkCallback(tunnelRequest, vpnCallback,
-                    new android.os.Handler(getMainLooper()));
-        } catch (Exception error) {
-            android.util.Log.w("SmartVPN", "could not watch the tunnel's network: " + error);
-        }
+        manager.registerNetworkCallback(tunnelRequest, callback, networkHandler);
+        vpnCallback = callback;
+    }
+
+    private static String transportName(NetworkCapabilities caps) {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+        return "unknown";
     }
 
     private void watchPhysicalDefault(ConnectivityManager manager) {
-        // This app is excluded from its own VPN. Observe the validated physical default
-        // without pinning protected sockets or forcing the cellular radio to stay awake.
+        // Even a VPN owner excluded by UID can receive the VPN in its default
+        // callback. Track the best physical network without requesting or pinning one.
         Network initial = manager.getActiveNetwork();
         NetworkCapabilities initialCaps = initial == null ? null : manager.getNetworkCapabilities(initial);
-        adaptiveNetworkCallback = new ConnectivityManager.NetworkCallback() {
-            private Network current = initialCaps != null
-                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ? initial : null;
+        boolean physical = initialCaps != null
+                && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                && initialCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+        physicalTransport = physical ? transportName(initialCaps) : "unknown";
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            private Network current = physical ? initial : null;
+            private boolean observed = physical;
             @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
                 if (adaptiveNetworkCallback != this || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                         || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                         || network.equals(current)) return;
                 current = network;
+                physicalTransport = transportName(caps);
+                if (!observed) {
+                    observed = true;
+                    reportTunnel();
+                    return;
+                }
                 networkHandler.removeCallbacks(uplinkChanged);
-                networkHandler.postDelayed(uplinkChanged, 750);
+                networkHandler.postDelayed(uplinkChanged, 200);
             }
             @Override public void onLost(Network network) {
                 if (network.equals(current)) {
@@ -378,7 +398,16 @@ public class SmartVpnService extends VpnService {
                 }
             }
         };
-        manager.registerDefaultNetworkCallback(adaptiveNetworkCallback, networkHandler);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            manager.registerBestMatchingNetworkCallback(request, callback, networkHandler);
+        } else {
+            manager.registerDefaultNetworkCallback(callback, networkHandler);
+        }
+        adaptiveNetworkCallback = callback;
     }
 
     private void unwatchNetworks() {

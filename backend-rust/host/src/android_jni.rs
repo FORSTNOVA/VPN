@@ -25,6 +25,7 @@ extern "C" {
     fn smartvpn_jni_open(sealed: *const c_char) -> *mut c_char;
     fn smartvpn_jni_describe_tunnel() -> *mut c_char;
     fn smartvpn_jni_drop_tunnel();
+    fn smartvpn_jni_tunnel_status(fd: i32, forwarding: i32) -> i32;
     fn smartvpn_jni_free_cstr(ptr: *mut c_char);
     fn smartvpn_jni_on_load(vm: *mut std::ffi::c_void, reserved: *mut std::ffi::c_void) -> c_int;
     fn smartvpn_jni_java_start(
@@ -125,6 +126,12 @@ impl PlatformBridge for AndroidJniBridge {
         Ok(s)
     }
 
+    fn tunnel_status(&self, fd: i32, forwarding: bool) -> Result<(), String> {
+        match unsafe { smartvpn_jni_tunnel_status(fd, i32::from(forwarding)) } {
+            0 => Ok(()),
+            code => Err(format!("无法更新 Android VPN 连接状态（{code}）")),
+        }
+    }
     fn drop_tunnel(&self) {
         unsafe { smartvpn_jni_drop_tunnel() };
     }

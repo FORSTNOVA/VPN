@@ -52,18 +52,34 @@ abstract final class Tokens {
   static const recovery = akBlue400;
 
   // Neutral surfaces keep the status and route colours distinct.
-  static const background = Color(0xFF111417);
-  static const rail = Color(0xFF191D20);
-  static const surface = Color(0xFF21262B);
-  static const surfaceElevated = Color(0xFF2B3137);
-  static const hairline = Color(0xFF383F45);
+  static const background = Color(0xFF0F1318);
+  static const rail = Color(0xFF161B21);
+  static const surface = Color(0xFF1D242C);
+  static const surfaceElevated = Color(0xFF28323D);
+  static const hairline = Color(0xFF34404B);
   static const hairlineBright = Color(0xFF515B65);
   static const ink = Color(0xFFF4F6F7);
-  static const inkMuted = Color(0xFFAFBBC5);
-  static const inkFaint = Color(0xFF8996A2);
+  static const inkMuted = Color(0xFFB6C3CE);
+  static const inkFaint = Color(0xFF98A7B5);
 
   static const radiusPanel = 3.0;
-  static const mobileBreakpoint = 700.0;
+  static const mobileBreakpoint = 600.0;
+  static const expandedBreakpoint = 840.0;
+  static const compactRailWidth = 88.0;
+
+  static double navigationWidth(double width) => switch (width) {
+        < mobileBreakpoint => 0,
+        < expandedBreakpoint => compactRailWidth,
+        _ => railWidth,
+      };
+
+  static double contentWidth(BuildContext context) {
+    final width = MediaQuery.sizeOf(context).width;
+    return width - navigationWidth(width);
+  }
+
+  static bool compactContent(BuildContext context) =>
+      contentWidth(context) < 700;
   static const radiusControl = 2.0;
   static const radiusBadge = 2.0;
   static const barWidth = 3.5; // Standard tactical 3.5px accent bar
@@ -71,8 +87,8 @@ abstract final class Tokens {
   static const akCutMd = 6.0; // 45° chamfer cut medium
   static const akCutLg = 10.0; // 45° chamfer cut large
 
-  static const railWidth = 210.0;
-  static const contentMaxWidth = 920.0;
+  static const railWidth = 216.0;
+  static const contentMaxWidth = 1080.0;
 
   static const fontFamily = 'Microsoft YaHei UI';
   static const fontFamilyFallback = <String>[
@@ -103,6 +119,8 @@ abstract final class Tokens {
   );
 
   static const pageTitle = TextStyle(
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
       fontSize: 18,
       fontWeight: FontWeight.w800,
       color: ink,
@@ -111,7 +129,7 @@ abstract final class Tokens {
   static const section = TextStyle(
       fontFamily: fontFamily,
       fontFamilyFallback: fontFamilyFallback,
-      fontSize: 13.5,
+      fontSize: 15,
       fontWeight: FontWeight.w700,
       color: ink,
       height: 1.3,
@@ -129,7 +147,7 @@ abstract final class Tokens {
       color: inkMuted,
       height: 1.5);
   static const hint = TextStyle(
-      fontSize: 11.5, color: inkMuted, height: 1.45, letterSpacing: 0.2);
+      fontSize: 12, color: inkMuted, height: 1.45, letterSpacing: 0.2);
 
   // Technical PRTS Typography Tokens
   static const akDisplay = TextStyle(
@@ -166,7 +184,7 @@ abstract final class Tokens {
       fontWeight: FontWeight.w600,
       color: ink,
       letterSpacing: 0.4,
-      fontFamily: 'Consolas',
+      fontFamily: fontFamily,
       fontFamilyFallback: fontMonoFallback,
       fontFeatures: _tabular);
   static const numberStrong = TextStyle(
@@ -174,7 +192,7 @@ abstract final class Tokens {
       fontWeight: FontWeight.w700,
       color: ink,
       letterSpacing: 0.5,
-      fontFamily: 'Consolas',
+      fontFamily: fontFamily,
       fontFamilyFallback: fontMonoFallback,
       fontFeatures: _tabular);
 
@@ -182,7 +200,28 @@ abstract final class Tokens {
     final base = ThemeData.dark(useMaterial3: true);
     const shape = RoundedRectangleBorder();
 
+    final touch = base.platform == TargetPlatform.android;
     return base.copyWith(
+      visualDensity: touch ? VisualDensity.standard : base.visualDensity,
+      materialTapTargetSize: touch
+          ? MaterialTapTargetSize.padded
+          : MaterialTapTargetSize.shrinkWrap,
+      focusColor: cyan.withValues(alpha: .22),
+      hoverColor: cyan.withValues(alpha: .09),
+      appBarTheme: const AppBarThemeData(
+        backgroundColor: rail,
+        foregroundColor: ink,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: pageTitle,
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
+        shape: BeveledRectangleBorder(
+          borderRadius: BorderRadius.only(topRight: Radius.circular(14)),
+        ),
+      ),
       scaffoldBackgroundColor: background,
       colorScheme: const ColorScheme.dark(
         primary: yellow,
@@ -191,8 +230,19 @@ abstract final class Tokens {
         onSecondary: Color(0xFF111317),
         surface: surface,
         onSurface: ink,
-        error: bad,
-        onError: Colors.white,
+        primaryContainer: yellowTint,
+        onPrimaryContainer: yellow,
+        secondaryContainer: cyanTint,
+        onSecondaryContainer: cyanNeon,
+        surfaceContainer: surfaceElevated,
+        surfaceContainerLow: rail,
+        surfaceContainerHighest: surfaceElevated,
+        outline: inkFaint,
+        outlineVariant: hairline,
+        error: errorInk,
+        onError: background,
+        errorContainer: Color(0xFF48242C),
+        onErrorContainer: errorInk,
       ),
       textTheme: base.textTheme.apply(
         fontFamily: fontFamily,
@@ -260,10 +310,12 @@ abstract final class Tokens {
           foregroundColor: WidgetStateProperty.resolveWith((states) =>
               states.contains(WidgetState.disabled) ? inkFaint : ink),
           side: WidgetStateProperty.resolveWith((states) => BorderSide(
-              color: states.contains(WidgetState.hovered)
-                  ? yellow
-                  : hairlineBright,
-              width: 0.9)),
+              color: states.contains(WidgetState.focused)
+                  ? cyanNeon
+                  : states.contains(WidgetState.hovered)
+                      ? yellow
+                      : hairlineBright,
+              width: states.contains(WidgetState.focused) ? 2 : 1)),
           padding: const WidgetStatePropertyAll(
               EdgeInsets.symmetric(horizontal: 16, vertical: 12)),
           minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
@@ -278,7 +330,7 @@ abstract final class Tokens {
       textButtonTheme: TextButtonThemeData(
         style: ButtonStyle(
           foregroundColor: WidgetStateProperty.resolveWith((states) =>
-              states.contains(WidgetState.disabled) ? inkFaint : yellow),
+              states.contains(WidgetState.disabled) ? inkFaint : cyanNeon),
           textStyle: const WidgetStatePropertyAll(TextStyle(
               fontFamily: fontFamily,
               fontFamilyFallback: fontFamilyFallback,
@@ -310,6 +362,7 @@ abstract final class Tokens {
       ),
       inputDecorationTheme: InputDecorationTheme(
         isDense: true,
+        constraints: BoxConstraints(minHeight: touch ? 48 : 44),
         filled: true,
         fillColor: surface,
         contentPadding:

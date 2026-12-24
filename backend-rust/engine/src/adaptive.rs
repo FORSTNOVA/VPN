@@ -2,7 +2,8 @@
 //! A monitor owns no tunnel resources and never holds a control-plane lock over I/O.
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, TargetAddr, UdpPacketSocket,
+        BoxFuture, BoxedStream, ChainFault, ChainIssue, OutboundDialer, OutboundUdpDialer,
+        TargetAddr, UdpPacketSocket,
     },
     hop_trace::{explicit_router, resolve_path},
     router::Router,
@@ -17,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::Notify, time::timeout};
+use tokio_util::task::AbortOnDropHandle;
 pub type RuntimeHandle = Handle;
 #[path = "route_quality.rs"]
 mod quality;
@@ -32,6 +34,9 @@ pub fn changed() {
 }
 pub fn revision() -> u64 {
     *REVISION.borrow()
+}
+pub fn subscribe() -> tokio::sync::watch::Receiver<u64> {
+    REVISION.subscribe()
 }
 pub async fn wait_for_change(previous: u64) -> u64 {
     let mut rx = REVISION.subscribe();
@@ -113,7 +118,7 @@ pub struct Plan {
     pub policy: Policy,
     pub tuning: Tuning,
     pub health: Value,
-    pub catalog: Vec<Value>,
+    pub catalog: Arc<[Value]>,
     pub hops: Vec<String>,
     pub backups: BTreeMap<String, Vec<String>>,
     pub sessions: HashMap<String, String>,
@@ -458,10 +463,16 @@ struct Circuit {
     router: Arc<Router>,
     name: String,
 }
+
 impl Circuit {
     fn dialer(&self) -> Dialer {
         self.router.outbounds[&self.name].clone()
     }
+}
+
+struct Maintenance {
+    _task: AbortOnDropHandle<()>,
+    uplink: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -481,6 +492,7 @@ struct State {
     status: Value,
     switches: Vec<Value>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    maintenance: Option<Maintenance>,
     wake: Arc<Notify>,
     failed_target: Option<String>,
     network_epoch: u64,
@@ -497,7 +509,6 @@ impl Drop for Optimizer {
 }
 
 struct Live {
-    base: Dialer,
     optimizer: Arc<Optimizer>,
 }
 impl Live {
@@ -505,13 +516,14 @@ impl Live {
         let state = self.optimizer.0.lock().unwrap();
         state.permit()?;
         Ok(state
-            .active
-            .as_ref()
-            .map(Circuit::dialer)
-            .unwrap_or_else(|| self.base.clone()))
+            .dialer()
+            .expect("live outbound installed without base"))
     }
 }
 impl OutboundDialer for Live {
+    fn chain_fault(&self) -> Option<ChainFault> {
+        self.optimizer.0.lock().unwrap().chain_fault()
+    }
     fn udp(&self) -> Option<&dyn OutboundUdpDialer> {
         Some(self)
     }
@@ -531,6 +543,53 @@ impl OutboundUdpDialer for Live {
     }
 }
 impl State {
+    fn dialer(&self) -> Option<Dialer> {
+        self.active
+            .as_ref()
+            .map(Circuit::dialer)
+            .or_else(|| self.base.clone())
+    }
+    fn chain_fault(&self) -> Option<ChainFault> {
+        self.dialer()?.chain_fault()
+    }
+
+    /// Only the active path may renew a transport. Candidates, one-off probes
+    /// and replaced paths must never keep reconnecting in the background.
+    fn maintain_active(&mut self, rt: &Handle) {
+        if self.exit.blocked() {
+            self.maintenance = None;
+            return;
+        }
+        let uplink = Arc::new(Notify::new());
+        let Some(task) = self.dialer().and_then(|d| d.maintain_chain(uplink.clone())) else {
+            self.maintenance = None;
+            return;
+        };
+        let region = self.until.map(|expiry| {
+            let remaining = expiry
+                .saturating_mul(1000)
+                .saturating_sub(chrono::Utc::now().timestamp_millis());
+            Duration::from_millis(remaining.max(0) as u64)
+        });
+        let strict = self.exit.strict.then(|| self.exit.verified_for());
+        let valid_for = region.into_iter().chain(strict).min();
+        let worker = rt.spawn(async move {
+            if let Some(limit) = valid_for {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(limit) => {}
+                    _ = task => {}
+                }
+            } else {
+                task.await;
+            }
+        });
+        self.maintenance = Some(Maintenance {
+            _task: AbortOnDropHandle::new(worker),
+            uplink,
+        });
+    }
+
     fn permit(&self) -> io::Result<()> {
         if self
             .until
@@ -559,6 +618,14 @@ impl Ticket {
     }
 }
 impl Optimizer {
+    pub fn chain_issue(&self) -> Option<ChainIssue> {
+        self.0
+            .lock()
+            .unwrap()
+            .chain_fault()
+            .map(|fault| fault.issue)
+    }
+
     /// Freeze the outbound and the accounting path under the same lock.
     pub(crate) fn pin(&self, tag: &str) -> io::Result<Option<Ticket>> {
         if tag != "SmartVPN" {
@@ -571,11 +638,7 @@ impl Optimizer {
         } else {
             &s.path
         };
-        let dialer = s
-            .active
-            .as_ref()
-            .map(Circuit::dialer)
-            .or_else(|| s.base.clone());
+        let dialer = s.dialer();
         Ok(dialer.filter(|_| !path.is_empty()).map(|dialer| Ticket {
             dialer,
             generation: s.generation,
@@ -597,6 +660,24 @@ impl Optimizer {
             s.exit.strict = true;
             s.exit.enabled = true;
         }
+    }
+    /// A strict fixed exit must complete its existing two-source check before
+    /// the first forwarding probe is allowed to use the live dialer.
+    pub async fn wait_for_exit(&self) -> io::Result<()> {
+        let mut updates = REVISION.subscribe();
+        timeout(Duration::from_secs(12), async {
+            loop {
+                {
+                    let state = self.0.lock().unwrap();
+                    if !state.exit.pending() {
+                        return state.permit();
+                    }
+                }
+                updates.changed().await.map_err(io::Error::other)?;
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "等待固定出口双源核验超时"))?
     }
     pub fn energy(&self) -> Energy {
         self.0.lock().unwrap().policy.energy
@@ -633,6 +714,11 @@ impl Optimizer {
             };
         }
         state.exit.reset();
+        if state.exit.blocked() {
+            state.maintenance = None;
+        } else if let Some(keeper) = &state.maintenance {
+            keeper.uplink.notify_waiters();
+        }
         state.dials.clear();
         state.network_epoch = state.network_epoch.wrapping_add(1);
         state.wake.notify_one();
@@ -684,16 +770,18 @@ impl Optimizer {
     }
     pub fn report(&self) -> Value {
         let state = self.0.lock().unwrap();
-        json!({"exit":state.exit.report(),"network":state.network,"generation":state.generation,"active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches})
+        let fault = state.chain_fault();
+        json!({"exit":state.exit.report(),"network":state.network,"generation":state.generation,
+            "active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches,
+            "chainIssue":fault.map(|f| f.issue.message()),"chainRetrying":fault.is_some_and(|f| f.retrying)})
     }
 }
 
 impl Router {
     pub fn install_optimizer(&mut self) {
         if let Some(base) = self.outbounds.get("SmartVPN").cloned() {
-            self.adaptive.0.lock().unwrap().base = Some(base.clone());
+            self.adaptive.0.lock().unwrap().base = Some(base);
             let live: Dialer = Arc::new(Live {
-                base,
                 optimizer: self.adaptive.clone(),
             });
             self.outbounds.insert("SmartVPN".into(), live.clone());
@@ -780,6 +868,7 @@ impl Router {
                 .and_then(|v| v.get(next.path.last()?).copied());
             next.active = Some(initial.clone());
             next.running = true;
+            next.maintain_active(rt);
             next.worker = Some(rt.spawn(monitor(
                 Arc::downgrade(self),
                 generation,
@@ -790,17 +879,21 @@ impl Router {
                 target,
             )));
         } else {
-            // Manual mode sleeps until a real uplink event. It never chooses another exit.
+            // Manual route checks run on uplink changes. Transport maintenance
+            // below only renews a previously authenticated, opted-in session.
             next.until = plan
                 .verified
                 .as_ref()
                 .and_then(|v| v.get(plan.hops.last()?).copied());
-            next.worker = Some(rt.spawn(recover_manual(
-                Arc::downgrade(self),
-                generation,
-                plan,
-                next.wake.clone(),
-            )));
+            next.maintain_active(rt);
+            if next.maintenance.is_none() {
+                next.worker = Some(rt.spawn(recover_manual(
+                    Arc::downgrade(self),
+                    generation,
+                    plan,
+                    next.wake.clone(),
+                )));
+            }
         }
         *s = next;
         self.reset_dns();
@@ -850,8 +943,12 @@ async fn recover_manual(router: Weak<Router>, generation: u64, plan: Plan, wake:
             return;
         }
         s.active = Some(replacement);
+        s.maintain_active(&Handle::current());
         r.reset_dns();
         changed();
+        if s.maintenance.is_some() {
+            return;
+        }
     }
 }
 
@@ -1186,6 +1283,7 @@ async fn monitor(
                         return;
                     }
                     s.active = Some(current.clone());
+                    s.maintain_active(&Handle::current());
                     r.reset_dns();
                 }
             }
@@ -1223,6 +1321,9 @@ async fn monitor(
             }
             exit.record(result);
             s.exit = exit.clone();
+            if s.exit.strict {
+                s.maintain_active(&Handle::current());
+            }
             changed();
         }
         let fixed = exit.baseline;
@@ -1567,6 +1668,7 @@ async fn monitor(
                     .verified
                     .as_ref()
                     .and_then(|v| v.get(state.path.last()?).copied());
+                state.maintain_active(&Handle::current());
                 router.reset_dns();
             }
             let candidates = if preselect
@@ -1615,7 +1717,7 @@ mod tests {
             },
             health: json!({}),
             tuning: Default::default(),
-            catalog: vec![],
+            catalog: Arc::default(),
             hops: vec!["A".into()],
             backups: BTreeMap::new(),
             sessions: HashMap::new(),
@@ -1940,6 +2042,7 @@ mod tests {
         p.backups.insert("A".into(), vec!["B".into()]);
         p.backups.insert("C".into(), vec!["forbidden".into()]);
         let mut relays = Vec::new();
+        let mut catalog = Vec::new();
         for name in ["A", "B"] {
             let router = Arc::new(Router::new(
                 RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
@@ -1951,13 +2054,13 @@ mod tests {
                 .unwrap();
             let port = proxy.local_addr().unwrap().port();
             relays.push((router, tokio::spawn(proxy.serve())));
-            p.catalog
-                .push(json!({"name":name,"type":"socks5","server":"127.0.0.1","port":port}));
+            catalog.push(json!({"name":name,"type":"socks5","server":"127.0.0.1","port":port}));
         }
         // C is the only component that answers probe.test. No host DNS or WAN is needed.
         let exit = mock_socks("C", Default::default()).await;
         let exit_port = exit["port"].as_u64().unwrap() as u16;
-        p.catalog.push(exit);
+        catalog.push(exit);
+        p.catalog = catalog.into();
         let paths = p.paths();
         assert_eq!(paths.len(), 2);
         for (index, path) in paths.iter().enumerate() {
@@ -1982,6 +2085,35 @@ mod tests {
         assert!(opt.pin("separate-policy").unwrap().is_none());
         opt.wake();
         assert!(opt.pin("SmartVPN").is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwarding_check_waits_for_strict_exit_and_rejects_failed_verification() {
+        let opt = Optimizer::default();
+        opt.wait_for_exit().await.unwrap();
+        opt.guard_startup();
+        let check = opt.wait_for_exit();
+        tokio::pin!(check);
+        assert!(futures_util::poll!(&mut check).is_pending());
+        opt.0.lock().unwrap().exit.record(Err("mismatch"));
+        changed();
+        assert_eq!(
+            check.await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        opt.0
+            .lock()
+            .unwrap()
+            .exit
+            .record(Ok("192.0.2.1".parse().unwrap()));
+        opt.wait_for_exit().await.unwrap();
+
+        let stalled = Optimizer::default();
+        stalled.guard_startup();
+        assert_eq!(
+            stalled.wait_for_exit().await.unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
     #[test]
     fn economy_respects_stability_and_near_ties() {
@@ -2016,7 +2148,8 @@ mod tests {
         p.catalog = vec![
             mock_socks("A", failed.clone()).await,
             mock_socks("B", Default::default()).await,
-        ];
+        ]
+        .into();
         let mut r = Router::new(
             crate::rule::RuleSet::from_lines(&["MATCH,SmartVPN"]).unwrap(),
             HashMap::from([("SmartVPN".to_owned(), p.build(&p.hops).unwrap())]),

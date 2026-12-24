@@ -127,14 +127,22 @@ impl ExitGuard {
             .saturating_sub(self.checked.map_or(0, |at| at.elapsed().as_secs()))
             .max(1)
     }
+    pub fn verified_for(&self) -> Duration {
+        match (self.state, self.checked) {
+            (Some("verified"), Some(at)) => {
+                Duration::from_secs(self.interval + 30).saturating_sub(at.elapsed())
+            }
+            _ => Duration::ZERO,
+        }
+    }
     pub fn verified(&self) -> bool {
-        self.state == Some("verified")
-            && self
-                .checked
-                .is_some_and(|at| at.elapsed().as_secs() < self.interval + 30)
+        !self.verified_for().is_zero()
     }
     pub fn blocked(&self) -> bool {
         self.strict && !self.verified()
+    }
+    pub fn pending(&self) -> bool {
+        self.strict && self.checked.is_none()
     }
     pub fn drift(&self) -> bool {
         self.state == Some("drift")

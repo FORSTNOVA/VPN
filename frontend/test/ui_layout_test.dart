@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smartvpn_windows/main.dart';
+import 'package:smartvpn_windows/tokens.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -60,6 +61,8 @@ void main() {
     const Size(1280, 800),
     const Size(390, 844),
     const Size(411, 890),
+    const Size(599, 780),
+    const Size(600, 780),
     const Size(800, 900),
     const Size(1440, 900)
   ]) {
@@ -72,7 +75,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       for (final label in ['线路', '订阅', '流量', '保护策略', '工具']) {
-        if (size.width < 700) {
+        if (size.width < Tokens.mobileBreakpoint) {
           if (label == '保护策略' || label == '工具') {
             await tester.tap(find.text('更多'));
             await tester.pumpAndSettle();

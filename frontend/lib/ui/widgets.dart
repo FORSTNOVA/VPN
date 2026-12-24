@@ -23,7 +23,7 @@ class _PageBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
+    final narrow = Tokens.compactContent(context);
     return SingleChildScrollView(
       padding: insets(narrow),
       child: constrained(Column(
@@ -256,83 +256,36 @@ class _AkHoverRowState extends State<_AkHoverRow> {
   }
 }
 
-/// Tactical interactive icon button with min 48px touch target.
-class _AkHoverIconButton extends StatefulWidget {
+/// Material handles activation, focus, semantics and pointer input together.
+class _AkHoverIconButton extends StatelessWidget {
   const _AkHoverIconButton({
     required this.icon,
     required this.onPressed,
-    this.tooltip,
-    this.color,
-    this.size = 18.0,
-    this.padding = const EdgeInsets.all(10),
-  }) : previewCode = null;
-
+    required this.tooltip,
+    required this.color,
+    required this.size,
+    required this.padding,
+  });
   final Widget icon;
   final VoidCallback? onPressed;
-  final String? tooltip;
-  final String? previewCode;
-  final Color? color;
+  final String tooltip;
+  final Color color;
   final double size;
   final EdgeInsets padding;
 
   @override
-  State<_AkHoverIconButton> createState() => _AkHoverIconButtonState();
-}
-
-class _AkHoverIconButtonState extends State<_AkHoverIconButton> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled = widget.onPressed != null;
-    final accent = widget.color ?? Tokens.yellow;
-
-    Widget button = MouseRegion(
-      onEnter: enabled ? (_) => setState(() => _hovered = true) : null,
-      onExit: enabled ? (_) => setState(() => _hovered = false) : null,
-      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onPressed,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
-          child: Center(
-            child: AnimatedContainer(
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 160),
-              padding: widget.padding,
-              decoration: BoxDecoration(
-                color: _hovered && enabled
-                    ? accent.withValues(alpha: 0.12)
-                    : Colors.transparent,
-                border: Border.all(
-                  color: _hovered && enabled
-                      ? accent.withValues(alpha: 0.7)
-                      : Colors.transparent,
-                  width: 1.0,
-                ),
-              ),
-              child: widget.icon,
-            ),
-          ),
-        ),
-      ),
-    );
-
-    if (widget.tooltip != null) {
-      return Tooltip(
-        message: widget.previewCode != null
-            ? '// ${widget.previewCode!} · ${widget.tooltip!}'
-            : widget.tooltip!,
-        child: button,
+  Widget build(BuildContext context) => IconButton(
+        tooltip: tooltip,
+        color: color,
+        iconSize: size,
+        padding: padding,
+        visualDensity: VisualDensity.standard,
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        onPressed: onPressed,
+        icon: icon,
       );
-    }
-    return button;
-  }
 }
 
-/// Button hover wrapper with tactical outline glow.
 class _Badge extends StatelessWidget {
   const _Badge({
     required this.label,
@@ -364,17 +317,18 @@ class _Badge extends StatelessWidget {
               ),
               const SizedBox(width: 5),
             ],
-            Text(
+            Flexible(
+                child: Text(
               label,
               style: TextStyle(
-                fontFamily: 'JetBrains Mono',
+                fontFamily: Tokens.fontFamily,
                 fontFamilyFallback: Tokens.fontMonoFallback,
                 fontSize: 11,
                 fontWeight: FontWeight.w700,
                 color: color,
                 letterSpacing: 0.3,
               ),
-            ),
+            )),
           ],
         ),
       );
@@ -429,8 +383,8 @@ class _Notice extends StatelessWidget {
         ),
     };
     final isAlert = kind == _NoticeKind.warn || kind == _NoticeKind.bad;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(Tokens.radiusControl),
+    return Semantics(
+      liveRegion: isAlert,
       child: Container(
         decoration: BoxDecoration(
           color: tint,
@@ -499,7 +453,6 @@ class _EmptyState extends StatelessWidget {
     this.onAction,
     this.secondaryActionLabel,
     this.onSecondaryAction,
-    this.illustration,
   });
 
   final String text;
@@ -507,7 +460,6 @@ class _EmptyState extends StatelessWidget {
   final VoidCallback? onAction;
   final String? secondaryActionLabel;
   final VoidCallback? onSecondaryAction;
-  final Widget? illustration;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -516,11 +468,8 @@ class _EmptyState extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (illustration != null)
-                illustration!
-              else
-                const Icon(Icons.inbox_outlined,
-                    size: 28, color: Tokens.inkFaint),
+              const Icon(Icons.inbox_outlined,
+                  size: 28, color: Tokens.inkFaint),
               const SizedBox(height: 12),
               Text(
                 text,
@@ -586,7 +535,13 @@ class _Stats extends StatelessWidget {
           style: columnWidth == null ? Tokens.number : Tokens.numberStrong),
     ]);
     final action = actions[label];
-    return action == null ? content : InkWell(onTap: action, child: content);
+    return action == null
+        ? content
+        : InkWell(
+            onTap: action,
+            child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: content));
   }
 }
 
@@ -606,36 +561,52 @@ class _KeyValueRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: narrow ? 100 : 130,
-            child: Text(label, style: Tokens.hint),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: Tokens.number.copyWith(
-                fontWeight: FontWeight.w500,
-                color: valueColor ?? Tokens.ink,
-              ),
-            ),
-          ),
-          if (trailing != null) trailing!,
-        ],
+    final caption = Text(label, style: Tokens.hint);
+    final reading = Text(
+      value,
+      style: Tokens.number.copyWith(
+        fontWeight: FontWeight.w500,
+        color: valueColor ?? Tokens.ink,
       ),
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: LayoutBuilder(builder: (context, space) {
+        final fontSize = MediaQuery.textScalerOf(context).scale(13);
+        if (space.maxWidth < 32 * fontSize) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 4,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [caption, if (trailing != null) trailing!],
+              ),
+              reading,
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 12,
+          children: [
+            SizedBox(width: 9 * fontSize, child: caption),
+            Expanded(child: reading),
+            if (trailing != null)
+              ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: space.maxWidth * .34),
+                  child: trailing!),
+          ],
+        );
+      }),
     );
   }
 }
 
 double dialogWidth(BuildContext context, double designed) =>
-    MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint
-        ? double.maxFinite
-        : designed;
+    Tokens.compactContent(context) ? double.maxFinite : designed;
 
 /// Tactical Mode Selection Chip.
 class _ModeChip extends StatelessWidget {
@@ -647,30 +618,18 @@ class _ModeChip extends StatelessWidget {
 
   final String label;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) => InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-          decoration: BoxDecoration(
-            color: selected ? Tokens.yellowTint : Tokens.surface,
-            border: Border.all(
-              color: selected ? Tokens.yellow : Tokens.hairline,
-              width: 1.0,
-            ),
-            borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: selected ? Tokens.yellow : Tokens.inkMuted,
-            ),
-          ),
+  Widget build(BuildContext context) => Semantics(
+        selected: selected,
+        child: OutlinedButton(
+          style: OutlinedButton.styleFrom(
+              foregroundColor: selected ? Tokens.yellow : Tokens.inkMuted,
+              backgroundColor: selected ? Tokens.yellowTint : Tokens.surface,
+              padding: const EdgeInsets.symmetric(horizontal: 12)),
+          onPressed: onTap,
+          child: Text(label),
         ),
       );
 }

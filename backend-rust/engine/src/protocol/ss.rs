@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 #[cfg(unix)]
 use crate::dialer::protect_socket_fd;
 use crate::dialer::{
-    BoxFuture, BoxedStream, DirectDialer, OutboundDialer, OutboundUdpDialer, TargetAddr,
+    BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, ProxyConnector, TargetAddr,
     UdpPacketSocket,
 };
 
@@ -157,7 +157,12 @@ impl OutboundDialer for ShadowsocksDialer {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
         Box::pin(async move {
-            let mut raw = self.underlay.as_deref().unwrap_or(&DirectDialer).dial_tcp(&self.server).await?;
+            let mut raw = self
+                .underlay
+                .as_deref()
+                .unwrap_or(&ProxyConnector)
+                .dial_tcp(&self.server)
+                .await?;
 
             let key_len = self.cipher.key_len();
             let mut salt = vec![0u8; key_len];
@@ -620,7 +625,7 @@ impl OutboundUdpDialer for ShadowsocksDialer {
                 let server_ip = match &self.server {
                     TargetAddr::Ip(addr) => *addr,
                     TargetAddr::Domain(host, port) => {
-                        crate::dialer::resolve_endpoint((host.as_str(), *port))
+                        crate::dialer::resolve_proxy_endpoint((host.as_str(), *port))
                             .await?
                             .next()
                             .ok_or_else(|| {
@@ -788,7 +793,8 @@ mod udp_path_tests {
             server: target.clone(), cipher: ShadowsocksCipher::Aes128Gcm, password: "test".into(),
         };
         // DirectDialer supplies TCP only, just like a chained SOCKS5 hop.
-        let chained = ShadowsocksDialer::with_underlay(cfg.clone(), Arc::new(DirectDialer));
+        let chained =
+            ShadowsocksDialer::with_underlay(cfg.clone(), Arc::new(crate::dialer::DirectDialer));
         assert!(chained.udp().is_none());
         assert!(matches!(chained.dial_udp().await, Err(e) if e.kind() == io::ErrorKind::Unsupported));
 

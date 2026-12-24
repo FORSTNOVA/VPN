@@ -20,7 +20,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, LicenseEntryWithLineBreaks, LicenseRegistry;
+    show defaultTargetPlatform, LicenseEntryWithLineBreaks, LicenseRegistry, listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -45,6 +45,8 @@ part 'ui/subscription_page.dart';
 part 'ui/traffic_page.dart';
 part 'ui/widgets.dart';
 part 'ui/terminal_shell.dart';
+part 'ui/terminal_navigation.dart';
+part 'ui/chain_profiles.dart';
 
 void main(List<String> args) {
   // Loaded on demand when the user opens the license page.
@@ -152,6 +154,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _mihomo = TextEditingController();
   final _wintun = TextEditingController();
   final _nodeSearch = TextEditingController();
+  final _shellFocus =
+      FocusNode(debugLabel: 'Application navigation', skipTraversal: true);
+  final _nodeFocus = FocusNode(debugLabel: 'Route search');
+  final _tunSectionKey = GlobalKey();
   // Preserve focus if the keyboard changes which header layout fits.
   final _nodeSearchKey = GlobalKey();
   late final _cfPanels = PanelWorkspace(
@@ -184,10 +190,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _localFailure;
   int? _serviceExit;
   bool get _recovering => _connected && _tunnelHealth['recovering'] == true;
+  String? get _chainIssue => _connected && _tunnelHealth['failed'] != true
+      ? _routing['chainIssue'] as String?
+      : null;
   String? get _connectionIssue {
     if (_localFailure != null) return _localFailure;
     if (_recovering) return '隧道中断，正在恢复。断开可取消重试。';
     if (_tunnelHealth['failed'] == true) return '隧道已停止，请重新连接。可在工具中查看连接诊断记录。';
+    if (_chainIssue case final message?) {
+      return _routing['chainRetrying'] == true
+          ? '$message。VPN 仍开启，正在按原代理链重连。'
+          : '$message。VPN 仍开启，新请求会重新建立会话。';
+    }
     return null;
   }
 
@@ -201,6 +215,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _connected = false;
       _proxyEnabled = false;
       _tunActive = false;
+      _tunChecks = const [];
+      _tunChecksActive = false;
     });
     _syncTrafficPoll();
     _syncPathPoll();
@@ -213,9 +229,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _tunnelHealth = state['tunnelHealth'] as Map<String, dynamic>? ?? const {};
     _tuning=state['tuning'] as Map<String,dynamic>? ?? const {};
     _adaptive = state['adaptive'] as Map<String, dynamic>? ?? const {};
-    _routing = state['routing'] as Map<String, dynamic>? ?? const {};
-    _livePath = List<String>.from(_routing['active'] as List? ?? const [],
+    final routing = state['routing'] as Map<String, dynamic>? ?? const {};
+    final path = List<String>.from(routing['active'] as List? ?? const [],
         growable: false);
+    if (_connected != _tunChecksActive ||
+        routing['generation'] != _routing['generation'] ||
+        routing['chainIssue'] != _routing['chainIssue'] ||
+        !listEquals(path, _livePath)) {
+      _tunChecks = const [];
+      _tunChecksActive = false;
+    }
+    _routing = routing;
+    _livePath = path;
     _dnsStats = state['dnsStats'] as Map<String, dynamic>? ?? const {};
   }
 
@@ -297,10 +322,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   _AppPage _page = _AppPage.connect;
   int _logsRefreshTick = 0;
   NodeGrouping _nodeGrouping = NodeGrouping.source;
- final _expandedSources=<String>{};
+  final _sourceDisclosure = <String, bool>{};
   String _nodeQuery = '';
-  late final _speeds = SpeedBook((hops, backups) => _request('POST',
-      '/api/nodes/chain/speed', body: {'hops': hops, 'megaBytes': 10, 'backups': backups}));
+  late final _speeds = SpeedBook((hops, backups) => _request(
+      'POST', '/api/nodes/chain/speed',
+      body: {'hops': hops, 'megaBytes': 10, 'backups': backups}));
   String? _connectedSpeedPath;
   late final _probes = ProbeBook((hops) =>
       _request('POST', '/api/nodes/chain/probe', body: {'hops': hops}), sendPolicy: (hops, backups) => _request('POST', '/api/nodes/chain/probe', body: {'hops':hops,'backups':backups}));
@@ -319,6 +345,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   bool _measuringNodes = false;
   List<TunCheck> _tunChecks = const [];
   bool _tunChecksActive = false;
+  bool _checkingRoute = false;
+  String? _routeCheckError;
   SpeedTestResult? _speed;
   bool _speedRunning = false;
   int _speedMegaBytes = 30;
@@ -357,6 +385,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _desktopPetUploadRate = 0;
   int _desktopPetDownloadRate = 0;
   List<SavedSubscription> _savedSubscriptions = const [];
+  bool _subscriptionsLoaded = false;
   String? _quotaRefreshingId;
   int _autoMergeHours = 0;
   bool _subscriptionsFromCache = false;
@@ -714,6 +743,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _subscription.dispose();
     _mihomo.dispose();
     _wintun.dispose();
+    _shellFocus.dispose();
+    _nodeFocus.dispose();
     _nodeSearch.dispose();
     _regionLock.dispose();
     super.dispose();
@@ -1098,6 +1129,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _goTo(_AppPage page) {
+    if (page == _page) return;
+    _shellFocus.requestFocus();
     _refresh(() {
       if (_page == _AppPage.traffic && page != _AppPage.traffic) {
         ++_historyRequestSeq;
@@ -1446,177 +1479,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (added == null || !mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text('已添加 ${parsedNodeLabel(added)}')));
-  }
-
-  Future<void> _editChain() async {
-    await Navigator.of(context).push<void>(MaterialPageRoute(
-        builder: (routeContext) => StatefulBuilder(builder: (context, refresh) {
-              Future<void> edit(String? original) async {
-                final saved =
-                    await Navigator.of(context).push<bool>(MaterialPageRoute(
-                        builder: (_) => ChainEditor(
-                              checkPlatforms: _checkPlatforms,
-                              nodeLabels: _displayLabels,
-                              traceStage: (body) => _request('POST', '/api/nodes/chain/stage', body: body),
-                              available:
-                                  _nodes.map((n) => n.name).toSet().toList(),
-                              nodeGroups: {
-                                for (final n in _nodes) n.name: nodeSourceKind(n),
-                              },
-                              nodeTransports: {
-                                for (final n in _nodes)
-                                  n.name: nodeTransportProtocol(n),
-                              },
-                              initialHops: _chains[original] ?? [],
-                              tunnelActive: Platform.isWindows && _kernelRunning &&
-                                  _connectionMode != 'system-proxy',
-                              sessionTypes: _chainSessions != null ? {for (final n in _nodes) n.name: n.type.toLowerCase()} : const {},
-                              wsEarlyDataNodes: {
-                                if (_wsEarlyDataSupported)
-                                  for (final n in _nodes)
-                                    if (n.type.toLowerCase() == 'vless' && n.network.toLowerCase() == 'ws' && n.tls)
-                                      n.name,
-                              },
-                              initialSessions: _chainSessions?[original] ?? const {},
-                              initialBackups: _chainBackups == null ? null : _chainBackups![original] ?? {},
-                              initialName: original ?? '',
-                              book: _probes,
-                              speeds: _speeds,
-                              save: (name, hops, backups, sessions) async {
-                                await _request(
-                                    'PUT', '/api/nodes/chain/profile', body: {
-                                  'original': original ?? '',
-                                  'name': name,
-                                  if (_chainBackups != null) 'backups': backups,
-                                  if (_chainSessions != null) 'sessions': sessions,
-                                  'hops': hops
-                                });
-                              },
-                            )));
-                if (saved == true && mounted) {
-                  await _loadState();
-                  if (context.mounted) refresh(() {});
-                }
-              }
-
-              Future<void> select(String? name) async {
-                try {
-                  await _request('PUT', '/api/nodes/chain', body: {
-                    'name': name ?? '',
-                    'enabled': name != null,
-                    'hops': _chains[name] ?? []
-                  });
-                  await _loadState();
-                  if (context.mounted) refresh(() {});
-                } catch (e) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text(e.toString())));
-                  }
-                }
-              }
-
-              Future<void> deleteProfile(String name) async {
-                final confirmed = await showDialog<bool>(
-                  context: context,
-                  builder: (ctx) => AlertDialog(
-                    title: Text('删除代理链「$name」？'),
-                    content: const Text('删除后将从本地配置移除。'),
-                    actions: [
-                      TextButton(
-                          onPressed: () => Navigator.of(ctx).pop(false),
-                          child: const Text('取消')),
-                      TextButton(
-                          onPressed: () => Navigator.of(ctx).pop(true),
-                          child: const Text('删除')),
-                    ],
-                  ),
-                );
-                if (confirmed != true) return;
-                try {
-                  await _request('DELETE',
-                      '/api/nodes/chain/profile?name=${Uri.encodeQueryComponent(name)}');
-                  await _loadState();
-                  if (context.mounted) refresh(() {});
-                } catch (e) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context)
-                        .showSnackBar(SnackBar(content: Text(e.toString())));
-                  }
-                }
-              }
-
-              return Scaffold(
-                  appBar: AppBar(title: const Text('代理链')),
-                  body: ListView(padding: const EdgeInsets.all(16), children: [
-                    Wrap(spacing: 12, children: [
-                      FilledButton.icon(
-                          onPressed: () => edit(null),
-                          icon: const Icon(Icons.add),
-                          label: const Text('新建代理链')),
-                      if (_chainEnabled)
-                        TextButton(
-                            onPressed:
-                                _kernelRunning && !Platform.isWindows ? null : () => select(null),
-                            child: const Text('停用代理链')),
-                    ]),
-                    if (_kernelRunning)
-                      Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          child: Text(Platform.isWindows ? '切换主代理链或单节点将即时热切生效，现有连接不中断；修改被应用分组使用的链路会自动重连。' : '断开连接后可切换代理链')),
-                    for (final entry in _chains.entries)
-                      Card(
-                          child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(entry.key,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .titleMedium),
-                                    Text(entry.value.map((primary) {
-                                      final backups = _chainBackups?[entry.key]?[primary];
-                                      return backups == null || backups.isEmpty
-                                          ? primary
-                                          : '自动选优（${[primary, ...backups].join('、')}）';
-                                    }).join(' → ')),
-                                    Wrap(children: [
-                                      PathProbeButton(
-                                        book: _probes.forBackups(_chainBackups?[entry.key] ?? {}),
-                                        hops: entry.value,
-                                        title: '测整链'),
-                                      PathSpeedButton(
-                                        book: _speeds,
-                                        hops: entry.value,
-                                        backups: _chainBackups?[entry.key] ?? {},
-                                      ),
-                                    ]),
-                                    Wrap(children: [
-                                      TextButton(
-                                          onPressed: () => edit(entry.key),
-                                          child: const Text('查看 / 编辑')),
-                                      TextButton(
-                                          onPressed: (_kernelRunning && !Platform.isWindows) ||
-                                                  (_chainEnabled &&
-                                                      _chainName == entry.key)
-                                              ? null
-                                              : () => select(entry.key),
-                                          child: Text(_chainEnabled &&
-                                                  _chainName == entry.key
-                                              ? '已选用'
-                                              : '选用')),
-                                      TextButton(
-                                          onPressed: (_kernelRunning &&
-                                                  _chainEnabled &&
-                                                  _chainName == entry.key)
-                                              ? null
-                                              : () => deleteProfile(entry.key),
-                                          child: const Text('删除')),
-                                    ]),
-                                  ]))),
-                  ]));
-            })));
   }
 
   Future<void> _deleteManualNode(String name) async {
@@ -1972,11 +1834,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   /// The saved subscriptions, which one is in use, and whether the profile in
   /// place came from a cached copy rather than a fresh download.
   Future<void> _loadSubscriptions() async {
-    if (_port == null) return;
     try {
       await _refreshSubscriptionList();
-    } catch (_) {
-      // The connection page already reports a service that has gone away.
+    } on Exception catch (error) {
+      if (!mounted) rethrow;
+      setState(() {
+        _subscriptionsLoaded = false;
+        _error = '读取订阅列表失败，$error';
+      });
     }
   }
 
@@ -1984,11 +1849,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final value = await _request('GET', '/api/subscriptions');
     if (!mounted) return;
     setState(() {
-      _savedSubscriptions =
-          (value['subscriptions'] as List<dynamic>)
-              .cast<Map<String, dynamic>>()
-              .map(SavedSubscription.fromJson)
-              .toList(growable: false);
+      _savedSubscriptions = (value['subscriptions'] as List<dynamic>)
+          .cast<Map<String, dynamic>>()
+          .map(SavedSubscription.fromJson)
+          .toList(growable: false);
+      _subscriptionsLoaded = true;
       _subscriptionsFromCache = value['fromCache'] as bool? ?? false;
       _kernelRunning = value['running'] as bool? ?? false;
       _autoMergeHours = (value['autoMergeHours'] as num?)?.toInt() ?? 0;
@@ -2581,27 +2446,46 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  (bool, String, Object?, String) get _checkedRoute =>
+      (_connected, _connectionMode, _routing['generation'], _activeNode);
+
+  // A path check is read-only. Keep Disconnect available while it is in flight.
   Future<void> _runTunChecks() async {
+    final route = _checkedRoute;
     setState(() {
-      _busy = true;
-      _error = null;
+      _checkingRoute = true;
+      _routeCheckError = null;
+      _tunChecks = const [];
+      _tunChecksActive = false;
     });
     try {
       final value = await _request('POST', '/api/tun/check');
       if (!mounted) return;
-      setState(() {
-        _tunChecks = (value['checks'] as List<dynamic>? ?? const [])
-            .whereType<Map<String, dynamic>>()
-            .map(TunCheck.fromJson)
-            .toList(growable: false);
-        _tunChecksActive = value['active'] as bool? ?? false;
-      });
-    } catch (e) {
-      if (mounted) {
-        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      if (_checkedRoute != route || _connectionChange != null) {
+        setState(() => _routeCheckError = '检查期间连接或线路已变化，请重新检查。');
+        return;
       }
+      final results = value['checks'];
+      final active = value['active'];
+      if (results is! List ||
+          results.isEmpty ||
+          active is! bool ||
+          results.any((item) => item is! Map<String, dynamic>)) {
+        throw const FormatException('路径检查响应缺少有效的检查项或隧道状态');
+      }
+      final checks = results
+          .cast<Map<String, dynamic>>()
+          .map(TunCheck.fromJson)
+          .toList(growable: false);
+      setState(() {
+        _tunChecks = checks;
+        _tunChecksActive = active;
+      });
+    } on Exception catch (error) {
+      if (!mounted) rethrow;
+      setState(() => _routeCheckError = '路径检查失败，$error');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _checkingRoute = false);
     }
   }
 
@@ -3007,452 +2891,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // -------------------------------------------------------------------------
 
   @override
-  Widget build(BuildContext context) {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
-    return Scaffold(
-      appBar: narrow
-          ? AppBar(
-              backgroundColor: Tokens.rail,
-              foregroundColor: Tokens.ink,
-              elevation: 0,
-              centerTitle: false,
-              toolbarHeight: 49,
-              scrolledUnderElevation: 0,
-              title: const _TerminalBrand(compact: true),
-              bottom: const PreferredSize(
-                preferredSize: Size.fromHeight(1),
-                child: Divider(),
-              ),
-              actions: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: _statusBadge(),
-                ),
-              ],
-            )
-          : null,
-      bottomNavigationBar: narrow ? _buildMobileBottomBar() : null,
-      body: SafeArea(
-        child: narrow
-            ? _detail()
-            : Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _rail(),
-                  Expanded(child: _detail()),
-                ],
-              ),
-      ),
-    );
-  }
-
-  Widget _buildMobileBottomBar() {
-    final activeIndex = switch (_page) {
-      _AppPage.connect => 0,
-      _AppPage.nodes => 1,
-      _AppPage.subscription => 2,
-      _AppPage.traffic => 3,
-      _AppPage.region || _AppPage.checks || _AppPage.logs => 4,
-    };
-
-    return Container(
-      decoration: const BoxDecoration(
-        color: Tokens.rail,
-        border: Border(top: BorderSide(color: Tokens.hairline, width: 1)),
-      ),
-      child: NavigationBar(
-        selectedIndex: activeIndex,
-        height: 62,
-        backgroundColor: Colors.transparent,
-        animationDuration: MediaQuery.disableAnimationsOf(context)
-            ? Duration.zero
-            : const Duration(milliseconds: 160),
-        elevation: 0,
-        surfaceTintColor: Colors.transparent,
-        indicatorColor: Tokens.yellow,
-        indicatorShape: const BeveledRectangleBorder(
-          borderRadius: BorderRadius.only(topRight: Radius.circular(7)),
-        ),
-        onDestinationSelected: (index) {
-          switch (index) {
-            case 0:
-              _goTo(_AppPage.connect);
-              break;
-            case 1:
-              _goTo(_AppPage.nodes);
-              break;
-            case 2:
-              _goTo(_AppPage.subscription);
-              break;
-            case 3:
-              _goTo(_AppPage.traffic);
-              break;
-            case 4:
-              _showMobileMoreSheet();
-              break;
-          }
-        },
-        destinations: [
-          for (final page in const [
-            _AppPage.connect,
-            _AppPage.nodes,
-            _AppPage.subscription,
-            _AppPage.traffic,
-          ])
-            NavigationDestination(icon: Icon(page.icon), label: page.label),
-          const NavigationDestination(
-            icon: Icon(TerminalIcons.more),
-            label: '更多',
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showMobileMoreSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Tokens.surfaceElevated,
-      shape: const BeveledRectangleBorder(
-        borderRadius: BorderRadius.only(topRight: Radius.circular(12)),
-      ),
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 16),
-                  decoration: BoxDecoration(
-                    color: Tokens.hairlineBright,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              ),
-              const _SectionHeader(
-                title: '更多功能与扩展',
-                subtitle: 'EXTENSIONS',
-                icon: TerminalIcons.terminal,
-              ),
-              const SizedBox(height: 14),
-              LayoutBuilder(builder: (context, constraints) {
-                const gap = 8.0;
-                final width = (constraints.maxWidth - gap) / 2;
-                return Wrap(spacing: gap, runSpacing: gap, children: [
-                  for (final (page, title, subtitle) in [
-                    (_AppPage.region, '保护策略', ValueListenableBuilder<String>(
-                      valueListenable: _regionLock,
-                      builder: (context, region, child) => Text(
-                        region.isEmpty ? '未锁定' : '已锁定 $region', style: Tokens.hint),
-                    )),
-                    (_AppPage.checks, '工具', const Text('诊断 · 定时通路检测', style: Tokens.hint)),
-                    (_AppPage.logs, '日志中心', const Text('连接与内核日志', style: Tokens.hint)),
-                  ])
-                    SizedBox(
-                      width: width,
-                      child: OutlinedButton(
-                        style: OutlinedButton.styleFrom(
-                          alignment: Alignment.centerLeft,
-                          padding: const EdgeInsets.all(12),
-                        ),
-                        onPressed: () {
-                          Navigator.pop(context);
-                          _goTo(page);
-                        },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(children: [
-                              Icon(page.icon, size: 18,
-                                  color: page == _AppPage.checks ? Tokens.cyan : Tokens.yellow),
-                              const SizedBox(width: 8),
-                              Expanded(child: Text(title)),
-                            ]),
-                            const SizedBox(height: 4),
-                            subtitle,
-                          ],
-                        ),
-                      ),
-                    ),
-                ]);
-              }),
-              if (_windowsOverview) ...[
-                const Divider(height: 18),
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                  secondary: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Tokens.surface,
-                      borderRadius: BorderRadius.circular(Tokens.radiusBadge),
-                      border: Border.all(color: Tokens.hairline),
-                    ),
-                    child: Icon(
-                      _desktopPetEnabled
-                          ? Icons.pets_rounded
-                          : Icons.pets_outlined,
-                      size: 18,
-                      color:
-                          _desktopPetEnabled ? Tokens.yellow : Tokens.inkMuted,
-                    ),
-                  ),
-                  title: const Text('阿米娅桌面助手',
-                      style:
-                          TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                  subtitle: Text(_desktopPetEnabled ? '已在桌面常驻' : '已关闭桌面显示',
-                      style: Tokens.hint),
-                  value: _desktopPetEnabled,
-                  onChanged: (val) {
-                    _configureDesktopPet(enabled: val);
-                    Navigator.pop(context);
-                  },
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(left: 4),
-                  child: TextButton.icon(
-                    onPressed: () {
-                      Navigator.pop(context);
-                      _showDesktopPetSettings();
-                    },
-                    icon: const Icon(Icons.tune_rounded, size: 16),
-                    label: const Text('桌宠缩放与行为设置'),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _rail() => LayoutBuilder(
-        builder: (context, constraints) => Container(
-          width: Tokens.railWidth,
-          decoration: const BoxDecoration(
-            color: Tokens.rail,
-            border: Border(right: BorderSide(color: Tokens.hairline)),
-          ),
-          child: SingleChildScrollView(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(minHeight: constraints.maxHeight),
-              child: IntrinsicHeight(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const _TerminalBrand(),
-                          const SizedBox(height: 15),
-                          Row(children: [
-                            _StatusDot(color: _connectionStatus.$2),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                _connectionStatus.$1,
-                                style: Tokens.small.copyWith(
-                                  color: _connectionStatus.$2,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(
-                                width: 45,
-                                child: _AkStripes(
-                                    height: 9, color: Tokens.hairlineBright)),
-                          ]),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    const SizedBox(height: 8),
-                    for (final page in _AppPage.values) _navItem(page),
-                    const Spacer(),
-                    if (_windowsOverview)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        child: Row(children: [
-                          Expanded(
-                            child: InkWell(
-                              onTap: () => _configureDesktopPet(
-                                  enabled: !_desktopPetEnabled),
-                              borderRadius:
-                                  BorderRadius.circular(Tokens.radiusBadge),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 7),
-                                decoration: BoxDecoration(
-                                  color: _desktopPetEnabled
-                                      ? Tokens.yellow.withValues(alpha: 0.08)
-                                      : Colors.transparent,
-                                  border: Border.all(
-                                    color: _desktopPetEnabled
-                                        ? Tokens.yellow.withValues(alpha: 0.4)
-                                        : Tokens.hairline,
-                                    width: 0.8,
-                                  ),
-                                  borderRadius:
-                                      BorderRadius.circular(Tokens.radiusBadge),
-                                ),
-                                child: Row(children: [
-                                  Icon(
-                                    _desktopPetEnabled
-                                        ? Icons.pets_rounded
-                                        : Icons.pets_outlined,
-                                    size: 14,
-                                    color: _desktopPetEnabled
-                                        ? Tokens.yellow
-                                        : Tokens.inkMuted,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Expanded(
-                                    child: Text(
-                                      _desktopPetEnabled
-                                          ? '阿米娅桌宠 开启'
-                                          : '阿米娅桌宠 关闭',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: _desktopPetEnabled
-                                            ? FontWeight.w700
-                                            : FontWeight.w500,
-                                        color: _desktopPetEnabled
-                                            ? Tokens.yellow
-                                            : Tokens.inkMuted,
-                                      ),
-                                    ),
-                                  ),
-                                ]),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          IconButton(
-                            tooltip: '桌宠设置',
-                            onPressed: _showDesktopPetSettings,
-                            icon: const Icon(Icons.tune_rounded, size: 16),
-                            visualDensity: VisualDensity.compact,
-                          ),
-                        ]),
-                      ),
-                    const Divider(height: 1),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-                      child: Text(
-                        _connected
-                            ? '内核运行中 · $_proxyBindHost:$_mixedPort'
-                            : '内核待命',
-                        style: Tokens.hint.copyWith(fontSize: 10.5),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-
-  Widget _navItem(_AppPage page) {
-    final count = switch (page) {
-      _AppPage.nodes => _nodes.isEmpty ? null : '${_nodes.length}',
-      _AppPage.region => _lockedRegion.isEmpty ? null : '$_poolSize',
-      _ => null,
-    };
-    return _TerminalNavItem(
-      page: page,
-      selected: page == _page,
-      count: count,
-      onTap: () {
-        _goTo(page);
-      },
-    );
-  }
-
-  Widget _detail() {
-    final narrow = MediaQuery.sizeOf(context).width < Tokens.mobileBreakpoint;
-    return Column(children: [
-      Padding(
-        padding: EdgeInsets.symmetric(
-            horizontal: narrow ? 14 : 28, vertical: narrow ? 10 : 18),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-            child: _TerminalHeading(
-              page: _page,
-              compact: narrow,
-              trailing: narrow ? null : _statusBadge(),
-            ),
-          ),
-        ),
-      ),
-      const Divider(height: 1),
-      if (_foregroundChecks.isNotEmpty)
-        _CheckStrip(request: _request, kinds: Set.of(_foregroundChecks)),
-      if (_connectionIssue case final issue?)
-        Padding(
-          padding:
-              EdgeInsets.fromLTRB(narrow ? 14 : 28, 12, narrow ? 14 : 28, 0),
-          child: _Notice(
-            kind: _recovering ? _NoticeKind.warn : _NoticeKind.bad,
-            text: issue,
-          ),
-        ),
-      if (_error != null && _localFailure == null)
-        Padding(
-          padding:
-              EdgeInsets.fromLTRB(narrow ? 14 : 28, 14, narrow ? 14 : 28, 0),
-          child: Center(
-            child: ConstrainedBox(
-              constraints:
-                  const BoxConstraints(maxWidth: Tokens.contentMaxWidth),
-              child: _Notice(
-                kind: _NoticeKind.bad,
-                text: _error!,
-                action: TextButton(
-                  onPressed: () => setState(() => _error = null),
-                  child: const Text('忽略'),
-                ),
-              ),
-            ),
-          ),
-        ),
-      Expanded(
-        child: _PageEntrance(
-          key: ValueKey(_page),
-          child: switch (_page) {
-            _AppPage.connect => _connectPage(),
-            _AppPage.traffic => _trafficPage(),
-            _AppPage.nodes => _nodesPage(),
-            _AppPage.region => _regionPage(),
-            _AppPage.checks => _checksPage(),
-            _AppPage.logs => LogsPage(
-                probes: _probes,
-                refreshTick: _logsRefreshTick,
-                fetchLogs: () => _request('GET', '/api/events?include=logs'),
-              ),
-            _AppPage.subscription => _subscriptionPage(),
-          },
-        ),
-      ),
-    ]);
-  }
+  Widget build(BuildContext context) => _shell();
 
   // Native status updates run after reading service state and can outlive
   // a button operation. Only the foreground UI needs the transient label.
   (String, Color, Color) get _networkStatus {
     if (_recovering) return ('恢复中', Tokens.warn, Tokens.warnTint);
+    if (_chainIssue != null) return ('代理链异常', Tokens.errorInk, Tokens.badTint);
     if (_connectionIssue != null) return ('已中断', Tokens.errorInk, Tokens.badTint);
     if (!_connected) return ('未连接', Tokens.inkMuted, Tokens.idleTint);
     if (_blocked) return ('已阻断', Tokens.errorInk, Tokens.badTint);
@@ -3465,23 +2910,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         _ConnectionChange.stop => ('正在断开', Tokens.yellow, Tokens.yellowTint),
         null => _networkStatus,
       };
-
-  Widget _statusBadge() {
-    final (label, color, tint) = _connectionStatus;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: tint,
-        border: Border(left: BorderSide(color: color, width: 2)),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        _StatusDot(color: color, size: 6),
-        const SizedBox(width: 7),
-        Text(label, style: Tokens.small.copyWith(
-            height: 1.15, fontWeight: FontWeight.w700, color: color)),
-      ]),
-    );
-  }
 }
 
 class _ScanLinkButton extends StatelessWidget {

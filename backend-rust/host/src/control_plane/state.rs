@@ -28,6 +28,7 @@ pub trait PlatformBridge: Send + Sync {
     }
     fn seal(&self, plain: &str) -> Result<String, String>;
     fn open(&self, sealed: &str) -> Result<String, String>;
+    fn tunnel_status(&self, fd: i32, forwarding: bool) -> Result<(), String>;
     fn drop_tunnel(&self);
     fn describe_tunnel(&self) -> Option<TunnelReport>;
     fn protect_hook(&self) -> Option<smartvpn_engine::dialer::SocketProtectHook>;
@@ -46,6 +47,9 @@ impl PlatformBridge for NoopBridge {
     }
     fn open(&self, sealed: &str) -> Result<String, String> {
         Ok(sealed.to_owned())
+    }
+    fn tunnel_status(&self, _: i32, _: bool) -> Result<(), String> {
+        Ok(())
     }
     fn drop_tunnel(&self) {}
     fn describe_tunnel(&self) -> Option<TunnelReport> {
@@ -370,10 +374,12 @@ pub struct RuntimeState {
     pub connected: bool,
     pub tun_fd: Option<i32>,
     pub tun_handle: Option<i64>,
+    pub(super) pending_forwarding: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(super) reported_issue: Option<smartvpn_engine::dialer::ChainIssue>,
     pub tunnel_health: smartvpn_engine::tun::TunnelHealth,
     pub mixed_port: u16,
     pub mixed_task: Option<tokio::task::JoinHandle<()>>,
-    pub probe_nodes: Vec<Value>,
+    pub probe_nodes: Arc<[Value]>,
     pub probe_chain: Option<ProxyChain>,
     pub tunnel_report: Option<TunnelReport>,
     pub started_at: String,
@@ -442,7 +448,7 @@ impl RuntimeState {
         let path = home.join("rust_host_state.json");
         let mut upgrade_encryption = false;
         let mut already_encrypted = false;
-        let (mut persisted, import_allow_lan): (PersistedState, bool) = match fs::read(&path) {
+        let (mut persisted, import_allow_lan, first_import): (PersistedState, bool, bool) = match fs::read(&path) {
             Ok(bytes) => {
                 let mut doc: Value = serde_json::from_slice(&bytes)
                     .map_err(|e| format!("invalid rust_host_state.json: {e}"))?;
@@ -453,9 +459,9 @@ impl RuntimeState {
                     upgrade_encryption = bridge.protect_state();
                 }
                 let missing = doc.get("allowLan").is_none();
-                (serde_json::from_value(doc).map_err(|e| format!("invalid rust_host_state.json: {e}"))?, missing)
+                (serde_json::from_value(doc).map_err(|e| format!("invalid rust_host_state.json: {e}"))?, missing, false)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (PersistedState::default(), true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (PersistedState::default(), true, true),
             Err(error) => return Err(format!("read rust_host_state.json: {error}")),
         };
         if persisted.subscription_url.starts_with("enc:v1:") {
@@ -482,7 +488,13 @@ impl RuntimeState {
         // A restored empty subscription list must stay empty even when the
         // original installation still has an older Go database alongside it.
         if !already_encrypted && (import_allow_lan || persisted.subscriptions.is_empty()) {
-            migrate_legacy_go_state(home, &*bridge, &mut persisted, import_allow_lan)?;
+            migrate_legacy_go_state(
+                home,
+                &*bridge,
+                &mut persisted,
+                import_allow_lan,
+                first_import,
+            )?;
         }
         for (i, node) in persisted.merged_proxies.iter().enumerate() {
             if !node["name"].is_string() {
@@ -510,10 +522,12 @@ impl RuntimeState {
             connected: false,
             tun_fd: None,
             tun_handle: None,
+            pending_forwarding: None,
+            reported_issue: None,
             tunnel_health: Default::default(),
             mixed_port: 0,
             mixed_task: None,
-            probe_nodes: Vec::new(),
+            probe_nodes: Arc::default(),
             probe_chain: None,
             tunnel_report: None,
             started_at: chrono::Utc::now().to_rfc3339(),
@@ -530,7 +544,8 @@ impl RuntimeState {
         // Older clients wrote quick-select group identifiers as literal node names.
         // Respect real subscriptions with those names and migrate only missing groups.
         let name = state.persisted.selected_node.as_str();
-        let migrate_group = matches!(name, "SmartVPNAuto" | "SmartVPNFallback")
+        let migrate_group = state.persisted.active_chain_id.is_empty()
+            && matches!(name, "SmartVPNAuto" | "SmartVPNFallback")
             && !state
                 .all_proxy_values()
                 .iter()
@@ -627,6 +642,13 @@ impl RuntimeState {
         }
     }
 
+    fn manual_proxies(&self) -> impl Iterator<Item = &ManualNode> {
+        self.persisted
+            .manual_nodes
+            .iter()
+            .filter(|m| m.proxy.is_object())
+    }
+
     pub fn all_proxy_values(&self) -> Vec<Value> {
         let mut seen = HashSet::new();
         let mut out = self.persisted.merged_proxies.clone();
@@ -638,7 +660,7 @@ impl RuntimeState {
             }
             node["name"] = Value::String(unique);
         }
-        for m in self.persisted.manual_nodes.iter().filter(|m| m.proxy.is_object()) {
+        for m in self.manual_proxies() {
             let mut node = m.proxy.clone();
             node["name"] = json!(super::subs::unique_node_name(&mut seen, &m.name, ""));
             out.push(node);
@@ -656,8 +678,8 @@ impl RuntimeState {
     pub fn state_json(&self) -> Value {
         let active_chain = self.active_chain();
         let active_chain_name = active_chain.map(|c| c.name.as_str()).unwrap_or("");
-        let active_chain_hops: Vec<String> = active_chain
-            .map(|c| c.hops.clone())
+        let active_chain_hops = active_chain
+            .map(|c| c.hops.as_slice())
             .unwrap_or_default();
         let chains_map: BTreeMap<&str, &Vec<String>> = self
             .persisted
@@ -670,7 +692,8 @@ impl RuntimeState {
         } else {
             self.persisted.selected_node.clone()
         };
-        let total_nodes = self.all_proxy_values().len();
+        // State polling needs only the count, never a cloned, renamed catalog.
+        let total_nodes = self.persisted.merged_proxies.len() + self.manual_proxies().count();
         json!({
             "connected": self.connected,
             "subscriptionUrl": self.persisted.subscription_url,
@@ -725,6 +748,23 @@ impl RuntimeState {
             "rustEngineActive": self.tun_handle.is_some()
         })
     }
+}
+
+pub(super) fn validate_chain_members<'a>(
+    hops: &'a [String],
+    backups: &'a BTreeMap<String, Vec<String>>,
+) -> Result<HashSet<&'a str>, &'static str> {
+    let mut used = HashSet::new();
+    if !(2..=8).contains(&hops.len())
+        || backups.keys().any(|key| !hops.contains(key))
+        || hops
+            .iter()
+            .chain(backups.values().flatten())
+            .any(|n| n.trim().is_empty() || !used.insert(n.as_str()))
+    {
+        return Err("代理链需要 2 至 8 跳，首选和备用节点不可重复");
+    }
+    Ok(used)
 }
 
 pub fn sanitize_chain_references(persisted: &mut PersistedState) -> bool {
@@ -812,6 +852,7 @@ fn migrate_legacy_go_state(
     bridge: &dyn PlatformBridge,
     persisted: &mut PersistedState,
     import_allow_lan: bool,
+    first_import: bool,
 ) -> Result<(), String> {
     // 1. Import settings.json if present.
     let settings = match fs::read(home.join("settings.json")) {
@@ -852,16 +893,22 @@ fn migrate_legacy_go_state(
             if let Some(b) = v.get("dnsProtection").and_then(|x| x.as_bool()) {
                 persisted.dns_protection = b;
             }
+            if let Some(b) = v.get("strictPrivacy").and_then(Value::as_bool) {
+                persisted.strict_privacy = b;
+            }
             if let Some(h) = v.get("autoMergeHours").and_then(|x| x.as_u64()) {
                 persisted.auto_merge_hours = h;
             }
             if !persisted.games_migrated && persisted.app_groups.is_empty() {
-                if let Some(g) = v.get("appGroups") {
-                    if let Ok(groups) = serde_json::from_value::<Vec<AppGroup>>(g.clone()) {
-                        persisted.app_groups = groups;
-                    }
+                if let Some(g) = v.get("appGroups").filter(|g| !g.is_null()) {
+                    persisted.app_groups = serde_json::from_value(g.clone())
+                        .map_err(|e| format!("settings.json 的应用分组无效：{e}"))?;
                 }
             }
+        }
+        // A Rust profile with no chains can represent an explicit deletion or restore.
+        if first_import {
+            super::legacy_chains::import(&v, persisted)?;
         }
     }
 

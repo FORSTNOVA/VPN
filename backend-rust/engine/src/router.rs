@@ -102,7 +102,11 @@ pub fn build_dialer(spec: &NodeSpec) -> io::Result<Dialer> {
 
 // None represents a direct transport, including an explicit Direct chain member.
 fn extend(spec: &NodeSpec, underlay: Option<Dialer>) -> io::Result<Option<Dialer>> {
-    let under_tcp = || underlay.clone().unwrap_or_else(|| Arc::new(DirectDialer));
+    let under_tcp = || {
+        underlay
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::dialer::ProxyConnector))
+    };
     let dialer: Dialer = match spec {
         NodeSpec::Profiled { node, .. } => return extend(node, underlay),
         NodeSpec::Warp(cfg) => Arc::new(crate::protocol::warp::Dialer::new(cfg.clone(), underlay)?),

@@ -3,27 +3,36 @@ pub(crate) mod socket;
 mod udp;
 
 use bytes::Bytes;
+use futures_util::{
+    future::{Shared, WeakShared},
+    FutureExt,
+};
 use quinn::{Connection, Endpoint, Runtime};
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
-    sync::Mutex,
+    sync::Notify,
+    time::{sleep_until, timeout, Instant},
 };
 
+use super::quic_relay::{prepare_relay, FirstExchange, Relay};
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, OutboundDialer, OutboundUdpDialer, TargetAddr, UdpPacketSocket,
+        BoxFuture, BoxedStream, ChainFault, ChainIssue, OutboundDialer, OutboundUdpDialer,
+        TargetAddr, UdpPacketSocket,
     },
     transport::tls::{client_config, TlsConfig},
 };
 use socket::PacketTransport;
+use tokio_util::task::AbortOnDropHandle;
 use udp::Sessions;
 
 #[derive(Clone)]
@@ -41,13 +50,169 @@ pub struct Hysteria2Config {
 }
 
 pub struct Hysteria2Dialer {
-    cfg: Hysteria2Config,
-    underlay: Option<Arc<dyn OutboundDialer>>,
-    active: Mutex<Option<Arc<Session>>>,
+    connector: Arc<Connector>,
+    state: Arc<Mutex<SessionPool>>,
 }
 
+struct Connector {
+    cfg: Hysteria2Config,
+    underlay: Option<Arc<dyn OutboundDialer>>,
+}
+
+type Handshake = BoxFuture<'static, Result<Arc<Session>, Arc<io::Error>>>;
+
+enum SessionState {
+    Idle,
+    Connecting(WeakShared<Handshake>),
+    Connected(Arc<Session>),
+}
+
+struct SessionPool {
+    current: SessionState,
+    // A new attempt does not prove recovery. Keep the fault until authentication succeeds.
+    issue: Option<ChainIssue>,
+    watch: Option<Arc<Notify>>,
+    // An authenticated relay was lost. No background login before first use.
+    retry: Option<Retry>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Retry {
+    at: Instant,
+    delay: Duration,
+}
+
+impl Retry {
+    fn after(delay: Duration) -> Self {
+        Self {
+            at: Instant::now() + delay,
+            delay,
+        }
+    }
+}
+
+struct ActiveWatch {
+    pool: Arc<Mutex<SessionPool>>,
+    changed: Arc<Notify>,
+}
+
+impl Drop for ActiveWatch {
+    fn drop(&mut self) {
+        let mut state = self.pool.lock().unwrap();
+        self.changed.notify_waiters();
+        // Reconfiguring the same path can install its next watcher before the
+        // old task is dropped. Only the current owner may unpin the cache.
+        if state.is_owner(self) {
+            state.watch = None;
+            let issue = state.issue;
+            state.report(issue, None);
+            if matches!(state.current, SessionState::Connected(_)) {
+                // Live TCP streams and UDP associations keep their own Arc.
+                state.current = SessionState::Idle;
+            }
+        }
+    }
+}
+
+impl SessionPool {
+    fn is_owner(&self, watcher: &ActiveWatch) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &watcher.changed))
+    }
+
+    fn connecting(&self) -> Option<Shared<Handshake>> {
+        match &self.current {
+            SessionState::Connecting(attempt) => attempt.upgrade(),
+            _ => None,
+        }
+    }
+
+    fn fault(&self) -> Option<ChainFault> {
+        self.issue.map(|issue| ChainFault {
+            issue,
+            retrying: self.retry.is_some(),
+        })
+    }
+
+    fn report(&mut self, issue: Option<ChainIssue>, retry: Option<Retry>) {
+        let before = self.fault();
+        self.issue = issue;
+        self.retry = retry;
+        if before != self.fault() {
+            crate::adaptive::changed();
+        }
+        if let Some(watch) = &self.watch {
+            watch.notify_waiters();
+        }
+    }
+
+    fn retire(&mut self, session: &Arc<Session>, issue: ChainIssue) {
+        // A delayed stream failure must not retire its replacement.
+        if matches!(&self.current, SessionState::Connected(active) if Arc::ptr_eq(active, session))
+        {
+            #[cfg(target_os = "android")]
+            crate::android_network_log(match issue {
+                ChainIssue::SilentRelay => "HY2 selected relay retired after QUIC silence",
+                _ => "HY2 selected relay closed",
+            });
+            self.current = SessionState::Idle;
+            let retry = self.watch.as_ref().map(|_| Retry::after(RETRY_MIN));
+            self.report(Some(issue), retry);
+        }
+    }
+
+    fn failed(&mut self, error: &io::Error) {
+        let issue = match setup_issue(error) {
+            Some(issue) => issue,
+            None if error.kind() == io::ErrorKind::TimedOut => ChainIssue::SetupTimeout,
+            None => ChainIssue::SetupFailed,
+        };
+        let retry = match error.kind() {
+            io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported => None,
+            _ => self
+                .retry
+                .map(|r| Retry::after((r.delay * 2).min(RETRY_MAX))),
+        };
+        self.report(Some(issue), retry);
+    }
+}
+
+// Bound the shared handshake (including all concurrent callers) and distinguish
+// an unresponsive relay from a slow origin which is still ACKing QUIC frames.
+const CHAIN_SETUP: Duration = Duration::from_secs(12);
+const CHAIN_SILENCE: Duration = Duration::from_secs(6);
+const KEEPALIVE: Duration = Duration::from_secs(5);
+// Two missed heartbeats are concrete evidence of loss. In particular, a
+// single delayed burst over the TCP underlay can span the old 6s deadline.
+const KEEPALIVE_SILENCE: Duration = KEEPALIVE.saturating_mul(2);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(12);
+const TARGET_SETUP: Duration = Duration::from_secs(24);
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+// During an outage, bound the time a new caller holds its local TCP/UDP flow
+// before the next login starts. The login itself has a separate deadline.
+const RENEWAL_WAIT: Duration = Duration::from_secs(5);
+
+/// Correlate failures on one authenticated connection without exposing its
+/// identifier in diagnostics or treating an arbitrary timeout as relay loss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SilentRelay(pub(crate) usize);
+
+impl std::fmt::Display for SilentRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("chained Hysteria relay received no QUIC packets")
+    }
+}
+
+impl std::error::Error for SilentRelay {}
+
 struct Session {
-    _relay: Option<super::quic_relay::Relay>,
+    relay: Option<Relay>,
+    _driver: AbortOnDropHandle<()>,
     conn: Connection,
     sessions: Option<Arc<Sessions>>,
     _auth: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -128,34 +293,212 @@ async fn read_field<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> io::R
 
 impl Hysteria2Dialer {
     pub fn new(cfg: Hysteria2Config) -> Self {
-        Self {
-            cfg,
-            underlay: None,
-            active: Mutex::new(None),
-        }
+        Self::configured(cfg, None)
     }
 
     pub fn with_underlay(cfg: Hysteria2Config, underlay: Arc<dyn OutboundDialer>) -> Self {
+        Self::configured(cfg, Some(underlay))
+    }
+
+    fn configured(cfg: Hysteria2Config, underlay: Option<Arc<dyn OutboundDialer>>) -> Self {
         Self {
-            cfg,
-            underlay: Some(underlay),
-            active: Mutex::new(None),
+            connector: Arc::new(Connector { cfg, underlay }),
+            state: Arc::new(Mutex::new(SessionPool {
+                current: SessionState::Idle,
+                issue: None,
+                watch: None,
+                retry: None,
+            })),
         }
     }
 
     async fn session(&self) -> io::Result<Arc<Session>> {
-        let mut active = self.active.lock().await;
-        if let Some(session) = &*active {
-            if session.conn.close_reason().is_none() {
-                return Ok(session.clone());
-            }
-        }
-        let session = Arc::new(self.connect().await?);
-        *active = Some(session.clone());
-        Ok(session)
+        let mut waited = false;
+        let setup = loop {
+            let (started, issue) = {
+                let mut state = self.state.lock().unwrap();
+                if let SessionState::Connected(session) = &state.current {
+                    if session.usable() {
+                        return Ok(session.clone());
+                    }
+                    if self.connector.underlay.is_some() {
+                        let lost = session.clone();
+                        state.retire(&lost, lost.closed_issue());
+                    }
+                }
+                if let Some(pending) = state.connecting() {
+                    break pending;
+                }
+                if waited {
+                    // A failed login can finish before this waiter runs. Never
+                    // initiate another login or wait across a second failure.
+                    return Err(match state.issue {
+                        Some(issue) => io::Error::new(io::ErrorKind::NotConnected, issue),
+                        None => io::Error::new(io::ErrorKind::NotConnected, "HY2 path retired"),
+                    });
+                }
+                if state.retry.is_none() {
+                    break self.handshake(&mut state);
+                }
+                // Only the active watcher may end a backoff, including on a
+                // real network change. Register under the same lock as start.
+                let watch = state.watch.clone().expect("active renewal owner");
+                (watch.notified_owned(), state.issue.expect("renewal fault"))
+            };
+            timeout(RENEWAL_WAIT, started)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, issue))?;
+            waited = true;
+        };
+        setup.await.map_err(|e| match setup_issue(&e) {
+            Some(issue) => io::Error::new(e.kind(), issue),
+            None => io::Error::new(e.kind(), e),
+        })
     }
 
-    async fn connect(&self) -> io::Result<Session> {
+    // Foreground requests and maintenance share one cancellable handshake.
+    fn handshake(&self, state: &mut SessionPool) -> Shared<Handshake> {
+        let connector = self.connector.clone();
+        let pool = self.state.clone();
+        let managed = state.watch.is_some();
+        let handshake = async move {
+            let result = connector.establish().await.map(Arc::new).map_err(Arc::new);
+            let mut state = pool.lock().unwrap();
+            if managed && state.watch.is_none() {
+                // A foreground waiter may outlive selection. Let that waiter
+                // finish without reviving the deselected path's idle pool.
+                state.current = SessionState::Idle;
+                return result;
+            }
+            match &result {
+                Ok(session) => {
+                    state.current = SessionState::Connected(session.clone());
+                    #[cfg(target_os = "android")]
+                    if state.retry.is_some() {
+                        crate::android_network_log("HY2 relay reauthenticated on selected path");
+                    }
+                    state.report(None, None);
+                }
+                Err(error) => {
+                    state.current = SessionState::Idle;
+                    if connector.underlay.is_some() {
+                        state.failed(error);
+                    }
+                }
+            }
+            result
+        }
+        .boxed()
+        .shared();
+        // Only callers own the future. Cancelling the last waiter drops its relay.
+        state.current = SessionState::Connecting(handshake.downgrade().expect("new handshake"));
+        if let Some(watch) = &state.watch {
+            watch.notify_waiters();
+        }
+        handshake
+    }
+
+    async fn maintain(self: Arc<Self>, watch: ActiveWatch, uplink: Arc<Notify>) {
+        #[cfg(target_os = "android")]
+        crate::android_network_log("HY2 keepalive watch started on active relay");
+        loop {
+            let (changed, active, retry) = {
+                let state = self.state.lock().unwrap();
+                let active = match &state.current {
+                    SessionState::Connected(s) => Some(s.clone()),
+                    _ => None,
+                };
+                (watch.changed.notified(), active, state.retry)
+            };
+            if let Some(session) = active {
+                tokio::select! {
+                    _ = changed => {}
+                    _ = session.conn.closed() => {
+                        self.state.lock().unwrap().retire(&session, session.closed_issue());
+                    }
+                }
+            } else if let Some(pending) = retry {
+                // A newly available network may end a pending backoff. It must
+                // not start a second login alongside an existing attempt.
+                let due = async {
+                    tokio::select! {
+                        _ = uplink.notified() => {}
+                        _ = sleep_until(pending.at) => {}
+                    }
+                };
+                tokio::select! {
+                    _ = changed => {}
+                    _ = due => {
+                        let attempt = {
+                            let mut state = self.state.lock().unwrap();
+                            // A replaced watcher cannot start an old timer's login.
+                            if !state.is_owner(&watch) {
+                                return;
+                            }
+                            if state.retry != retry {
+                                continue;
+                            }
+                            match state.connecting() {
+                                Some(pending) => pending,
+                                None => self.handshake(&mut state),
+                            }
+                        };
+                        #[cfg(target_os = "android")]
+                        crate::android_network_log("HY2 keepalive renewing selected relay");
+                        if let Err(error) = attempt.await {
+                            // SessionPool owns the fault, backoff and stop decision.
+                            #[cfg(target_os = "android")]
+                            crate::android_network_log("HY2 keepalive renewal failed");
+                            eprintln!("HY2 keepalive renewal failed: {:?}", error.kind());
+                        }
+                    }
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+}
+
+fn setup_issue(error: &io::Error) -> Option<ChainIssue> {
+    error.get_ref()?.downcast_ref::<ChainIssue>().copied()
+}
+
+impl Connector {
+    async fn establish(&self) -> io::Result<Session> {
+        if self.underlay.is_none() {
+            return self.connect(None).await;
+        }
+        let first = Arc::new(FirstExchange::default());
+        let setup = timeout(CHAIN_SETUP, self.connect(Some(first.clone())));
+        tokio::pin!(setup);
+        // Do not charge first-hop DNS or TLS against the UDP reply timer.
+        // A single reply preserves the original overall authentication deadline.
+        let silence = async {
+            first.sent.notified().await;
+            tokio::time::sleep(CHAIN_SILENCE).await;
+        };
+        let result = tokio::select! {
+            biased;
+            result = &mut setup => result,
+            _ = silence => {
+                if !first.replied.load(Ordering::Acquire) {
+                    #[cfg(target_os = "android")]
+                    crate::android_network_log("HY2 setup timed out: no relayed UDP reply for 6s");
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, ChainIssue::NoHandshakeReply));
+                }
+                setup.await
+            }
+        };
+        result.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "chained Hysteria session setup timed out",
+            )
+        })?
+    }
+
+    async fn connect(&self, first: Option<Arc<FirstExchange>>) -> io::Result<Session> {
         let cfg = &self.cfg;
         let up = rate(cfg.up_mbps)?;
         let down = rate(cfg.down_mbps)?;
@@ -177,16 +520,20 @@ impl Hysteria2Dialer {
             if let Some(underlay) = &self.underlay {
                 let client = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
                 client.set_nonblocking(true)?;
-                let (peer, relay) = super::quic_relay::open_relay(
-                    underlay.as_ref(), cfg.server.clone(), client.local_addr()?,
-                ).await?;
+                let (peer, relay) = prepare_relay(
+                    underlay.as_ref(),
+                    cfg.server.clone(),
+                    client.local_addr()?,
+                    first,
+                )
+                .await?;
                 (peer, runtime.wrap_udp_socket(client)?, Some(relay))
             } else {
                 let peer = match &cfg.server {
                     TargetAddr::Ip(addr) => *addr,
                     TargetAddr::Domain(host, port) => {
                         let addrs: Vec<SocketAddr> =
-                            crate::dialer::resolve_endpoint((host.as_str(), *port))
+                            crate::dialer::resolve_proxy_endpoint((host.as_str(), *port))
                                 .await?
                                 .collect();
                         if addrs.is_empty() {
@@ -232,6 +579,16 @@ impl Hysteria2Dialer {
         ));
         let endpoint =
             Endpoint::new_with_abstract_socket(Default::default(), None, socket.clone(), runtime)?;
+        // The loopback peer can disappear without a QUIC close frame. Terminate
+        // this session's endpoint immediately, including during handshake/auth.
+        let relay = relay.map(|pump| {
+            let owner = endpoint.clone();
+            Relay::spawn(async move {
+                let result = pump.await;
+                owner.close(1u32.into(), b"chained UDP relay stopped");
+                result
+            })
+        });
         let tls = client_config(&TlsConfig {
             insecure: cfg.insecure,
             sni: cfg.sni.clone(),
@@ -242,15 +599,16 @@ impl Hysteria2Dialer {
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         if cfg.keepalive {
             let mut transport = quinn::TransportConfig::default();
-            transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+            transport.keep_alive_interval(Some(KEEPALIVE));
+            if relay.is_some() {
+                // QUIC tracks authenticated progress even with no TCP dials or
+                // when one early ACK is followed by a blackholed UDP relay.
+                transport.max_idle_timeout(Some(KEEPALIVE_IDLE.try_into().unwrap()));
+            }
             client.transport_config(Arc::new(transport));
         }
         let conn = endpoint
-            .connect_with(
-                client,
-                peer,
-                cfg.sni.as_deref().unwrap_or(&host),
-            )
+            .connect_with(client, peer, cfg.sni.as_deref().unwrap_or(&host))
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
@@ -262,7 +620,9 @@ impl Hysteria2Dialer {
             .build(h3_quinn::Connection::new(conn.clone()))
             .await
             .map_err(io::Error::other)?;
-        tokio::spawn(async move { driver.wait_idle().await });
+        let driver = AbortOnDropHandle::new(tokio::spawn(async move {
+            driver.wait_idle().await;
+        }));
         let mut stream = auth.send_request(request).await.map_err(io::Error::other)?;
         stream.finish().await.map_err(io::Error::other)?;
         let response = stream.recv_response().await.map_err(io::Error::other)?;
@@ -293,12 +653,79 @@ impl Hysteria2Dialer {
         socket.rate.store(cap, Ordering::Relaxed);
         let sessions = udp.then(|| Sessions::start(conn.clone()));
         Ok(Session {
-            _relay: relay,
+            relay,
+            _driver: driver,
             conn,
             sessions,
             _auth: auth,
             _endpoint: endpoint,
         })
+    }
+}
+
+impl Session {
+    fn closed_issue(&self) -> ChainIssue {
+        match self.conn.close_reason() {
+            Some(quinn::ConnectionError::TimedOut) => ChainIssue::SilentRelay,
+            _ => ChainIssue::RelayClosed,
+        }
+    }
+
+    fn usable(&self) -> bool {
+        self.conn.close_reason().is_none() && !self.relay.as_ref().is_some_and(Relay::is_finished)
+    }
+
+    async fn request_tcp(
+        &self,
+        request: &[u8],
+        keepalive: bool,
+    ) -> io::Result<tokio::io::Join<quinn::RecvStream, quinn::SendStream>> {
+        let (mut tx, mut rx) = self.conn.open_bi().await?;
+        let received = self
+            .relay
+            .as_ref()
+            .map(|_| self.conn.stats().udp_rx.datagrams);
+        tx.write_all(request).await?;
+        let response = async move {
+            let status = rx.read_u8().await?;
+            let message = read_field(&mut rx, 65535).await?;
+            read_field(&mut rx, 65535).await?;
+            if status != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!(
+                        "Hysteria TCP status {status}: {}",
+                        String::from_utf8_lossy(&message)
+                    ),
+                ));
+            }
+            Ok(tokio::io::join(rx, tx))
+        };
+        let Some(received) = received else {
+            return response.await;
+        };
+        tokio::pin!(response);
+        let silence = if keepalive {
+            KEEPALIVE_SILENCE
+        } else {
+            CHAIN_SILENCE
+        };
+        match timeout(silence, &mut response).await {
+            Ok(result) => result,
+            Err(_) if self.conn.stats().udp_rx.datagrams != received => response.await,
+            Err(_) => {
+                #[cfg(target_os = "android")]
+                crate::android_network_log(if keepalive {
+                    "HY2 dial timed out: no QUIC replies for 10s"
+                } else {
+                    "HY2 dial timed out: no QUIC replies for 6s"
+                });
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    SilentRelay(self.conn.stable_id()),
+                ))
+            }
+        }
     }
 }
 
@@ -333,6 +760,23 @@ impl AsyncWrite for TcpStream {
 }
 
 impl OutboundDialer for Hysteria2Dialer {
+    fn maintain_chain(self: Arc<Self>, uplink: Arc<Notify>) -> Option<BoxFuture<'static, ()>> {
+        if self.connector.underlay.is_some() && self.connector.cfg.keepalive {
+            let watch = ActiveWatch {
+                pool: self.state.clone(),
+                changed: Arc::new(Notify::new()),
+            };
+            self.state.lock().unwrap().watch = Some(watch.changed.clone());
+            Some(Box::pin(self.maintain(watch, uplink)))
+        } else {
+            None
+        }
+    }
+
+    fn chain_fault(&self) -> Option<ChainFault> {
+        self.state.lock().unwrap().fault()
+    }
+
     fn trace_handshake(&self) -> BoxFuture<'_, io::Result<crate::hop_trace::Sample>> {
         Box::pin(async move {
             let start = tokio::time::Instant::now();
@@ -354,22 +798,31 @@ impl OutboundDialer for Hysteria2Dialer {
                 req.extend_from_slice(field.as_bytes());
             }
             let session = self.session().await?;
-            let (mut tx, mut rx) = session.conn.open_bi().await?;
-            tx.write_all(&req).await?;
-            let status = rx.read_u8().await?;
-            let message = read_field(&mut rx, 65535).await?;
-            read_field(&mut rx, 65535).await?;
-            if status != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!(
-                        "Hysteria TCP status {status}: {}",
-                        String::from_utf8_lossy(&message)
-                    ),
-                ));
-            }
+            let request = session.request_tcp(&req, self.connector.cfg.keepalive);
+            // Bound stream credits, writes and a stalled destination separately
+            // from relay liveness. No target data has been forwarded here.
+            let result = if session.relay.is_some() {
+                timeout(TARGET_SETUP, request).await.map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "HY2 target stream setup timed out")
+                })?
+            } else {
+                request.await
+            };
+            let io = result.inspect_err(|error| {
+                if error.get_ref().is_some_and(|e| e.is::<SilentRelay>()) {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .retire(&session, ChainIssue::SilentRelay);
+                } else if session.relay.is_some() && !session.usable() {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .retire(&session, session.closed_issue());
+                }
+            })?;
             Ok(Box::new(TcpStream {
-                io: tokio::io::join(rx, tx),
+                io,
                 _session: session,
             }) as BoxedStream)
         })

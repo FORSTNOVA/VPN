@@ -85,7 +85,7 @@ pub(super) fn configure(plane: &impl TunnelDataPlane, store: &Store) -> Result<(
             tuning: smartvpn_engine_core::adaptive::Tuning::parse(store.pref("tuning")?)?,
             history_dir: Some(store.dir.clone()),
             health: store.pref("health")?,
-            catalog: store.configs()?,
+            catalog: store.configs()?.into(),
             hops,
             backups,
             sessions,

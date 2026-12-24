@@ -1,4 +1,8 @@
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../tokens.dart';
+import 'terminal_icons.dart';
 import 'probe_book.dart';
 import 'hop_trace.dart';
 import 'platform_check.dart';
@@ -10,16 +14,18 @@ class ChainEditor extends StatefulWidget {
   final Map<String, String> nodeTransports;
   final List<String> initialHops;
   final String initialName;
+  final Set<String> profileNames;
+  final bool selectOnSave, liveChange;
   final Map<String, List<String>>? initialBackups;
-  final Map<String,String> sessionTypes, initialSessions;
+  final Map<String, String> sessionTypes, initialSessions;
   final Set<String> wsEarlyDataNodes;
   final bool tunnelActive;
   final StageRequest? traceStage;
   final PlatformRequest? checkPlatforms;
   final ProbeBook book;
   final SpeedBook speeds;
-  final Future<void> Function(
-      String name, List<String> hops, Map<String, List<String>> backups, Map<String,String> sessions) save;
+  final Future<void> Function(String name, List<String> hops,
+      Map<String, List<String>> backups, Map<String, String> sessions) save;
 
   const ChainEditor({
     super.key,
@@ -29,6 +35,9 @@ class ChainEditor extends StatefulWidget {
     this.nodeLabels = const {},
     required this.initialHops,
     required this.initialName,
+    this.profileNames = const {},
+    this.selectOnSave = false,
+    this.liveChange = false,
     this.initialBackups,
     this.sessionTypes = const {},
     this.initialSessions = const {},
@@ -47,12 +56,14 @@ class ChainEditor extends StatefulWidget {
 
 class _ChainEditorState extends State<ChainEditor> {
   late final TextEditingController _nameController;
-  late List<String> _hops;
+  late final List<String> _hops;
+  final _scroll = ScrollController();
+  final _nameFocus = FocusNode(debugLabel: 'Chain name');
 
   late final Map<String, List<String>> _backups;
   Set<String> get _used => {..._hops, ..._backups.values.expand((v) => v)};
   ProbeBook get _pathBook => widget.book.forBackups(_backups);
-  late final Map<String,String> _sessions;
+  late final Map<String, String> _sessions;
   bool _isSaving = false;
   String? _globalError;
 
@@ -71,48 +82,84 @@ class _ChainEditorState extends State<ChainEditor> {
 
   @override
   void dispose() {
+    _scroll.dispose();
+    _nameFocus.dispose();
     _nameController.dispose();
     super.dispose();
   }
 
-  void _onChainModified() {
+  bool get _dirty {
+    final initial = widget.initialBackups;
+    return _nameController.text.trim() != widget.initialName ||
+        !listEquals(_hops, widget.initialHops) ||
+        !mapEquals(_sessions, widget.initialSessions) ||
+        (initial != null &&
+            (_backups.length != initial.length ||
+                _backups.entries
+                    .any((e) => !listEquals(e.value, initial[e.key]))));
+  }
+
+  Future<void> _leave() async {
+    if (_dirty) {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('放弃未保存的改动？'),
+          content: const Text('本次修改的名称、转发顺序和连接设置都将丢失。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('继续编辑'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                  backgroundColor: Tokens.bad, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('放弃改动'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || discard != true) return;
+    }
+    Navigator.of(context).pop(false);
+  }
+
+  void _edit(VoidCallback change) {
     setState(() {
+      change();
       _globalError = null;
     });
   }
 
-  void _swap(int indexA, int indexB) {
-    if (indexA < 0 ||
-        indexA >= _hops.length ||
-        indexB < 0 ||
-        indexB >= _hops.length) {
-      return;
-    }
-    setState(() {
-      final temp = _hops[indexA];
-      _hops[indexA] = _hops[indexB];
-      _hops[indexB] = temp;
-      _onChainModified();
-    });
+  void _move(int from, int to) {
+    _edit(() => _hops.insert(to, _hops.removeAt(from)));
   }
 
   void _remove(int index) {
-    if (index < 0 || index >= _hops.length) return;
-    setState(() {
-      _backups.remove(_hops.removeAt(index));
-      _onChainModified();
+    _edit(() {
+      final node = _hops.removeAt(index);
+      _sessions.remove(node);
+      final removed = _backups.remove(node);
+      if (removed != null) {
+        for (final backup in removed) {
+          _sessions.remove(backup);
+        }
+      }
     });
   }
 
   Future<void> _replace(int index) async {
     final current = _hops[index];
+    final used = _used;
     final candidates = widget.available
-        .where((n) => !_used.contains(n) || n == current)
+        .where((n) => n == current || !used.contains(n))
         .toList();
 
     final selected = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (ctx) => _NodeSelectionSheet(
         book: _pathBook,
         prefix: _hops.take(index).toList(),
@@ -126,31 +173,24 @@ class _ChainEditorState extends State<ChainEditor> {
     );
 
     if (selected != null && selected != current && mounted) {
-      setState(() {
+      _edit(() {
         final backups = _backups.remove(current);
         if (backups != null) _backups[selected] = backups;
+        _sessions.remove(current);
         _hops[index] = selected;
-        _onChainModified();
       });
     }
   }
 
   Future<void> _addNode() async {
-    if (_hops.length >= 8) {
-      setState(() => _globalError = '节点链最多支持 8 个节点');
-      return;
-    }
-
+    final used = _used;
     final candidates =
-        widget.available.where((n) => !_used.contains(n)).toList();
-    if (candidates.isEmpty) {
-      setState(() => _globalError = '没有更多可选的非重复节点');
-      return;
-    }
+        widget.available.where((n) => !used.contains(n)).toList();
 
     final selected = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (ctx) => _NodeSelectionSheet(
         book: _pathBook,
         prefix: List.of(_hops),
@@ -163,324 +203,399 @@ class _ChainEditorState extends State<ChainEditor> {
     );
 
     if (selected != null && mounted) {
-      setState(() {
-        _hops.add(selected);
-        _onChainModified();
-      });
+      _edit(() => _hops.add(selected));
     }
   }
 
   Future<void> _addBackup(int index) async {
     final primary = _hops[index];
+    final used = _used;
     final selected = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       builder: (_) => _NodeSelectionSheet(
           book: _pathBook,
           prefix: _hops.take(index).toList(),
           title: '选择第 ${index + 1} 跳的候选节点',
-          nodes: widget.available.where((n) => !_used.contains(n)).toList(),
+          nodes: widget.available.where((n) => !used.contains(n)).toList(),
           nodeGroups: widget.nodeGroups,
-        nodeLabels: widget.nodeLabels,
+          nodeLabels: widget.nodeLabels,
           nodeTransports: widget.nodeTransports),
     );
     if (mounted && selected != null) {
-      setState(() => (_backups[primary] ??= []).add(selected));
+      _edit(() => _backups.putIfAbsent(primary, () => []).add(selected));
     }
+  }
+
+  void _showError(String message) {
+    setState(() {
+      _isSaving = false;
+      _globalError = message;
+    });
+    _scroll.jumpTo(0);
   }
 
   Future<void> _handleSave() async {
     final name = _nameController.text.trim();
     if (name.isEmpty) {
-      setState(() => _globalError = '链名称不能为空');
+      _showError('请填写代理链名称');
+      _nameFocus.requestFocus();
+      return;
+    }
+    if (name != widget.initialName && widget.profileNames.contains(name)) {
+      _showError('代理链名称已存在，请使用其他名称');
+      _nameFocus.requestFocus();
       return;
     }
     if (_hops.length < 2 || _hops.length > 8) {
-      setState(() => _globalError = '节点数量必须在 2 至 8 个之间');
+      _showError('请选择 2 至 8 跳，依次指定入口和出口。');
       return;
     }
     if (_hops.toSet().length != _hops.length) {
-      setState(() => _globalError = '节点链中不能包含重复节点');
+      _showError('节点链中不能包含重复节点');
       return;
     }
 
+    if (widget.liveChange) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: Text('立即应用「$name」？'),
+          content: const Text('保存后将立即更新正在使用的线路，已有连接可能中断。'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const Text('继续编辑')),
+            FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('保存并应用')),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
     setState(() {
       _isSaving = true;
       _globalError = null;
     });
 
     try {
-      await widget.save(name, List<String>.unmodifiable(_hops), _backups, {for (final n in _used) if (_sessions.containsKey(n)) n: _sessions[n]!});
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _isSaving = false;
-        _globalError = '保存失败: ${e.toString().replaceAll('Exception: ', '')}';
-      });
+      await widget.save(
+        name,
+        List.unmodifiable(_hops),
+        {for (final e in _backups.entries) e.key: List.unmodifiable(e.value)},
+        _usedSessions,
+      );
+      if (mounted) Navigator.of(context).pop(true);
+    } on Exception catch (error) {
+      if (!mounted) rethrow;
+      _showError('保存失败，${error.toString().replaceFirst('Exception: ', '')}');
     }
   }
 
+  Map<String, String> get _usedSessions => {
+        for (final node in _used)
+          if (_sessions.containsKey(node)) node: _sessions[node]!,
+      };
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final canAdd = _hops.length < 8 &&
-        widget.available.any((item) => !_used.contains(item));
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('编辑代理链', style: TextStyle(fontSize: 18)),
-        centerTitle: false,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          tooltip: '取消并返回',
-          onPressed: _isSaving ? null : () => Navigator.of(context).pop(false),
-        ),
-        actions: [
-          Padding(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 12.0, vertical: 8.0),
-            child: FilledButton.icon(
-              onPressed: _isSaving ? null : _handleSave,
-              icon: _isSaving
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+    final used = _used;
+    final hasCandidates = widget.available.any((node) => !used.contains(node));
+    final canAdd = _hops.length < 8 && hasCandidates;
+    final large = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final dirty = _dirty;
+    final canSave = !_isSaving &&
+        (dirty || widget.initialName.isEmpty || widget.selectOnSave);
+    final actionLabel = widget.selectOnSave ? '保存并选用' : '保存';
+    return PopScope<bool>(
+      canPop: !_isSaving && !dirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && !_isSaving) _leave();
+      },
+      child: CallbackShortcuts(
+        bindings: {
+          if (!_isSaving) ...{
+            if (canSave)
+              const SingleActivator(LogicalKeyboardKey.keyS,
+                  control: true, includeRepeats: false): _handleSave,
+            const SingleActivator(LogicalKeyboardKey.escape): _leave,
+          },
+        },
+        child: Focus(
+          autofocus: true,
+          skipTraversal: true,
+          child: Scaffold(
+            appBar: AppBar(
+              backgroundColor: Tokens.rail,
+              foregroundColor: Tokens.ink,
+              centerTitle: false,
+              toolbarHeight: large ? 72 : 64,
+              leading: IconButton(
+                icon: const Icon(Icons.arrow_back),
+                tooltip: '取消并返回',
+                onPressed: _isSaving ? null : _leave,
+              ),
+              titleSpacing: 0,
+              title: Text(
+                  large
+                      ? '代理链'
+                      : widget.initialName.isEmpty
+                          ? '新建代理链'
+                          : '编辑代理链',
+                  style: Tokens.pageTitle),
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Tooltip(
+                    message: '$actionLabel代理链  Ctrl+S',
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(82, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        shape: const BeveledRectangleBorder(
+                            borderRadius: BorderRadius.only(
+                                bottomRight: Radius.circular(10))),
                       ),
-                    )
-                  : const Icon(Icons.save, size: 18),
-              label: Text(_isSaving ? '保存中' : '保存'),
-            ),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.all(12.0),
-                children: [
-                  if (widget.tunnelActive)
-                    const Padding(
-                        padding: EdgeInsets.only(bottom: 12),
-                        child:
-                            Text('当前 TUN 可能接管到第一跳的连接。要测本机直达入口的延迟，请先断开 TUN。')),
-                  TextField(
-                    controller: _nameController,
-                    decoration: InputDecoration(
-                      labelText: '代理链名称',
-                      hintText: '请输入自定义代理链名称',
-                      isDense: true,
-                      border: const OutlineInputBorder(),
-                      prefixIcon: const Icon(Icons.label_outline, size: 20),
-                      suffixIcon: IconButton(
-                        icon: const Icon(Icons.clear, size: 18),
-                        onPressed: () => _nameController.clear(),
-                      ),
+                      onPressed: canSave ? _handleSave : null,
+                      child: Text(_isSaving ? '保存中' : actionLabel),
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        '转发顺序 (${_hops.length}/8)',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.bold,
+                ),
+              ],
+            ),
+            body: SafeArea(
+              child: ExcludeFocus(
+                excluding: _isSaving,
+                child: AbsorbPointer(
+                  absorbing: _isSaving,
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 860),
+                      child: ReorderableListView(
+                        scrollController: _scroll,
+                        padding: const EdgeInsets.fromLTRB(14, 18, 14, 32),
+                        buildDefaultDragHandles: false,
+                        onReorderItem: _move,
+                        header: _header(dirty),
+                        footer: OutlinedButton.icon(
+                          onPressed: canAdd ? _addNode : null,
+                          icon: const Icon(Icons.add, size: 19),
+                          label: Text(_hops.length >= 8
+                              ? '已达到最大 8 跳限制'
+                              : canAdd
+                                  ? '追加下一跳节点'
+                                  : '没有更多可用节点'),
                         ),
-                      ),
-                      Text(
-                        '2 至 8 跳',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.outline,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (_globalError != null)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 8.0),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10.0, vertical: 8.0),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.errorContainer,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Row(
                         children: [
-                          Icon(Icons.error_outline,
-                              size: 18,
-                              color: theme.colorScheme.onErrorContainer),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              _globalError!,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: theme.colorScheme.onErrorContainer,
-                              ),
-                            ),
-                          ),
+                          for (int i = 0; i < _hops.length; i++)
+                            _hopCard(i, hasCandidates),
                         ],
                       ),
                     ),
-                  if (widget.checkPlatforms != null && _hops.length >= 2)
-                    PlatformCheckButton(
-                      hops: _hops,
-                      backups: _backups,
-                      sessions: {for (final n in _used) if (_sessions.containsKey(n)) n: _sessions[n]!},
-                      request: widget.checkPlatforms!,
-                    ),
-                  if (widget.traceStage != null && _hops.length >= 2)
-                    OutlinedButton.icon(
-                      icon: const Icon(Icons.timeline),
-                      label: const Text('逐跳连接检测'),
-                      onPressed: () => showDialog<void>(context: context, builder: (_) => HopTrace(
-                        hops: List.of(_hops), backups: {for (final e in _backups.entries) e.key: List.of(e.value)},
-                        sessions: Map.of(_sessions), request: widget.traceStage!,
-                      )),
-                    ),
-                  for (int i = 0; i < _hops.length; i++)
-                    _buildHopCard(context, i, theme),
-                  const SizedBox(height: 8),
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    onPressed: canAdd ? _addNode : null,
-                    icon: const Icon(Icons.add_circle_outline, size: 18),
-                    label: Text(
-                      _hops.length >= 8
-                          ? '已达到最大 8 跳限制'
-                          : (canAdd ? '追加下一跳节点' : '没有更多可用节点'),
-                    ),
                   ),
-                ],
+                ),
               ),
             ),
-          ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildHopCard(BuildContext context, int index, ThemeData theme) {
-    final hopName = _hops[index];
-    return Card(
-      margin: const EdgeInsets.only(bottom: 8.0),
-      elevation: 0.5,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(8),
-        side: BorderSide(color: theme.colorScheme.outlineVariant),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 8.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                CircleAvatar(
-                  radius: 12,
-                  backgroundColor: theme.colorScheme.primaryContainer,
-                  child: Text(
-                    '${index + 1}',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: theme.colorScheme.onPrimaryContainer,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    widget.nodeLabels[hopName] ?? hopName,
-                    softWrap: true,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      height: 1.3,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
+  Widget _header(bool dirty) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_globalError case final error?)
+            Semantics(
+              liveRegion: true,
+              child: Container(
+                margin: const EdgeInsets.only(bottom: 14),
+                padding: const EdgeInsets.all(12),
+                color: Tokens.badTint,
+                child: Text(error,
+                    style: Tokens.body.copyWith(color: Tokens.errorInk)),
+              ),
             ),
-            ..._sessionOption(hopName),
+          if (widget.tunnelActive)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 12),
+              child: Text('当前 TUN 可能接管到第一跳的连接。要测本机直达入口的延迟，请先断开 TUN。',
+                  style: Tokens.small),
+            ),
+          TextField(
+            controller: _nameController,
+            focusNode: _nameFocus,
+            onChanged: (_) => setState(() => _globalError = null),
+            decoration: InputDecoration(
+              labelText: '代理链名称',
+              hintText: '输入名称',
+              prefixIcon: const Icon(TerminalIcons.chain, size: 20),
+              suffixIcon: _nameController.text.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: '清除名称',
+                      icon: const Icon(Icons.clear, size: 18),
+                      onPressed: () => _edit(_nameController.clear),
+                    ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Semantics(
+                    header: true,
+                    child: Text('转发顺序 (${_hops.length}/8)',
+                        style: Tokens.section)),
+                Text(_hops.length < 2 ? '至少需要 2 跳' : '从入口到出口',
+                    style: Tokens.small),
+                if (dirty)
+                  Text('未保存',
+                      style: Tokens.small.copyWith(color: Tokens.yellow)),
+              ]),
+          if (_hops.length >= 2)
+            Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (widget.traceStage case final trace?)
+                    TextButton.icon(
+                      icon: const Icon(Icons.timeline, size: 18),
+                      label: const Text('逐跳连接检测'),
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => HopTrace(
+                          hops: List.of(_hops),
+                          backups: {
+                            for (final e in _backups.entries)
+                              e.key: List.of(e.value)
+                          },
+                          sessions: _usedSessions,
+                          request: trace,
+                        ),
+                      ),
+                    ),
+                  if (widget.checkPlatforms case final check?)
+                    PlatformCheckButton(
+                      hops: _hops,
+                      backups: _backups,
+                      sessions: _usedSessions,
+                      request: check,
+                    ),
+                ]),
+          const SizedBox(height: 12),
+        ],
+      );
+
+  Widget _hopCard(int index, bool hasCandidates) {
+    final node = _hops[index];
+    final last = index == _hops.length - 1;
+    final color = index == 0
+        ? Tokens.cyan
+        : last
+            ? Tokens.yellow
+            : Tokens.inkMuted;
+    final role = index == 0
+        ? '入口'
+        : last
+            ? '出口'
+            : '中继';
+    return Padding(
+      key: ValueKey(node),
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: Tokens.surface,
+        child: Container(
+          decoration: BoxDecoration(
+              border: Border(left: BorderSide(width: 3, color: color))),
+          padding: const EdgeInsets.fromLTRB(12, 8, 10, 4),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Row(children: [
+              Text((index + 1).toString().padLeft(2, '0'),
+                  style: Tokens.terminal.copyWith(color: color, fontSize: 22)),
+              const SizedBox(width: 10),
+              Expanded(
+                  child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                      [role, if (widget.nodeTransports[node] case final t?) t]
+                          .join(' · '),
+                      style: Tokens.hint
+                          .copyWith(color: color, fontWeight: FontWeight.w700)),
+                  Text(widget.nodeLabels[node] ?? node, style: Tokens.section),
+                ],
+              )),
+              if (_hops.length > 1)
+                Tooltip(
+                    message: '拖动调整顺序',
+                    child: ReorderableDragStartListener(
+                      index: index,
+                      child: const MouseRegion(
+                          cursor: SystemMouseCursors.grab,
+                          child: SizedBox.square(
+                              dimension: 48,
+                              child: Icon(Icons.drag_indicator))),
+                    )),
+            ]),
+            ..._sessionOption(node),
             Wrap(children: [
-              PathProbeButton(
-                  book: widget.book, hops: [hopName], title: '测单节点'),
+              PathProbeButton(book: widget.book, hops: [node], title: '测单节点'),
               if (index > 0)
                 PathProbeButton(
-                    book: _pathBook,
-                    hops: _hops.sublist(0, index + 1),
-                    title: index == _hops.length - 1 ? '测整链' : '测前置路径'),
-              if (index == _hops.length - 1)
-                PathSpeedButton(book: widget.speeds, hops: _hops, backups: _backups),
+                  book: _pathBook,
+                  hops: _hops.sublist(0, index + 1),
+                  title: last ? '测整链' : '测前置路径',
+                ),
+              if (last)
+                PathSpeedButton(
+                    book: widget.speeds, hops: _hops, backups: _backups),
             ]),
             if (widget.initialBackups != null) ...[
-              for (final backup in _backups[hopName] ?? <String>[])
+              for (final backup in _backups[node] ?? const <String>[]) ...[
                 ListTile(
-                    dense: true,
-                    title: Text(widget.nodeLabels[backup] ?? backup),
-                    leading: const Icon(Icons.alt_route),
-                    trailing: IconButton(
-                        tooltip: '移除候选节点',
-                        icon: const Icon(Icons.close),
-                        onPressed: () => setState(() {
-                              final members = _backups[hopName]!;
-                              members.remove(backup);
-                              if (members.isEmpty) _backups.remove(hopName);
-                            }))),
-              for (final backup in _backups[hopName] ?? <String>[]) ..._sessionOption(backup),
-              TextButton.icon(
-                  icon: const Icon(Icons.add),
-                  label: const Text('添加候选节点（自动选优）'),
-                  onPressed: widget.available.any((n) => !_used.contains(n))
-                      ? () => _addBackup(index)
-                      : null),
-            ],
-            const Divider(height: 12, thickness: 0.5),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                _buildActionBtn(
-                  icon: Icons.arrow_upward,
-                  tooltip: '上移',
-                  onPressed: index > 0 ? () => _swap(index, index - 1) : null,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.alt_route),
+                  title: Text('候选 · ${widget.nodeLabels[backup] ?? backup}',
+                      style: Tokens.body),
+                  trailing: IconButton(
+                    tooltip: '移除候选节点',
+                    icon: const Icon(Icons.close),
+                    onPressed: () => _edit(() {
+                      final members = _backups[node]!;
+                      members.remove(backup);
+                      if (members.isEmpty) _backups.remove(node);
+                      _sessions.remove(backup);
+                    }),
+                  ),
                 ),
-                _buildActionBtn(
-                  icon: Icons.arrow_downward,
-                  tooltip: '下移',
-                  onPressed: index < _hops.length - 1
-                      ? () => _swap(index, index + 1)
-                      : null,
-                ),
-                _buildActionBtn(
-                  icon: Icons.swap_horiz,
-                  tooltip: '替换',
-                  onPressed: () => _replace(index),
-                ),
-                _buildActionBtn(
-                  icon: Icons.delete_outline,
-                  tooltip: '移除',
-                  color: theme.colorScheme.error,
-                  onPressed: () => _remove(index),
-                ),
+                ..._sessionOption(backup),
               ],
-            ),
-          ],
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                      icon: const Icon(Icons.add, size: 17),
+                      label: const Text('添加候选节点（自动选优）'),
+                      onPressed:
+                          hasCandidates ? () => _addBackup(index) : null)),
+            ],
+            const Divider(),
+            Wrap(alignment: WrapAlignment.end, children: [
+              _action(Icons.arrow_upward, '上移',
+                  index > 0 ? () => _move(index, index - 1) : null),
+              _action(Icons.arrow_downward, '下移',
+                  last ? null : () => _move(index, index + 1)),
+              _action(Icons.swap_horiz, '替换', () => _replace(index)),
+              _action(Icons.delete_outline, '移除', () => _remove(index),
+                  color: Tokens.errorInk),
+            ]),
+          ]),
         ),
       ),
     );
@@ -489,19 +604,19 @@ class _ChainEditorState extends State<ChainEditor> {
   List<Widget> _sessionOption(String node) {
     final type = widget.sessionTypes[node];
     if (widget.wsEarlyDataNodes.contains(node)) {
-      return [ListTile(
-        title: Text('$node · 连接方式'),
-        subtitle: Text(_sessions[node] == 'mux'
-            ? '服务端需启用 sing-mux（Yamux）'
-            : '首包合并需服务端支持 Sec-WebSocket-Protocol 早期数据'),
-        trailing: DropdownButton<String>(
-          value: _sessions[node] ?? 'normal',
+      return [
+        DropdownButtonFormField<String>(
+          key: ValueKey(node),
+          initialValue: _sessions[node] ?? 'normal',
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: '连接方式'),
           items: const [
             DropdownMenuItem(value: 'normal', child: Text('普通连接')),
             DropdownMenuItem(value: 'mux', child: Text('TCP 多路复用')),
-            DropdownMenuItem(value: 'ws-early-data', child: Text('WebSocket 首包合并')),
+            DropdownMenuItem(
+                value: 'ws-early-data', child: Text('WebSocket 首包合并')),
           ],
-          onChanged: (mode) => setState(() {
+          onChanged: (mode) => _edit(() {
             if (mode == 'normal') {
               _sessions.remove(node);
             } else {
@@ -509,35 +624,44 @@ class _ChainEditorState extends State<ChainEditor> {
             }
           }),
         ),
-      )];
+        if (_sessions[node] == 'mux')
+          const Text('服务端需启用 sing-mux（Yamux）', style: Tokens.hint),
+        if (_sessions[node] == 'ws-early-data')
+          const Text('需服务端支持 Sec-WebSocket-Protocol 早期数据', style: Tokens.hint),
+      ];
     }
-    final mux = const {'vmess','vless','ss','trojan'}.contains(type);
-    final quic = const {'hysteria2','hy2','tuic'}.contains(type);
+    final mux = const {'vmess', 'vless', 'ss', 'trojan'}.contains(type);
+    final quic = const {'hysteria2', 'hy2', 'tuic'}.contains(type);
     if (!mux && !quic) return [];
     final mode = mux ? 'mux' : 'keepalive';
-    return [SwitchListTile(
-      title: Text(mux ? '$node · TCP 多路复用' : '$node · QUIC 长连接保活'),
-      subtitle: Text(mux ? '服务端需启用 sing-mux（Yamux）' : '启用后心跳间隔最长 5 秒'),
-      value: _sessions[node] == mode,
-      onChanged: (on) => setState(() { if (on) { _sessions[node] = mode; } else { _sessions.remove(node); } }),
-    )];
+    return [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: Text(mux ? 'TCP 多路复用' : 'QUIC 长连接保活', style: Tokens.body),
+        subtitle: Text(mux ? '服务端需启用 sing-mux（Yamux）' : '启用后心跳间隔最长 5 秒',
+            style: Tokens.hint),
+        value: _sessions[node] == mode,
+        onChanged: (on) => _edit(() {
+          if (on) {
+            _sessions[node] = mode;
+          } else {
+            _sessions.remove(node);
+          }
+        }),
+      ),
+    ];
   }
 
-  Widget _buildActionBtn({
-    required IconData icon,
-    required String tooltip,
-    required VoidCallback? onPressed,
-    Color? color,
-  }) {
-    return IconButton(
-      visualDensity: VisualDensity.compact,
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      constraints: const BoxConstraints(),
-      icon: Icon(icon, size: 18, color: color),
-      tooltip: tooltip,
-      onPressed: onPressed,
-    );
-  }
+  Widget _action(IconData icon, String tooltip, VoidCallback? action,
+          {Color? color}) =>
+      IconButton(
+        visualDensity: VisualDensity.standard,
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        icon: Icon(icon, size: 20),
+        color: color,
+        tooltip: tooltip,
+        onPressed: action,
+      );
 }
 
 class _NodeSelectionSheet extends StatefulWidget {

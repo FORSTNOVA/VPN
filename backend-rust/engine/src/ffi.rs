@@ -112,7 +112,20 @@ pub unsafe fn start_tun_with_health(
     resolve_cb: Option<OwnerCallback>,
     health: crate::tun::TunnelHealth,
 ) -> Result<i64, String> {
-    start_managed_tun(tun_fd, yaml, protect_cb, resolve_cb, health, false)
+    start_managed_tun(
+        tun_fd,
+        yaml,
+        protect_cb,
+        resolve_cb,
+        health,
+        TunOptions::default(),
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TunOptions {
+    pub strict_exit: bool,
+    pub system_proxy_dns: bool,
 }
 
 /// Install a guard before packets can enter an opt-in strict profile.
@@ -124,16 +137,16 @@ pub unsafe fn start_managed_tun(
     protect_cb: Option<crate::dialer::SocketProtectHook>,
     resolve_cb: Option<OwnerCallback>,
     health: crate::tun::TunnelHealth,
-    strict: bool,
+    options: TunOptions,
 ) -> Result<i64, String> {
     #[cfg(unix)]
     {
-        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, Some(health), strict)
+        tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, Some(health), options)
             .map_err(|e| e.to_string())
     }
     #[cfg(not(unix))]
     {
-        let _ = (tun_fd, yaml, protect_cb, resolve_cb, health, strict);
+        let _ = (tun_fd, yaml, protect_cb, resolve_cb, health, options);
         Err("TUN stack is only supported on Unix".to_owned())
     }
 }
@@ -160,7 +173,14 @@ pub unsafe extern "C" fn smartvpn_engine_tun_start_v1(
         let Ok(yaml) = CStr::from_ptr(yaml).to_str() else {
             return -1;
         };
-        match tun_runtime::start(tun_fd, yaml, protect_cb, resolve_cb, None, false) {
+        match tun_runtime::start(
+            tun_fd,
+            yaml,
+            protect_cb,
+            resolve_cb,
+            None,
+            TunOptions::default(),
+        ) {
             Ok(handle) => handle,
             Err(err) => {
                 eprintln!("TUN start: {err}");
@@ -221,7 +241,7 @@ mod tun_runtime {
     use super::OwnerCallback;
     use crate::{
         config_bridge::build_router_from_clash_yaml,
-        dialer::{set_socket_protect_hook, SocketProtectHook},
+        dialer::{set_uplink, SocketProtectHook, Uplink},
         router::ProcessResolver,
         tun::{
             android_fd::{open_tun_fd, CallbackProcessResolver},
@@ -245,7 +265,7 @@ mod tun_runtime {
     struct Registry {
         last_id: i64,
         instances: HashMap<i64, Instance>,
-        protect: Option<SocketProtectHook>,
+        uplink: Option<Uplink>,
     }
     static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 
@@ -255,7 +275,7 @@ mod tun_runtime {
         protect: Option<SocketProtectHook>,
         resolve: Option<OwnerCallback>,
         health: Option<crate::tun::TunnelHealth>,
-        strict: bool,
+        options: super::TunOptions,
     ) -> io::Result<i64> {
         let resolver = resolve
             .map(|cb| Arc::new(CallbackProcessResolver::new(cb)) as Arc<dyn ProcessResolver>);
@@ -263,15 +283,20 @@ mod tun_runtime {
         Arc::get_mut(&mut bundle.router)
             .ok_or_else(|| io::Error::other("router shared before startup"))?
             .install_optimizer();
-        if strict {
+        if options.strict_exit {
             bundle.router.adaptive.guard_startup();
         }
         let mut registry = REGISTRY.lock().unwrap();
-        if !registry.instances.is_empty()
-            && registry.protect.map(|cb| cb as usize) != protect.map(|cb| cb as usize)
-        {
+        let uplink = Uplink {
+            protect,
+            system_proxy_dns: options.system_proxy_dns,
+        };
+        if registry.uplink.is_some_and(|active| {
+            active.protect.map(|cb| cb as usize) != protect.map(|cb| cb as usize)
+                || active.system_proxy_dns != uplink.system_proxy_dns
+        }) {
             return Err(io::Error::other(
-                "active TUN stacks require the same process-wide protector",
+                "active TUN stacks require the same socket protection and proxy DNS policy",
             ));
         }
         let id = registry
@@ -289,7 +314,7 @@ mod tun_runtime {
                     .build()?;
                 runtime.block_on(async move {
                     let device = open_tun_fd(fd)?;
-                    set_socket_protect_hook(protect);
+                    set_uplink(uplink);
                     ready.send(()).map_err(io::Error::other)?;
                     let stack = TunStack::new(bundle.router, None);
                     let pump = async move {
@@ -320,7 +345,7 @@ mod tun_runtime {
             },
         );
         registry.last_id = id;
-        registry.protect = protect;
+        registry.uplink = Some(uplink);
         Ok(id)
     }
 
@@ -359,8 +384,8 @@ mod tun_runtime {
         let _ = instance.stop.send(());
         let result = join(instance.thread);
         if registry.instances.is_empty() {
-            set_socket_protect_hook(None);
-            registry.protect = None;
+            set_uplink(Uplink::IDLE);
+            registry.uplink = None;
         }
         match result {
             Ok(()) => 0,
