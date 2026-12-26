@@ -101,9 +101,24 @@ fn engine_yaml(
         for node in &site.target_nodes {
             require_node(node).map_err(|e| format!("网站规则「{}」{e}", site.clash_rule(i)))?;
         }
-        route_groups.push(super::site_routes::policy_group(&site.target(i), &site.target_nodes, &known, true)?);
+        route_groups.push(super::site_routes::policy_group(
+            &site.target(i),
+            &site.target_nodes,
+            &known,
+            true,
+        )?);
     }
-    let mut rules: Vec<String> = persisted.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)).collect();
+    let mut rules = Vec::new();
+    if persisted.dns_protection {
+        rules.extend([53, 853].map(|port| format!("DST-PORT,{port},REJECT")));
+    }
+    rules.extend(
+        persisted
+            .site_routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| r.clash_rule(i)),
+    );
     for g in persisted.app_groups.iter().filter(|g| g.enabled) {
         let target = match g.target_type.as_str() {
             "direct" => "DIRECT".to_owned(),
@@ -128,14 +143,19 @@ fn engine_yaml(
             rules.push(format!("PROCESS-NAME,{app},{target}"));
         }
     }
+    let mut policy_issues = std::collections::BTreeMap::new();
     if persisted.import_policy == "enabled" {
-        rules.extend(
-            super::subs::active_rules(persisted)
-                .filter_map(|r| super::subs::applied_rule(persisted, r)),
-        );
+        for (index, raw) in super::subs::active_rules(persisted).enumerate() {
+            match super::subs::applied_rule(persisted, raw, !ranges.is_empty()) {
+                Ok(line) => rules.push(line),
+                Err(reason) => {
+                    policy_issues.insert(index.to_string(), reason);
+                }
+            }
+        }
     }
     if persisted.domestic_web && !ranges.is_empty() {
-        rules.push("GEOIP,CN,DIRECT".to_owned());
+        rules.extend(smartvpn_engine::domestic::direct_rules());
     }
     rules.push("MATCH,SmartVPN".to_owned());
 
@@ -166,6 +186,7 @@ fn engine_yaml(
     );
     let mut doc = json!({
         "smartvpn-china-ranges": ranges,
+        "smartvpn-policy-issues": policy_issues,
         "smartvpn-block-stun": persisted.webrtc_protection,
         "mixed-port": 0,
         "dns": {
@@ -1217,7 +1238,13 @@ mod tests {
         assert_eq!(nodes[6]["dialer-proxy"], groups[1]["name"]);
         assert_eq!(nodes[7]["dialer-proxy"], groups[1]["name"]);
         assert_eq!(groups[0]["proxies"], json!([groups[2]["name"]]));
-        assert_eq!(doc["rules"][0], format!("PROCESS-NAME,app.test,{}", groups[2]["name"].as_str().unwrap()));
+        assert_eq!(
+            doc["rules"][if restored.dns_protection { 2 } else { 0 }],
+            format!(
+                "PROCESS-NAME,app.test,{}",
+                groups[2]["name"].as_str().unwrap()
+            )
+        );
         smartvpn_engine::config_bridge::build_router_from_clash_yaml(&yaml, None).unwrap();
         assert!(build_engine_yaml(&restored, &proxies[..1]).is_err());
     }
@@ -1284,7 +1311,7 @@ mod tests {
         assert_eq!(doc["proxy-groups"][0]["proxies"][0], nodes[3]["name"]);
         for (i, app) in ["app.a", "app.b"].iter().enumerate() {
             assert_eq!(
-                doc["rules"][i],
+                doc["rules"][i + if state.dns_protection { 2 } else { 0 }],
                 format!("PROCESS-NAME,{app},{}", nodes[5]["name"].as_str().unwrap())
             );
         }

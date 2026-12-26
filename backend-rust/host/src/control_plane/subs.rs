@@ -310,32 +310,13 @@ pub fn active_rules(state: &super::state::PersistedState) -> impl Iterator<Item 
         .flat_map(|s| &s.rules)
 }
 
-pub fn applied_rule(settings: &super::state::PersistedState, source: &str) -> Option<String> {
-    let parts: Vec<_> = source.split(',').map(str::trim).collect();
-    let [kind @ ("DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "IP-CIDR" | "IP-CIDR6"), value, target, rest @ ..] =
-        parts.as_slice()
-    else {
-        return None;
-    };
-    if !rest.is_empty() && rest != ["no-resolve"] {
-        return None;
-    }
-    let action = match *target {
-        "DIRECT"
-            if !settings.domestic_web
-                && (settings.dns_protection || settings.webrtc_protection) =>
-        {
-            return None
-        }
-        "DIRECT" => "DIRECT",
-        "REJECT" | "REJECT-DROP" => "REJECT",
-        "" => return None,
-        _ => "SmartVPN",
-    };
-    let line = format!("{kind},{value},{action}");
-    smartvpn_engine::rule::RuleSet::from_lines(&[&line])
-        .ok()
-        .map(|_| line)
+pub fn applied_rule(
+    settings: &super::state::PersistedState,
+    source: &str,
+    has_china: bool,
+) -> Result<String, &'static str> {
+    let direct = settings.domestic_web || !(settings.dns_protection || settings.webrtc_protection);
+    smartvpn_engine::rule::subscription_rule(source, direct, has_china, false)
 }
 
 pub fn parse_proxies_from_payload(payload: &str) -> Result<Vec<Value>, String> {
@@ -508,16 +489,30 @@ mod rule_tests {
         let mut settings = PersistedState::default();
         settings.domestic_web = false;
         settings.dns_protection = true;
-        assert_eq!(applied_rule(&settings, &rules[0]), None);
+        assert!(applied_rule(&settings, &rules[0], false).is_err());
         assert_eq!(
-            applied_rule(&settings, &rules[1]).as_deref(),
-            Some("DOMAIN,blocked.example,REJECT")
+            applied_rule(&settings, &rules[1], false).as_deref(),
+            Ok("DOMAIN,blocked.example,REJECT")
         );
         assert_eq!(
-            applied_rule(&settings, &rules[2]).as_deref(),
-            Some("DOMAIN,proxy.example,SmartVPN")
+            applied_rule(&settings, &rules[2], false).as_deref(),
+            Ok("DOMAIN,proxy.example,SmartVPN")
         );
         settings.domestic_web = true;
-        assert_eq!(applied_rule(&settings, &rules[0]).as_ref(), Some(&rules[0]));
+        assert_eq!(
+            applied_rule(&settings, &rules[0], true).as_ref(),
+            Ok(&rules[0])
+        );
+        assert_eq!(
+            applied_rule(
+                &settings,
+                "AND,((NETWORK,UDP),(DST-PORT,443/486)),Group",
+                true
+            )
+            .unwrap(),
+            "AND,((NETWORK,UDP),(DST-PORT,443/486)),SmartVPN"
+        );
+        assert!(applied_rule(&settings, "PROCESS-PATH,C:/a.exe,DIRECT", true).is_err());
+        assert!(applied_rule(&settings, "RULE-SET,missing,DIRECT", true).is_err());
     }
 }

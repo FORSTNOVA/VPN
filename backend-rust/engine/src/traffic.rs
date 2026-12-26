@@ -42,12 +42,39 @@ impl CheckBytes {
         serde_json::json!({"up":self.up.load(Relaxed),"down":self.down.load(Relaxed)})
     }
 }
+
+#[derive(Default)]
+pub(crate) struct UdpIdle {
+    answered: AtomicU64,
+    unanswered: AtomicU64,
+}
+
+impl UdpIdle {
+    pub(crate) fn record(&self, replied: bool) {
+        let counter = if replied {
+            &self.answered
+        } else {
+            &self.unanswered
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({
+            "answered": self.answered.load(Relaxed),
+            "unanswered": self.unanswered.load(Relaxed)
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Traffic {
     session: std::sync::OnceLock<uuid::Uuid>,
     tun_test: Arc<CheckBytes>,
     proxy_test: Arc<CheckBytes>,
     direct_test: Arc<CheckBytes>,
+    pub(crate) udp_direct: UdpIdle,
+    pub(crate) udp_proxy: UdpIdle,
     enabled: AtomicBool,
     next: AtomicU64,
     retired_up: AtomicU64,
@@ -57,7 +84,8 @@ pub struct Traffic {
 impl Traffic {
     pub fn transfer_report(&self) -> serde_json::Value {
         serde_json::json!({"session":self.session.get_or_init(uuid::Uuid::new_v4).to_string(),
-            "tun":self.tun_test.snapshot(),"proxy":self.proxy_test.snapshot(),"direct":self.direct_test.snapshot()})
+            "tun":self.tun_test.snapshot(),"proxy":self.proxy_test.snapshot(),"direct":self.direct_test.snapshot(),
+            "udpIdle":{"direct":self.udp_direct.snapshot(),"proxy":self.udp_proxy.snapshot()}})
     }
     pub(crate) fn enabled(&self) -> bool {
         self.enabled.load(Relaxed)

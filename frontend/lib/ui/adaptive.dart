@@ -193,6 +193,7 @@ extension _AdaptiveRouting on _HomePageState {
         (last['candidates'] as List? ?? const []).whereType<Map>().toList();
     final events = _routing['events'] as List? ?? const [];
     final dns = _dnsStats;
+    final transports = transportDiagnostics(_routing, dns);
     final queries = (dns['queries'] as num? ?? 0).toInt();
     final hits = (dns['hits'] as num? ?? 0).toInt();
     final failures = (dns['failures'] as num? ?? 0).toInt();
@@ -248,12 +249,24 @@ extension _AdaptiveRouting on _HomePageState {
         const Divider(),
         Text(
             '分流 DoH  ·  平均 ${estimate(dns["latencyMs"])}  ·  缓存命中 ${rate(hits, total)}  ·  失败 ${rate(failures, queries)}'),
+        if (dns['directQueries'] case final int count when count > 0)
+          Text(
+              '直连 DoH  ·  平均 ${estimate(dns["directLatencyMs"])}  ·  查询 $count 次  ·  失败 ${dns["directFailures"]} 次',
+              style: Tokens.small),
         if (costs.length == 2)
           Text(
               '上游耗时估计  Cloudflare ${estimate(costs[0])}  ·  Google ${estimate(costs[1])}',
               style: Tokens.small),
         Text('上游查询 $queries 次  ·  备用请求 ${dns["hedges"]} 次  ·  提前刷新 $refresh 次',
             style: Tokens.small),
+      ],
+      if (transports.isNotEmpty) ...[
+        const Divider(),
+        const Text('TCP、UDP 与 QUIC', style: Tokens.hint),
+        for (final line in transports)
+          Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(line, style: Tokens.small)),
       ],
       if (events.isNotEmpty) ...[
         const Divider(),

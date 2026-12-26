@@ -2524,6 +2524,7 @@ dependencies = [
  "ml-kem",
  "quinn 0.11.12",
  "rand 0.8.8",
+ "regex",
  "ring",
  "rustls",
  "serde",

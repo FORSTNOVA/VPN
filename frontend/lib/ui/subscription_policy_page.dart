@@ -121,9 +121,11 @@ class _PolicyPageState extends State<SubscriptionPolicyPage> {
                     return ListTile(
                         dense: true,
                         title: Text(r['source'] as String),
-                        subtitle: Text(r['applied'] == null
-                            ? '仅供查看'
-                            : '可应用 · ${r['applied']}'));
+                        subtitle: Text(switch (r) {
+                          {'applied': final String line} => '可应用 · $line',
+                          {'reason': final String reason} => '未应用 · $reason',
+                          _ => '仅供查看',
+                        }));
                   }),
             ])));
   }

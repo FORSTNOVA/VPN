@@ -14,6 +14,7 @@ pub mod dns;
 pub mod inbound;
 pub mod router;
 pub mod domestic;
+mod family;
 pub mod rule;
 pub mod config_bridge;
 pub mod dns_server;

@@ -1,19 +1,36 @@
-use std::{io, net::IpAddr};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rule {
+mod parse;
+pub use parse::subscription_rule;
+
+#[derive(Debug, Clone)]
+enum Rule {
     Domain(String),
     DomainSuffix(String),
     DomainKeyword(String),
-    IpCidr {
-        addr: IpAddr,
-        prefix: u8,
+    DomainRegex(regex::Regex),
+    IpCidr(ipnet::IpNet, bool),
+    Source(ipnet::IpNet),
+    Port {
+        source: bool,
+        ranges: Vec<std::ops::RangeInclusive<u16>>,
+    },
+    Network {
+        udp: bool,
     },
     ProcessName(String),
-    #[cfg(windows)]
     ProcessPath(String),
-    China,
+    China {
+        resolve: bool,
+    },
     CountryNoResolve(String),
+    All(Vec<Rule>),
+    Any(Vec<Rule>),
+    Not(Box<Rule>),
     Match,
 }
 
@@ -31,16 +48,126 @@ pub struct RuleContext<'a> {
     pub process_name: Option<&'a str>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Transport {
+    pub src: SocketAddr,
+    pub port: u16,
+    pub udp: bool,
+}
+
+struct Facts<'a> {
+    domain: Option<&'a str>,
+    ip: Option<IpAddr>,
+    process: Option<&'a str>,
+    transport: Option<Transport>,
+    country: Option<&'a str>,
+    china: &'a crate::domestic::Ranges,
+    may_resolve: bool,
+}
+
+// DNS queries have no application socket. An unknown predicate must stay
+// unknown under NOT, rather than accidentally making a DNS rule match.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Verdict {
+    Match(bool),
+    NeedIp,
+    Unknown,
+}
+
+impl Rule {
+    fn visit(&self, visitor: &mut impl FnMut(&Self)) {
+        visitor(self);
+        match self {
+            Self::All(children) | Self::Any(children) => {
+                for child in children {
+                    child.visit(visitor);
+                }
+            }
+            Self::Not(inner) => inner.visit(visitor),
+            _ => {}
+        }
+    }
+
+    fn matches(&self, f: &Facts<'_>) -> Verdict {
+        use Verdict::*;
+        let by_ip = |resolve: bool| {
+            if resolve && f.may_resolve && f.domain.is_some() {
+                NeedIp
+            } else {
+                Unknown
+            }
+        };
+        match self {
+            Self::All(children) | Self::Any(children) => {
+                let any = matches!(self, Self::Any(_));
+                let mut result = Match(!any);
+                for child in children {
+                    match child.matches(f) {
+                        Match(v) if v == any => return Match(any),
+                        NeedIp => result = NeedIp,
+                        Unknown if result != NeedIp => result = Unknown,
+                        _ => {}
+                    }
+                }
+                result
+            }
+            Self::Not(child) => match child.matches(f) {
+                Match(v) => Match(!v),
+                state => state,
+            },
+            Self::Domain(v) => f.domain.map_or(Unknown, |d| Match(d == v)),
+            Self::DomainSuffix(v) => f.domain.map_or(Unknown, |d| {
+                Match(
+                    d.strip_suffix(v)
+                        .is_some_and(|p| p.is_empty() || p.ends_with('.')),
+                )
+            }),
+            Self::DomainKeyword(v) => f.domain.map_or(Unknown, |d| Match(d.contains(v))),
+            Self::DomainRegex(re) => f.domain.map_or(Unknown, |d| Match(re.is_match(d))),
+            Self::IpCidr(net, resolve) => match f.ip {
+                Some(ip) => Match(net.contains(&ip.to_canonical())),
+                None => by_ip(*resolve),
+            },
+            Self::Source(net) => f
+                .transport
+                .map_or(Unknown, |t| Match(net.contains(&t.src.ip().to_canonical()))),
+            Self::Port { source, ranges } => f.transport.map_or(Unknown, |t| {
+                let p = if *source { t.src.port() } else { t.port };
+                Match(ranges.iter().any(|r| r.contains(&p)))
+            }),
+            Self::Network { udp } => f.transport.map_or(Unknown, |t| Match(t.udp == *udp)),
+            Self::ProcessPath(v) => f
+                .process
+                .map_or(Unknown, |p| Match(p.eq_ignore_ascii_case(v))),
+            Self::ProcessName(v) => f.process.map_or(Unknown, |p| Match(process_matches(p, v))),
+            Self::China { resolve } => match f.ip {
+                Some(ip) => Match(f.china.contains(ip)),
+                None => by_ip(*resolve),
+            },
+            Self::CountryNoResolve(code) => f.country.map_or(Unknown, |c| Match(c == code)),
+            Self::Match => Match(true),
+        }
+    }
+}
+
+pub(crate) enum Decision<'a> {
+    Action(&'a RuleAction),
+    Resolve { domestic: bool },
+}
+
 #[derive(Clone)]
 pub struct RuleSet {
     rules: Vec<(Rule, RuleAction)>,
     uses_process: bool,
+    uses_country: bool,
     #[cfg(windows)]
     path_names: std::collections::HashSet<String>,
-    pub(crate) china: std::sync::Arc<crate::domestic::Ranges>,
+    pub(crate) china: Arc<crate::domestic::Ranges>,
 }
 
 impl RuleSet {
+    /// Build a standalone ruleset. CIDRs match known addresses only.
+    /// Imported Clash profiles also support resolver-backed IP-CIDR rules.
     pub fn from_lines(lines: &[&str]) -> io::Result<Self> {
         Self::parse(lines, false, Default::default())
     }
@@ -53,108 +180,45 @@ impl RuleSet {
     }
 
     fn parse(lines: &[&str], clash: bool, china: crate::domestic::Ranges) -> io::Result<Self> {
-        let mut rules = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            let invalid = || {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid rule on line {}: {line}", i + 1),
-                )
-            };
-            let parts: Vec<_> = line.split(',').map(str::trim).collect();
-            if clash {
-                match parts.as_slice() {
-                    ["GEOIP", "LAN", tag] | ["GEOIP", "LAN", tag, "no-resolve"]
-                        if !tag.is_empty() =>
-                    {
-                        for cidr in [
-                            "10.0.0.0/8",
-                            "172.16.0.0/12",
-                            "192.168.0.0/16",
-                            "127.0.0.0/8",
-                            "169.254.0.0/16",
-                            "::1/128",
-                            "fc00::/7",
-                            "fe80::/10",
-                        ] {
-                            rules.extend(
-                                Self::from_lines(&[&format!("IP-CIDR,{cidr},{tag}")])?.rules,
-                            );
-                        }
-                        continue;
-                    }
-                    ["GEOIP", "CN", _] if !china.is_empty() => {}
-                    ["GEOIP", "LAN", ..] => return Err(invalid()),
-                    ["GEOIP", code, _, "no-resolve"] if code.len() == 2 => {}
-                    #[cfg(windows)]
-                    ["PROCESS-PATH", ..] => {}
-                    ["MATCH" | "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "PROCESS-NAME"
-                    | "IP-CIDR" | "IP-CIDR6", ..] => {}
-                    _ => continue,
-                }
-            }
-            if parts.contains(&"") {
-                return Err(invalid());
-            }
-            let (rule, tag) = match parts.as_slice() {
-                ["GEOIP", "CN", tag] => (Rule::China, tag),
-                ["GEOIP", code, tag, "no-resolve"] if code.len() == 2 => {
-                    (Rule::CountryNoResolve(code.to_ascii_uppercase()), tag)
-                }
-                ["MATCH", tag] => (Rule::Match, tag),
-                ["DOMAIN", v, tag] => (Rule::Domain(v.to_ascii_lowercase()), tag),
-                ["DOMAIN-SUFFIX", v, tag] => (Rule::DomainSuffix(v.to_ascii_lowercase()), tag),
-                ["DOMAIN-KEYWORD", v, tag] => (Rule::DomainKeyword(v.to_ascii_lowercase()), tag),
-                #[cfg(windows)]
-                ["PROCESS-PATH", v, tag] => (Rule::ProcessPath(v.replace('/', "\\")), tag),
-                ["PROCESS-NAME", v, tag] => (Rule::ProcessName(v.to_string()), tag),
-                ["IP-CIDR" | "IP-CIDR6", v, tag]
-                | ["IP-CIDR" | "IP-CIDR6", v, tag, "no-resolve"] => {
-                    let (ip, bits) = v.split_once('/').ok_or_else(invalid)?;
-                    let addr: IpAddr = ip.parse().map_err(|_| invalid())?;
-                    let prefix = bits.parse().map_err(|_| invalid())?;
-                    if prefix > if addr.is_ipv4() { 32 } else { 128 }
-                        || (parts[0] == "IP-CIDR6" && addr.is_ipv4())
-                    {
-                        return Err(invalid());
-                    }
-                    (Rule::IpCidr { addr, prefix }, tag)
-                }
-                _ => return Err(invalid()),
-            };
-            rules.push((
-                rule,
-                match *tag {
-                    "DIRECT" => RuleAction::Direct,
-                    "REJECT" => RuleAction::Reject,
-                    name => RuleAction::Proxy(name.into()),
-                },
-            ));
-        }
-        // Decide which owner information is needed once per profile. Rule order
-        // and full path comparison still belong to match_rule.
-        let uses_process = rules.iter().any(|(rule, _)| match rule {
-            Rule::ProcessName(_) => true,
-            #[cfg(windows)]
-            Rule::ProcessPath(_) => true,
-            _ => false,
-        });
+        let mut rules = Vec::with_capacity(lines.len());
+        let mut uses_process = false;
+        let mut uses_country = false;
         #[cfg(windows)]
-        let path_names = rules
-            .iter()
-            .filter_map(|(rule, _)| match rule {
+        let mut path_names = std::collections::HashSet::new();
+        for (i, line) in lines.iter().enumerate() {
+            let (rule, tag) = parse::line(line, clash, !china.is_empty() || !clash, cfg!(windows))
+                .map_err(|reason| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid rule on line {}: {reason} ({line})", i + 1),
+                    )
+                })?;
+            rule.visit(&mut |part| match part {
+                Rule::ProcessName(_) => uses_process = true,
                 Rule::ProcessPath(path) => {
-                    Some(path.rsplit('\\').next().unwrap().to_ascii_lowercase())
+                    uses_process = true;
+                    #[cfg(windows)]
+                    path_names.insert(path.rsplit('\\').next().unwrap().to_ascii_lowercase());
+                    #[cfg(not(windows))]
+                    let _ = path;
                 }
-                _ => None,
-            })
-            .collect();
+                Rule::CountryNoResolve(_) => uses_country = true,
+                _ => {}
+            });
+            let action = match tag {
+                "DIRECT" => RuleAction::Direct,
+                "REJECT" => RuleAction::Reject,
+                name => RuleAction::Proxy(name.into()),
+            };
+            rules.push((rule, action));
+        }
         Ok(Self {
             rules,
             uses_process,
+            uses_country,
             #[cfg(windows)]
             path_names,
-            china: std::sync::Arc::new(china),
+            china: Arc::new(china),
         })
     }
 
@@ -164,9 +228,7 @@ impl RuleSet {
     }
 
     pub fn needs_country_lookup(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|(rule, _)| matches!(rule, Rule::CountryNoResolve(_)))
+        self.uses_country
     }
 
     pub(crate) fn needs_process_name(&self) -> bool {
@@ -186,40 +248,41 @@ impl RuleSet {
     }
 
     pub fn evaluate(&self, ctx: &RuleContext<'_>) -> Option<&RuleAction> {
-        self.match_rule(ctx, ctx.ip.is_some_and(|ip| self.china.contains(ip)), None)
-            .map(|(_, action)| action)
+        match self.decide(ctx, None, None, false) {
+            Some(Decision::Action(action)) => Some(action),
+            None => None,
+            Some(Decision::Resolve { .. }) => unreachable!("static evaluation never requests DNS"),
+        }
     }
 
-    pub(crate) fn match_rule(
+    pub(crate) fn decide(
         &self,
         ctx: &RuleContext<'_>,
-        china_matches: bool,
+        transport: Option<Transport>,
         country: Option<&str>,
-    ) -> Option<&(Rule, RuleAction)> {
-        let domain = ctx.domain.map(str::to_ascii_lowercase);
-        self.rules.iter().find(|(rule, _)| match rule {
-            Rule::Domain(v) => domain.as_ref() == Some(v),
-            Rule::DomainSuffix(v) => domain.as_ref().is_some_and(|d| {
-                d.strip_suffix(v)
-                    .is_some_and(|p| p.is_empty() || p.ends_with('.'))
-            }),
-            Rule::DomainKeyword(v) => domain.as_ref().is_some_and(|d| d.contains(v)),
-            Rule::IpCidr { addr, prefix } => match (*addr, ctx.ip) {
-                (IpAddr::V4(a), Some(IpAddr::V4(b))) => {
-                    (u32::from(a) ^ u32::from(b)).leading_zeros() >= u32::from(*prefix)
-                }
-                (IpAddr::V6(a), Some(IpAddr::V6(b))) => {
-                    (u128::from(a) ^ u128::from(b)).leading_zeros() >= u32::from(*prefix)
-                }
-                _ => false,
-            },
-            #[cfg(windows)]
-            Rule::ProcessPath(v) => ctx.process_name.is_some_and(|p| p.eq_ignore_ascii_case(v)),
-            Rule::ProcessName(v) => ctx.process_name.is_some_and(|p| process_matches(p, v)),
-            Rule::China => china_matches,
-            Rule::CountryNoResolve(code) => country == Some(code.as_str()),
-            Rule::Match => true,
-        })
+        may_resolve: bool,
+    ) -> Option<Decision<'_>> {
+        let domain = ctx
+            .domain
+            .map(|d| d.trim_end_matches('.').to_ascii_lowercase());
+        let f = Facts {
+            domain: domain.as_deref(),
+            ip: ctx.ip,
+            process: ctx.process_name,
+            transport,
+            country,
+            china: &self.china,
+            may_resolve,
+        };
+        self.rules
+            .iter()
+            .find_map(|(rule, action)| match rule.matches(&f) {
+                Verdict::Match(true) => Some(Decision::Action(action)),
+                Verdict::NeedIp => Some(Decision::Resolve {
+                    domestic: matches!((rule, action), (Rule::China { .. }, RuleAction::Direct)),
+                }),
+                Verdict::Match(false) | Verdict::Unknown => None,
+            })
     }
 }
 
@@ -252,6 +315,7 @@ mod tests {
         .unwrap();
         for (domain, ip, tag) in [
             (Some("x.eXample.com"), None, Some("S")),
+            (Some("x.eXample.com."), None, Some("S")),
             (Some("notexample.com"), None, None),
             (Some("aNEEDLEb"), None, Some("K")),
             (None, Some("2001:db8::2"), Some("V6")),
@@ -276,5 +340,94 @@ mod tests {
         ] {
             assert!(RuleSet::from_lines(&[bad]).is_err());
         }
+    }
+
+    #[test]
+    fn transport_predicates_respect_order_and_missing_metadata() {
+        let rules = RuleSet::from_clash_lines(&[
+            "AND,((NETWORK,UDP),(DST-PORT,443/485-488),(NOT,((DOMAIN,allowed.test)))),REJECT",
+            r"AND,((DOMAIN-REGEX,^(video|static)\.test$),(OR,((NETWORK,TCP),(DST-PORT,8443)))),DIRECT",
+            "AND,((SRC-IP-CIDR,10.0.0.0/24),(SRC-PORT,8900:9100)),local",
+            "MATCH,global",
+        ],Default::default()).unwrap();
+        let src = "10.0.0.3:9000".parse().unwrap();
+        for (host, port, udp, expected) in [
+            ("Video.TEST.", 443, true, RuleAction::Reject),
+            ("video.test", 443, false, RuleAction::Direct),
+            ("video.test", 8443, true, RuleAction::Direct),
+            ("static.test", 486, true, RuleAction::Reject),
+            ("allowed.test", 486, true, RuleAction::Proxy("local".into())),
+            (
+                "allowed.test",
+                8888,
+                false,
+                RuleAction::Proxy("local".into()),
+            ),
+        ] {
+            let ctx = RuleContext {
+                domain: Some(host),
+                ..Default::default()
+            };
+            let Some(Decision::Action(actual)) =
+                rules.decide(&ctx, Some(Transport { src, port, udp }), None, true)
+            else {
+                panic!("flow has an unconditional route")
+            };
+            assert_eq!(*actual, expected);
+        }
+        assert_eq!(
+            rules.evaluate(&RuleContext {
+                domain: Some("video.test"),
+                ..Default::default()
+            }),
+            Some(&RuleAction::Proxy("global".into()))
+        );
+        assert!(
+            RuleSet::from_lines(&["AND,((PROCESS-NAME,worker),(NETWORK,UDP)),DIRECT"])
+                .unwrap()
+                .needs_process_name()
+        );
+        #[cfg(windows)]
+        assert!(
+            RuleSet::from_lines(&[r"OR,((PROCESS-PATH,C:\tools\x.exe),(NETWORK,UDP)),DIRECT"])
+                .unwrap()
+                .needs_process_path("X.EXE")
+        );
+    }
+
+    #[test]
+    fn parser_and_preview_reject_invalid_expressions_instead_of_hiding_them() {
+        for raw in [
+            "NETWORK,INVALID,DIRECT",
+            "DST-PORT,445:443,REJECT",
+            "SRC-PORT,99999,DIRECT",
+            "AND,((NETWORK,UDP),(RULE-SET,not-loaded)),REJECT",
+            "NOT,((NETWORK,TCP),(NETWORK,UDP)),a",
+            "DOMAIN-REGEX,[,REJECT",
+            "NETWORK,UDP,proxy,no-resolve",
+            "OR,((DOMAIN,a),(NETWORK,UDP),DIRECT",
+        ] {
+            assert!(subscription_rule(raw, true, true, true).is_err(), "{raw}");
+            assert!(
+                RuleSet::from_clash_lines(&[raw, "MATCH,DIRECT"], Default::default()).is_err(),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            subscription_rule("NETWORK,udp,节点", true, true, true).unwrap(),
+            "NETWORK,UDP,SmartVPN"
+        );
+        assert_eq!(
+            subscription_rule(
+                "IP-CIDR,10.0.0.0/8,REJECT-DROP,no-resolve",
+                true,
+                true,
+                false
+            )
+            .unwrap(),
+            "IP-CIDR,10.0.0.0/8,REJECT,no-resolve"
+        );
+        assert!(subscription_rule("DOMAIN,denied.test,DIRECT", false, true, true).is_err());
+        assert!(subscription_rule("GEOIP,US,DIRECT,no-resolve", true, true, false).is_err());
     }
 }

@@ -249,6 +249,7 @@ pub fn install_chain_members(config: &mut Value, nodes: &[Value]) {
 }
 
 // The kernel splits on commas at depth zero, including in regular expressions.
+#[cfg(not(feature = "smartvpn-engine"))]
 fn fields(rule: &str) -> Option<Vec<&str>> {
     let mut start = 0;
     let mut depth = 0u32;
@@ -269,6 +270,7 @@ fn fields(rule: &str) -> Option<Vec<&str>> {
     (depth == 0 && parts.iter().all(|s| !s.is_empty())).then_some(parts)
 }
 
+#[cfg(not(feature = "smartvpn-engine"))]
 fn valid_port(item: &str) -> bool {
     if let Some((lo, hi)) = item.split_once(['-', ':']) {
         matches!((lo.trim().parse::<u16>(), hi.trim().parse::<u16>()), (Ok(a), Ok(b)) if a <= b)
@@ -277,10 +279,12 @@ fn valid_port(item: &str) -> bool {
     }
 }
 
+#[cfg(not(feature = "smartvpn-engine"))]
 fn ungroup(s: &str) -> Option<&str> {
     s.strip_prefix('(')?.strip_suffix(')')
 }
 
+#[cfg(not(feature = "smartvpn-engine"))]
 fn predicate(
     kind: &str,
     payload: &str,
@@ -373,11 +377,13 @@ fn predicate(
     Some(format!("{kind},{value}{suffix}"))
 }
 
+#[cfg(not(feature = "smartvpn-engine"))]
 pub(crate) struct ImportedRule {
     pub line: String,
     pub target: &'static str,
 }
 
+#[cfg(not(feature = "smartvpn-engine"))]
 pub(crate) fn import_rule(
     raw: &str,
     provider: impl Fn(&str) -> Option<String>,
@@ -451,9 +457,6 @@ impl Profile {
         if self.web_rtc_protection {
             rules.push("AND,((NETWORK,UDP),(DST-PORT,3478/5349/19302-19309)),REJECT".into());
         }
-        if android {
-            rules.push("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT".into());
-        }
         let mut group = json!({"name":"SmartVPN","type":"select","proxies":self.choices});
         let nodes: Vec<_> = self
             .proxies
@@ -479,22 +482,13 @@ impl Profile {
         for (name, path) in &self.rule_providers {
             cfg["rule-providers"][name] =
                 json!({"type":"file","behavior":"ipcidr","format":"text","path":path});
-            if !android && self.domestic_direct && self.web_rtc_protection {
-                let common = format!("(NETWORK,UDP),(DST-PORT,443),(RULE-SET,{name})");
-                for exe in [
-                    "chrome.exe",
-                    "msedge.exe",
-                    "firefox.exe",
-                    "brave.exe",
-                    "opera.exe",
-                    "vivaldi.exe",
-                    "arc.exe",
-                ] {
-                    rules.push(format!("AND,({common},(PROCESS-NAME,{exe})),REJECT"));
-                }
-            }
         }
-        rules.extend(self.site_routes.iter().enumerate().map(|(i,r)| r.clash_rule(i)));
+        rules.extend(
+            self.site_routes
+                .iter()
+                .enumerate()
+                .map(|(i, r)| r.clash_rule(i)),
+        );
         for (kind, networks) in [("IP-CIDR", LAN_V4), ("IP-CIDR6", LAN_V6)] {
             rules.extend(
                 networks
@@ -563,6 +557,21 @@ impl Profile {
                     cfg["rule-providers"][name] = provider;
                 }
             }
+            #[cfg(feature = "smartvpn-engine")]
+            for (index, raw) in self.subscription_rules.iter().enumerate() {
+                match smartvpn_engine_core::rule::subscription_rule(
+                    raw,
+                    allow_direct,
+                    self.domestic_direct && !self.rule_providers.is_empty(),
+                    !android,
+                ) {
+                    Ok(line) => rules.push(line),
+                    Err(reason) => {
+                        cfg["smartvpn-policy-issues"][index.to_string()] = json!(reason);
+                    }
+                }
+            }
+            #[cfg(not(feature = "smartvpn-engine"))]
             for raw in &self.subscription_rules {
                 if let Some(rule) = import_rule(raw, |name| {
                     cfg["rule-providers"].get(name).map(|_| name.to_owned())
@@ -573,14 +582,10 @@ impl Profile {
                 }
             }
         }
-        if allow_direct {
+        if allow_direct && !native {
             let option = if android { ",no-resolve" } else { "" };
             for name in self.rule_providers.keys() {
-                if !android && self.domestic_direct {
-                    rules.push(format!("AND,((NETWORK,TCP),(RULE-SET,{name})),DIRECT"));
-                } else {
-                    rules.push(format!("RULE-SET,{name},DIRECT{option}"));
-                }
+                rules.push(format!("RULE-SET,{name},DIRECT{option}"));
             }
         }
         cfg["dns"] = json!({"enable":true,"ipv6":false,"enhanced-mode":"redir-host",
@@ -614,13 +619,6 @@ impl Profile {
                 if android || self.prevent_dns_leaks {
                     cfg["dns"]["nameserver-policy"][format!("+.{domain}")] =
                         json!("https://223.5.5.5/dns-query#DIRECT");
-                }
-                if android {
-                    rules.push(format!("DOMAIN-SUFFIX,{domain},DIRECT"));
-                } else {
-                    rules.push(format!(
-                        "AND,((NETWORK,TCP),(DOMAIN-SUFFIX,{domain})),DIRECT"
-                    ));
                 }
             }
         }
@@ -811,16 +809,20 @@ mod tests {
             dns["proxy-server-nameserver"],
             json!(["223.5.5.5", "119.29.29.29", "https://223.5.5.5/dns-query"])
         );
-        assert!(android["rules"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("RULE-SET,china,DIRECT,no-resolve")));
+        assert_eq!(
+            android["rules"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("RULE-SET,china,DIRECT,no-resolve")),
+            !cfg!(feature = "smartvpn-engine")
+        );
         assert_eq!(android["profile"]["store-selected"], false);
         assert_eq!(android["dns"]["ipv6"], false);
-        assert!(android["rules"]
+        assert!(!android["rules"]
             .as_array()
             .unwrap()
-            .contains(&json!("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")));
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("(DST-PORT,443)")));
         let cfg = serde_json::from_value::<Profile>(input.clone())
             .unwrap()
             .generate("secret")
@@ -834,7 +836,13 @@ mod tests {
         assert_eq!(cfg["rule-providers"]["china"]["format"], "text");
         let rules = cfg["rules"].as_array().unwrap();
         assert_eq!(rules[0], "DST-PORT,53,REJECT");
-        assert!(rules.contains(&json!("AND,((NETWORK,TCP),(RULE-SET,china)),DIRECT")));
+        assert_eq!(
+            rules.contains(&json!("RULE-SET,china,DIRECT")),
+            !cfg!(feature = "smartvpn-engine")
+        );
+        assert!(!rules
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("NETWORK,TCP")));
         assert_eq!(rules.last().unwrap(), "MATCH,SmartVPN");
         input["controllerPort"] = input["mixedPort"].clone();
         assert!(serde_json::from_value::<Profile>(input.clone())

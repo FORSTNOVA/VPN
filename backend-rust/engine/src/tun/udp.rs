@@ -2,9 +2,10 @@ use super::stack::Flow;
 use crate::{
     dialer::{TargetAddr, UdpPacketSocket},
     dns_server,
-    router::Router,
+    router::{Route, Router},
     rule::RuleAction,
 };
+use futures_util::{stream, Stream, StreamExt};
 use smoltcp::{
     phy::ChecksumCapabilities,
     wire::{IpProtocol, IpRepr, UdpPacket, UdpRepr},
@@ -22,13 +23,32 @@ use tokio::{
 };
 
 enum Session {
-    Direct(UdpSocket),
+    Direct { socket: UdpSocket, block_stun: bool },
     Proxy(Box<dyn UdpPacketSocket>),
 }
+
+// WebRTC can send STUN on a peer's dynamically negotiated UDP port.
+// RFC 8489 section 5, including the framing length and magic cookie.
+fn is_stun(data: &[u8]) -> bool {
+    data.len() >= 20
+        && data[0] & 0xc0 == 0
+        && data[4..8] == [0x21, 0x12, 0xa4, 0x42]
+        && data[3] & 3 == 0
+        && usize::from(u16::from_be_bytes([data[2], data[3]])) == data.len() - 20
+}
+
 impl Session {
     async fn send(&self, data: &[u8], target: &TargetAddr) -> io::Result<()> {
         let n = match self {
-            Self::Direct(s) => s.send(data).await?,
+            Self::Direct { socket, block_stun } => {
+                if *block_stun && is_stun(data) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "WebRTC protection blocked direct STUN",
+                    ));
+                }
+                socket.send(data).await?
+            }
             Self::Proxy(s) => s.send_to(data, target).await?,
         };
         if n != data.len() {
@@ -46,8 +66,8 @@ impl Session {
         proxy_buf: &mut Vec<u8>,
     ) -> io::Result<(Vec<u8>, usize)> {
         match self {
-            Self::Direct(s) => {
-                let (block, n) = crate::relay::ReadBlock::recv_udp(s).await?;
+            Self::Direct { socket, .. } => {
+                let (block, n) = crate::relay::ReadBlock::recv_udp(socket).await?;
                 Ok((encode_reply(flow, &block.bytes[..n])?, n))
             }
             Self::Proxy(s) => {
@@ -114,11 +134,15 @@ pub(super) async fn run(
     mut incoming: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
+    let first = incoming
+        .recv()
+        .await
+        .expect("dispatcher enqueues the first datagram");
     if flow.dst.port() == 53 {
         let pool = router.fake_ip_pool.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "TUN DNS requires FakeIpPool")
         })?;
-        let query = incoming.recv().await.expect("dispatcher enqueues the DNS query");
+        let query = first;
         if query.len() < 12 || query[2] & 0x80 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -128,10 +152,23 @@ pub(super) async fn run(
         let answer = dns_server::answer(&query, pool, &router.rules, upstream).await;
         return reply(flow, &answer, &tx).await;
     }
-    let (action, target, app) = router
-        .route(flow.src, &TargetAddr::Ip(flow.dst), None, None, true, true)
+    let Route {
+        action,
+        target,
+        app,
+        ..
+    } = router
+        .route(
+            flow.src,
+            &TargetAddr::Ip(flow.dst),
+            None,
+            None,
+            Some(&first),
+            true,
+        )
         .await?;
     let mut route = action.clone();
+    let mut observation = None;
     let session = match action {
         RuleAction::Reject => {
             return Err(io::Error::new(
@@ -149,21 +186,21 @@ pub(super) async fn run(
                         io::Error::new(io::ErrorKind::NotFound, "UDP target has no addresses")
                     })?,
             };
-            let socket = UdpSocket::bind(if addr.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            })
-            .await?;
-            #[cfg(unix)]
-            crate::dialer::protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
-            #[cfg(windows)]
-            if !addr.ip().is_loopback() { crate::dialer::bind_windows_egress(&socket, addr.ip())?; }
+            let socket = UdpSocket::from_std(crate::dialer::direct_udp_socket(addr.ip())?)?;
             socket.connect(addr).await?;
-            Session::Direct(socket)
+            Session::Direct {
+                socket,
+                block_stun: router.block_stun,
+            }
         }
         RuleAction::Proxy(tag) => {
-            let ticket = router.adaptive.pin(tag)?;
+            let ticket = router
+                .adaptive
+                .pin_udp(tag, &target, &first)?
+                .map(|(ticket, trace)| {
+                    observation = Some(trace);
+                    ticket
+                });
             if let Some(t) = &ticket {
                 route = RuleAction::Proxy(t.label());
             }
@@ -178,37 +215,95 @@ pub(super) async fn run(
                     )
                 })?;
             let dialer = outbound.udp().ok_or_else(|| {
+                if let Some(trace) = &observation {
+                    trace.failed();
+                }
                 io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!("outbound {tag} does not support UDP"),
                 )
             })?;
-            Session::Proxy(dialer.dial_udp().await?)
+            Session::Proxy(dialer.dial_udp().await.inspect_err(|_| {
+                if let Some(trace) = &observation {
+                    trace.failed();
+                }
+            })?)
         }
     };
-    let meter = crate::traffic::Meter::open(router, flow.src, app, true, target.clone(), &route);
-    relay_session(flow, session, target, incoming, tx, meter).await
+    let meter = crate::traffic::Meter::open(
+        router,
+        flow.src,
+        app,
+        true,
+        flow.reported_target(router, None),
+        &route,
+    );
+    let idle = match &session {
+        Session::Direct { .. } => &router.traffic.udp_direct,
+        Session::Proxy(_) => &router.traffic.udp_proxy,
+    };
+    if let SessionEnd::Idle { replied } = relay_session(
+        flow,
+        session,
+        target,
+        datagrams(Some(first), incoming),
+        tx,
+        meter,
+        observation.as_ref(),
+    )
+    .await
+    .inspect_err(|_| {
+        if let Some(trace) = &observation {
+            trace.failed();
+        }
+    })? {
+        idle.record(replied);
+        if let (false, Some(trace)) = (replied, observation) {
+            trace.no_reply();
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+enum SessionEnd {
+    Closed,
+    Idle { replied: bool },
+}
+
+fn datagrams(
+    first: Option<Vec<u8>>,
+    mut incoming: mpsc::Receiver<Vec<u8>>,
+) -> impl Stream<Item = Vec<u8>> + Unpin {
+    stream::iter(first).chain(stream::poll_fn(move |cx| incoming.poll_recv(cx)))
 }
 
 async fn relay_session(
     flow: Flow,
     session: Session,
     target: TargetAddr,
-    mut incoming: mpsc::Receiver<Vec<u8>>,
+    mut incoming: impl Stream<Item = Vec<u8>> + Unpin,
     tx: mpsc::Sender<Vec<u8>>,
     meter: crate::traffic::Meter,
-) -> io::Result<()> {
+    observation: Option<&crate::adaptive::UdpFlow>,
+) -> io::Result<SessionEnd> {
     const IDLE: Duration = Duration::from_secs(60);
     let start = Instant::now();
     let last_activity = AtomicU64::new(0);
     let active = || last_activity.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    let mut sent = false;
+    let mut replied = false;
     let uplink = async {
-        while let Some(data) = incoming.recv().await {
+        while let Some(data) = incoming.next().await {
             session.send(&data, &target).await?;
+            if let (false, Some(trace)) = (sent, observation) {
+                trace.sent();
+            }
+            sent = true;
             active();
             meter.up(data.len());
         }
-        Ok(())
+        Ok(SessionEnd::Closed)
     };
     let downlink = async {
         let mut proxy_buf = Vec::new();
@@ -216,6 +311,10 @@ async fn relay_session(
             let (packet, n) = session.recv_reply(flow, &target, &mut proxy_buf).await?;
             active();
             tx.send(packet).await.map_err(io::Error::other)?;
+            if let (false, Some(trace)) = (replied, observation) {
+                trace.replied();
+            }
+            replied = true;
             meter.down(n);
         }
     };
@@ -225,16 +324,23 @@ async fn relay_session(
             sleep_until(deadline).await;
             deadline = start + Duration::from_millis(last_activity.load(Ordering::Relaxed)) + IDLE;
             if Instant::now() >= deadline {
-                return Ok(());
+                break;
             }
         }
     };
     // Framed reads and writes may only be cancelled when the entire session is dropped.
     tokio::select! {
-        result = uplink => result,
-        result = downlink => result,
-        result = idle => result,
+        result = uplink => return result,
+        result = downlink => return result,
+        () = idle => {},
     }
+    // Count only completed idle windows with at least one successful send.
+    // Closing the TUN or cancelling an in-flight flow is not packet loss.
+    Ok(if sent {
+        SessionEnd::Idle { replied }
+    } else {
+        SessionEnd::Closed
+    })
 }
 
 #[cfg(test)]
@@ -248,6 +354,90 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn direct_udp_reports_only_idle_flows_and_preserves_replies() {
+        let router = Arc::new(Router::new(
+            RuleSet::from_lines(&["MATCH,DIRECT"]).unwrap(),
+            Default::default(),
+        ));
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let flow = Flow {
+            src: "10.0.0.2:42000".parse().unwrap(),
+            dst: peer.local_addr().unwrap(),
+            tcp: false,
+        };
+        for answer in [true, false] {
+            let (input, incoming) = mpsc::channel(2);
+            let (tx, mut output) = mpsc::channel(2);
+            let r = router.clone();
+            input.send(b"query".to_vec()).await.unwrap();
+            let task = tokio::spawn(async move { run(flow, &r, None, incoming, tx).await });
+            let mut buf = [0; 16];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"query");
+            if answer {
+                peer.send_to(b"reply", from).await.unwrap();
+                let packet = tokio::time::timeout(Duration::from_secs(2), output.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(packet.ends_with(b"reply"));
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            task.await.unwrap().unwrap();
+            tokio::time::resume();
+        }
+        let counters = &router.traffic.transfer_report()["udpIdle"];
+        assert_eq!(
+            counters["direct"],
+            serde_json::json!({"answered":1,"unanswered":1})
+        );
+        assert_eq!(
+            counters["proxy"],
+            serde_json::json!({"answered":0,"unanswered":0})
+        );
+    }
+
+    #[tokio::test]
+    async fn web_rtc_protection_blocks_stun_on_nonstandard_direct_ports_only() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = TargetAddr::Ip(peer.local_addr().unwrap());
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        let mut direct = Session::Direct {
+            socket,
+            block_stun: true,
+        };
+        let stun = [
+            0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ];
+        let mut quic = stun;
+        quic[0] = 0xc0;
+        assert!(!is_stun(&stun[..19]));
+        assert_eq!(
+            direct.send(&stun, &target).await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        direct.send(&quic, &target).await.unwrap();
+        let Session::Direct { block_stun, .. } = &mut direct else {
+            unreachable!()
+        };
+        *block_stun = false;
+        direct.send(&stun, &target).await.unwrap();
+        for expected in [quic, stun] {
+            let mut buf = [0; 32];
+            let n = tokio::time::timeout(Duration::from_secs(2), peer.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
+    }
+
+    #[tokio::test]
     async fn direct_replies_keep_their_own_payload_across_pending_reads() {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let connect = || async {
@@ -259,7 +449,14 @@ mod tests {
                 dst,
                 tcp: false,
             };
-            (Session::Direct(socket), flow, TargetAddr::Ip(dst))
+            (
+                Session::Direct {
+                    socket,
+                    block_stun: false,
+                },
+                flow,
+                TargetAddr::Ip(dst),
+            )
         };
         let (a, first, first_target) = connect().await;
         let (b, second, second_target) = connect().await;
@@ -388,9 +585,10 @@ mod tests {
             flow,
             Session::Proxy(session.unwrap()),
             target,
-            incoming,
+            datagrams(None, incoming),
             tx,
             meter,
+            None,
         ));
         let writer =
             tokio::spawn(async move { while input.send(b"data".to_vec()).await.is_ok() {} });
@@ -445,7 +643,15 @@ mod tests {
         }));
         let (input, incoming) = mpsc::channel(1);
         let (tx, mut replies) = mpsc::channel(1);
-        let relay = relay_session(flow, session, target, incoming, tx, meter);
+        let relay = relay_session(
+            flow,
+            session,
+            target,
+            datagrams(None, incoming),
+            tx,
+            meter,
+            None,
+        );
         let exercise = async {
             for payload in [b"first reply".as_slice(), b"second", b"third reply"] {
                 peer.write_u16(payload.len() as u16).await.unwrap();

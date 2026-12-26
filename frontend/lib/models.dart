@@ -1125,6 +1125,100 @@ String dayLabel(String timestamp) {
       '${two(local.hour)}:${two(local.minute)}';
 }
 
+/// TCP connects and UDP replies are distinct from authenticated h3 probes.
+List<String> transportDiagnostics(
+    Map<String, dynamic> routing, Map<String, dynamic> dns) {
+  final lines = <String>[];
+  void probe(String label, Map data) {
+    const labels = {
+      'passed': '通过',
+      'nameMismatch': '证书名称不符',
+      'expired': '证书过期',
+      'noReply': '无回包',
+      'timeout': '握手超时',
+      'other': '其他错误',
+    };
+    final counts = [
+      for (final entry in labels.entries)
+        if ((data[entry.key] as int) > 0) '${entry.value} ${data[entry.key]}',
+    ];
+    if (counts.isNotEmpty) {
+      lines.add('$label 独立探测  ·  ${counts.join("  ·  ")}');
+    }
+  }
+
+  if (dns['videoTcp'] case final Map tcp) {
+    final v4 = tcp['ipv4'] as int;
+    final v6 = tcp['ipv6'] as int;
+    final failed = tcp['failed'] as int;
+    final slow = tcp['slow'] as int;
+    if (v4 + v6 + failed + slow > 0) {
+      lines.add(
+          'B 站直连 TCP 建连  ·  IPv4 $v4 次  ·  IPv6 $v6 次  ·  失败 $failed 次');
+    }
+    if (slow > 0) {
+      lines.add(
+          'IPv4 建连超过 200 ms 共 $slow 次  ·  IPv6 参与 ${tcp["races"]} 次');
+      lines.add(
+          'TCP 的 AAAA 查询 ${tcp["aaaaQueries"]} 次  ·  缓存命中 ${tcp["aaaaHits"]} 次  ·  无记录 ${tcp["noAaaa"]} 次  ·  查询失败 ${tcp["aaaaErrors"]} 次');
+      if (tcp['policyLimited'] case final int n when n > 0) {
+        lines.add('地址或分流规则限制了 $n 次 TCP 的 IPv6 选择。');
+      }
+      if (tcp['capacityLimited'] case final int n when n > 0) {
+        lines.add('额外的 TCP 建连达到上限 $n 次。');
+      }
+      if (tcp['alternateErrors'] case final int n when n > 0) {
+        lines.add('TCP 的 IPv6 查询或建连出现 $n 次错误。');
+      }
+    }
+  }
+  if (dns['quic'] case final Map q) {
+    final v4 = q['ipv4'] as int;
+    final v6 = q['ipv6'] as int;
+    if (v4 + v6 > 0) {
+      lines.add(
+          'B 站直连 QUIC/443  ·  IPv4 $v4 次  ·  IPv6 $v6 次  ·  命中缓存 ${q["hits"]} 次');
+    }
+    probe('IPv4/443', q['v4'] as Map);
+    probe('IPv6/443', q['v6'] as Map);
+    probe('UDP/486', q['edge486'] as Map);
+    if (q['unverified'] case final int n when n > 0) {
+      lines.add('$n 次未选出通过校验的地址，保留应用原来的 UDP 目标。');
+    }
+    if (q['aaaaQueries'] case final int n when n > 0) {
+      lines.add(
+          'QUIC 额外 AAAA 查询 $n 次  ·  无记录 ${q["noAaaa"]} 次  ·  失败 ${q["aaaaErrors"]} 次');
+    }
+    if (q['policyLimited'] case final int n when n > 0) {
+      lines.add('地址或分流规则限制了 $n 次 IPv6 选择。');
+    }
+    if (q['capacityLimited'] case final int n when n > 0) {
+      lines.add('独立探测达到上限 $n 次，应用流量仍按原规则转发。');
+    }
+  }
+  if (dns['rawUdp'] case final int n when n > 0) {
+    lines.add(
+        'UDP 仅有目标 IP 的会话 $n 条  ·  按同一应用的近期域名收紧分流 ${dns["protectedUdp"]} 条');
+  }
+  if (dns['originOverflow'] case final int n when n > 0) {
+    lines.add('近期域名记录已满，$n 次无法记录新映射。');
+  }
+  if (routing['datagrams'] case final Map u) {
+    if ((u['sent'] as int) > 0 || (u['errors'] as int) > 0) {
+      lines.add(
+          '当前代理链 UDP  ·  已发送 ${u["sent"]} 条会话  ·  有回包 ${u["replied"]} 条  ·  空闲结束仍无回包 ${u["idleNoReply"]} 条  ·  错误 ${u["errors"]} 次');
+    }
+    if (u['lastReplyMs'] case final int ms) {
+      lines.add('最近一次 UDP 首包往返 $ms ms');
+    }
+    probe('代理链 QUIC/443', u['h3'] as Map);
+    if (u['lastH3Ms'] case final int ms) {
+      lines.add('最近一次代理链 QUIC 握手 $ms ms');
+    }
+  }
+  return lines;
+}
+
 /// Where domestic traffic actually goes. A subscription names the services its
 /// author thought of and leaves the rest to the last rule; while that rule is
 /// the proxy, a domestic site is asked to answer an address abroad. The list of
@@ -1192,7 +1286,7 @@ String chinaDirectLabel(ChinaDirect china) {
   if (!china.active) {
     return '国内直连已就绪（${china.entries} 条地址段），重新连接后生效';
   }
-  return '国内直连已启用：${china.entries} 条地址段，命中地址段的 TCP 连接按规则优先级直连';
+  return '国内直连已启用，覆盖 ${china.entries} 条地址段。TCP 和 UDP 按规则优先级直连。';
 }
 
 class WintunStatus {

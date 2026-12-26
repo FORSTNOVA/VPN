@@ -681,7 +681,12 @@ impl ControlPlane {
                 json_resp(
                     StatusCode::OK,
                     json!({"enabled":st.persisted.import_policy == "enabled","running":st.connected,
-                        "rules":subs::active_rules(&st.persisted).map(|r| json!({"source":r,"applied":subs::applied_rule(&st.persisted,r)})).collect::<Vec<_>>()}),
+                        "rules":subs::active_rules(&st.persisted).map(|r| {
+                            match subs::applied_rule(&st.persisted,r,st.persisted.domestic_web) {
+                                Ok(line) => json!({"source":r,"applied":line}),
+                                Err(reason) => json!({"source":r,"applied":null,"reason":reason}),
+                            }
+                        }).collect::<Vec<_>>()}),
                 )
             }
             (Method::GET, "/api/regions") => {
