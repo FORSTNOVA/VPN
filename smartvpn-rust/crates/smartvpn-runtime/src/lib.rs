@@ -1646,14 +1646,25 @@ fn route<P: TunnelDataPlane>(
         }
         ("GET", "/api/subscription/policy") => {
             let doc = store.active_catalog()?;
-            let rules: Vec<_> = doc
-                .rules
-                .iter()
-                .map(|r| json!({"source":r,"applied":r}))
-                .collect();
+            let settings = store.settings()?;
+            #[cfg(feature = "smartvpn-engine")]
+            let preview = |r: &String| {
+                let china = settings["domesticWeb"] == true;
+                let direct = china
+                    || (settings["dnsProtection"] == false
+                        && settings["webRTCProtection"] == false);
+                match smartvpn_engine_core::rule::subscription_rule(r, direct, china, cfg!(windows))
+                {
+                    Ok(line) => json!({"source":r, "applied":line}),
+                    Err(reason) => json!({"source":r, "applied":null, "reason":reason}),
+                }
+            };
+            #[cfg(not(feature = "smartvpn-engine"))]
+            let preview = |r: &String| json!({"source":r,"applied":r});
+            let rules: Vec<_> = doc.rules.iter().map(preview).collect();
             json_reply(
                 200,
-                json!({"rules":rules,"running":plane.status()?.connected,"enabled":store.settings()?["importPolicy"]}),
+                json!({"rules":rules,"running":plane.status()?.connected,"enabled":settings["importPolicy"]}),
             )
         }
         ("POST", "/api/health/patrol") => {

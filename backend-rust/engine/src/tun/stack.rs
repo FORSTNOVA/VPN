@@ -36,6 +36,17 @@ pub(super) struct Flow {
     pub dst: SocketAddr,
     pub(super) tcp: bool,
 }
+impl Flow {
+    /// The pinned socket address is private to the dialer. Keep the original
+    /// destination in the traffic ledger for both TCP and UDP.
+    pub(super) fn reported_target(&self, router: &Router, host: Option<String>) -> TargetAddr {
+        let name = host.or_else(|| router.fake_ip_pool.as_ref()?.lookup(self.dst.ip()));
+        match name {
+            Some(name) => TargetAddr::domain(name, self.dst.port()),
+            None => TargetAddr::Ip(self.dst),
+        }
+    }
+}
 struct Incoming {
     flow: Flow,
     opens: bool,
@@ -365,16 +376,7 @@ async fn relay(flow: Flow, router: &Router, mut stream: DuplexStream) -> io::Res
             action,
             app,
         } => {
-            let destination = host.or_else(|| {
-                router
-                    .fake_ip_pool
-                    .as_ref()
-                    .and_then(|pool| pool.lookup(flow.dst.ip()))
-            });
-            let target = destination.map_or_else(
-                || TargetAddr::Ip(flow.dst),
-                |h| TargetAddr::domain(h, flow.dst.port()),
-            );
+            let target = flow.reported_target(router, host);
             let meter = crate::traffic::Meter::open(router, flow.src, app, false, target, &action);
             let mut remote = crate::traffic::MeteredStream(remote, meter);
             remote.write_all(&prefix).await?;

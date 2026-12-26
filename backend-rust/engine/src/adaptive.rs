@@ -22,6 +22,8 @@ use tokio_util::task::AbortOnDropHandle;
 pub type RuntimeHandle = Handle;
 #[path = "route_quality.rs"]
 mod quality;
+mod datagrams;
+pub(crate) use datagrams::Flow as UdpFlow;
 pub use quality::Tuning;
 use quality::{verified_ip, Dials, ExitGuard};
 
@@ -480,6 +482,8 @@ struct State {
     network: &'static str,
     base: Option<Dialer>,
     dials: HashMap<Vec<String>, Dials>,
+    datagrams: datagrams::Window,
+    path_checks: bool,
     exit: ExitGuard,
     policy: Policy,
     generation: u64,
@@ -628,10 +632,28 @@ impl Optimizer {
 
     /// Freeze the outbound and the accounting path under the same lock.
     pub(crate) fn pin(&self, tag: &str) -> io::Result<Option<Ticket>> {
+        Self::pin_state(&self.0.lock().unwrap(), tag)
+    }
+
+    pub(crate) fn pin_udp(
+        &self,
+        tag: &str,
+        target: &TargetAddr,
+        first: &[u8],
+    ) -> io::Result<Option<(Ticket, UdpFlow)>> {
+        let mut state = self.0.lock().unwrap();
+        let Some(ticket) = Self::pin_state(&state, tag)? else {
+            return Ok(None);
+        };
+        let checks = state.path_checks && ticket.dialer.udp().is_some();
+        let flow = state.datagrams.start(checks, &ticket.dialer, target, first);
+        Ok(Some((ticket, flow)))
+    }
+
+    fn pin_state(s: &State, tag: &str) -> io::Result<Option<Ticket>> {
         if tag != "SmartVPN" {
             return Ok(None);
         }
-        let s = self.0.lock().unwrap();
         s.permit()?;
         let path = if s.path.is_empty() {
             &s.configured
@@ -720,6 +742,7 @@ impl Optimizer {
             keeper.uplink.notify_waiters();
         }
         state.dials.clear();
+        state.datagrams = datagrams::Window::default();
         state.network_epoch = state.network_epoch.wrapping_add(1);
         state.wake.notify_one();
     }
@@ -772,7 +795,7 @@ impl Optimizer {
         let state = self.0.lock().unwrap();
         let fault = state.chain_fault();
         json!({"exit":state.exit.report(),"network":state.network,"generation":state.generation,
-            "active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches,
+            "datagrams":state.datagrams.report(), "active":state.path,"monitoring":state.running,"last":state.status,"events":state.switches,
             "chainIssue":fault.map(|f| f.issue.message()),"chainRetrying":fault.is_some_and(|f| f.retrying)})
     }
 }
@@ -853,6 +876,7 @@ impl Router {
                 + u64::from(!s.configured.is_empty() && s.configured != plan.hops),
             switches: std::mem::take(&mut s.switches),
             configured: plan.hops.clone(),
+            path_checks: plan.path_checks,
             policy: plan.policy,
             active: plan.manual_override.clone().map(|router| Circuit {
                 router,
@@ -942,6 +966,7 @@ async fn recover_manual(router: Weak<Router>, generation: u64, plan: Plan, wake:
         if s.generation != generation {
             return;
         }
+        s.datagrams = datagrams::Window::default();
         s.active = Some(replacement);
         s.maintain_active(&Handle::current());
         r.reset_dns();
@@ -1282,6 +1307,7 @@ async fn monitor(
                     if s.generation != generation {
                         return;
                     }
+                    s.datagrams = datagrams::Window::default();
                     s.active = Some(current.clone());
                     s.maintain_active(&Handle::current());
                     r.reset_dns();
@@ -1662,6 +1688,7 @@ async fn monitor(
                 active = next;
                 current = nodes.remove(&active).unwrap();
                 since = Instant::now();
+                state.datagrams = datagrams::Window::default();
                 state.active = Some(current.clone());
                 state.path = paths[active].clone();
                 state.until = plan

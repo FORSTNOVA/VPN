@@ -145,7 +145,10 @@ fn prepare_profile(req: &Connect, stored: &[Value], secret: &str) -> Result<Valu
     if !ranges.is_empty() {
         let rules = cfg["rules"].as_array_mut().unwrap();
         let end = rules.len() - 1;
-        rules.insert(end, json!("GEOIP,CN,DIRECT"));
+        rules.splice(
+            end..end,
+            smartvpn_engine::domestic::direct_rules().map(Value::String),
+        );
     }
     cfg["smartvpn-china-ranges"] = json!(ranges);
     cfg["smartvpn-block-stun"] = json!(req.config.web_rtc_protection);

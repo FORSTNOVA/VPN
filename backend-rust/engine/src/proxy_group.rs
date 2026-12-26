@@ -21,25 +21,35 @@ type Dialer = Arc<dyn OutboundDialer>;
 pub(crate) struct TestedGroup {
     config: ProbeConfig,
     members: Vec<Dialer>,
-    selected: Mutex<Option<(Instant, usize)>>,
+    tcp: Mutex<Option<(Instant, usize)>>,
+    udp: Mutex<Option<(Instant, usize)>>,
 }
 impl TestedGroup {
     pub(crate) fn new(config: ProbeConfig, members: Vec<Dialer>) -> Self {
         Self {
             config,
             members,
-            selected: Mutex::new(None),
+            tcp: Mutex::new(None),
+            udp: Mutex::new(None),
         }
     }
-    async fn choose(&self) -> io::Result<usize> {
-        let mut selected = self.selected.lock().await;
+    async fn choose(&self, udp: bool) -> io::Result<usize> {
+        // The URL ranks only candidates capable of carrying this transport.
+        // The response is HTTP health, never evidence of a UDP reply.
+        let selected = if udp { &self.udp } else { &self.tcp };
+        let mut selected = selected.lock().await;
         if let Some((at, index)) = *selected {
             if at.elapsed() < self.config.interval {
                 return Ok(index);
             }
         }
         let mut probes = FuturesUnordered::new();
+        let mut done = vec![false; self.members.len()];
         for (index, node) in self.members.iter().enumerate() {
+            if udp && node.udp().is_none() {
+                done[index] = true;
+                continue;
+            }
             let url = &self.config.url;
             probes.push(async move {
                 let result = timeout(Duration::from_secs(5), probe(node, url))
@@ -51,7 +61,6 @@ impl TestedGroup {
         }
         // URLTest uses the first healthy response. An ordered fallback only
         // needs to wait for members that could still outrank the best success.
-        let mut done = vec![false; self.members.len()];
         let mut prefix = 0;
         let mut best = None;
         let mut errors = Vec::new();
@@ -404,9 +413,32 @@ async fn probe(node: &Dialer, url: &http::Uri) -> io::Result<()> {
 }
 impl OutboundDialer for TestedGroup {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
-        Box::pin(async move { self.members[self.choose().await?].dial_tcp(target).await })
+        Box::pin(async move {
+            self.members[self.choose(false).await?]
+                .dial_tcp(target)
+                .await
+        })
+    }
+    fn udp(&self) -> Option<&dyn crate::dialer::OutboundUdpDialer> {
+        self.members
+            .iter()
+            .any(|m| m.udp().is_some())
+            .then_some(self)
     }
 }
+
+impl crate::dialer::OutboundUdpDialer for TestedGroup {
+    fn dial_udp(&self) -> BoxFuture<'_, io::Result<Box<dyn crate::dialer::UdpPacketSocket>>> {
+        Box::pin(async move {
+            self.members[self.choose(true).await?]
+                .udp()
+                .expect("selected UDP-capable member")
+                .dial_udp()
+                .await
+        })
+    }
+}
+
 pub(crate) struct Reject;
 impl OutboundDialer for Reject {
     fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, io::Result<BoxedStream>> {
@@ -829,9 +861,56 @@ mod failover_test {
                 ],
             );
             let started = Instant::now();
-            assert_eq!(group.choose().await.unwrap(), expected);
+            assert_eq!(group.choose(false).await.unwrap(), expected);
             assert_eq!(started.elapsed(), Duration::from_millis(elapsed));
-            assert_eq!(group.choose().now_or_never().unwrap().unwrap(), expected);
+            assert_eq!(
+                group.choose(false).now_or_never().unwrap().unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn imported_group_cannot_reuse_a_tcp_only_winner_for_udp() {
+        struct Both(Delayed);
+        impl OutboundDialer for Both {
+            fn dial_tcp<'a>(
+                &'a self,
+                peer: &'a TargetAddr,
+            ) -> BoxFuture<'a, io::Result<BoxedStream>> {
+                self.0.dial_tcp(peer)
+            }
+            fn udp(&self) -> Option<&dyn crate::dialer::OutboundUdpDialer> {
+                Some(self)
+            }
+        }
+        impl crate::dialer::OutboundUdpDialer for Both {
+            fn dial_udp(
+                &self,
+            ) -> BoxFuture<'_, io::Result<Box<dyn crate::dialer::UdpPacketSocket>>> {
+                Box::pin(async { Err(io::Error::other("member UDP dial failed")) })
+            }
+        }
+        for fastest in [false, true] {
+            let cfg = ProbeConfig {
+                url: "http://fixture.test/".parse().unwrap(),
+                interval: HEALTH_TTL,
+                fastest,
+            };
+            let tcp: Dialer = Arc::new(Delayed(Duration::from_millis(1)));
+            let group = TestedGroup::new(
+                cfg.clone(),
+                vec![
+                    tcp.clone(),
+                    Arc::new(Both(Delayed(Duration::from_millis(5)))),
+                ],
+            );
+            assert_eq!(group.choose(false).await.unwrap(), 0);
+            assert_eq!(group.choose(true).await.unwrap(), 1);
+            assert_eq!(group.choose(false).now_or_never().unwrap().unwrap(), 0);
+            let error = group.udp().unwrap().dial_udp().await.err().unwrap();
+            assert_eq!(error.to_string(), "member UDP dial failed");
+            assert!(TestedGroup::new(cfg, vec![tcp]).udp().is_none());
         }
     }
 

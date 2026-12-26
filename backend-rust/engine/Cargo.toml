@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 ipnet = "2"
+regex = "1"
 boring-noise = { git = "https://github.com/Watfaq/boring-noise.git", rev = "9ddf1b5", default-features = false, features = ["ring"] }
 futures-channel = { version = "0.3", features = ["sink"] }
 tokio-smoltcp = "0.7"

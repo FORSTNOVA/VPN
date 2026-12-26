@@ -469,7 +469,8 @@ extension _ConnectPage on _HomePageState {
           if (tunMode || _androidOverview) ...[
             _RoutingSetting(
               label: '国内加速',
-              tooltip: '国内服务的 TCP 连接直连。开启时同时启用两项防泄露保护。',
+              tooltip:
+                  '国内 TCP 和 UDP 按规则直连。B 站视频的 TCP（443、4483）和 QUIC（443）按域名选择 IPv4 或 IPv6。开启后同时启用 DNS 和 WebRTC 防泄露保护。',
               selected: _domesticWeb,
               connected: _connected,
               onChanged: editable
@@ -479,7 +480,7 @@ extension _ConnectPage on _HomePageState {
             ),
             _RoutingSetting(
               label: 'WebRTC 防泄露',
-              tooltip: '公网 UDP 经节点中继，节点不支持时阻断。',
+              tooltip: '限制常用 STUN 端口，拦截直连的 STUN 探测，其他 UDP 遵循分流规则。',
               selected: _webRTCProtection,
               connected: _connected,
               onChanged: editable

@@ -118,8 +118,10 @@ impl SiteRoute {
     pub fn clash_rule(&self, index: usize) -> String {
         let target = self.target(index);
         match self.host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => format!("IP-CIDR,{ip}/32,{target}"),
-            Ok(IpAddr::V6(ip)) => format!("IP-CIDR6,{ip}/128,{target}"),
+            // A literal site must not trigger DNS for every other website before
+            // an explicit domain or process rule gets a chance to match.
+            Ok(IpAddr::V4(ip)) => format!("IP-CIDR,{ip}/32,{target},no-resolve"),
+            Ok(IpAddr::V6(ip)) => format!("IP-CIDR6,{ip}/128,{target},no-resolve"),
             Err(_) => {
                 let kind = if self.include_subdomains {
                     "DOMAIN-SUFFIX"
@@ -128,6 +130,31 @@ impl SiteRoute {
                 };
                 format!("{kind},{},{target}", self.host)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_sites_match_known_addresses_without_initiating_dns() {
+        for (host, expected) in [
+            ("192.0.2.1", "IP-CIDR,192.0.2.1/32,SmartVPN,no-resolve"),
+            (
+                "2001:db8::1",
+                "IP-CIDR6,2001:db8::1/128,SmartVPN,no-resolve",
+            ),
+            ("example.test", "DOMAIN,example.test,SmartVPN"),
+        ] {
+            let site = SiteRoute {
+                host: host.into(),
+                target_nodes: Vec::new(),
+                action: Action::Proxy,
+                include_subdomains: false,
+            };
+            assert_eq!(site.clash_rule(0), expected);
         }
     }
 }

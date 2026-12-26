@@ -257,13 +257,21 @@ proxy-groups:
  - {name: usable, type: select, proxies: [chain, empty, missing, working]}
  - {name: block, type: select, proxies: [legacy, REJECT, DIRECT]}
 rules:
- - GEOSITE,cn,missing
- - RULE-SET,regions,missing
- - GEOIP,CN,missing
  - PROCESS-NAME,test,block
  - GEOIP,LAN,DIRECT,no-resolve
  - MATCH,usable
 "#;
+    for unsupported in [
+        "GEOSITE,cn,missing",
+        "RULE-SET,regions,missing",
+        "GEOIP,CN,missing",
+    ] {
+        let bad = yaml.replace("PROCESS-NAME,test,block", unsupported);
+        assert!(
+            build_router_from_clash_yaml(&bad, None).is_err(),
+            "{unsupported}"
+        );
+    }
     let set = build_router_from_clash_yaml(yaml, None).unwrap().router;
     for addr in [
         "10.2.3.4",

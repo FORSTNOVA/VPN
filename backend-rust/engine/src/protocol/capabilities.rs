@@ -51,17 +51,71 @@ async fn ntp(node: &dyn OutboundUdpDialer) -> io::Result<()> {
 }
 
 async fn quic(node: &dyn OutboundDialer) -> io::Result<()> {
+    let target = TargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 443)));
+    quic_to(node, target, "cloudflare-dns.com", None).await
+}
+
+async fn quic_to(
+    node: &dyn OutboundDialer,
+    target: TargetAddr,
+    name: &str,
+    exchange: Option<Arc<quic_relay::FirstExchange>>,
+) -> io::Result<()> {
     // Quinn writes only to loopback. The relay sends every public datagram via this node.
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     socket.set_nonblocking(true)?;
-    let target = TargetAddr::Ip(SocketAddr::from(([1, 1, 1, 1], 443)));
-    let (peer, _relay) = quic_relay::open_relay(node, target, socket.local_addr()?).await?;
+    let (peer, pump) =
+        quic_relay::prepare_relay(node, target, socket.local_addr()?, exchange).await?;
     let endpoint = quinn::Endpoint::new(
         Default::default(),
         None,
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
+    tokio::select! {
+        result = verify_h3(&endpoint, peer, name) => result,
+        result = pump => {
+            result?;
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof,"QUIC probe relay closed"))
+        }
+    }
+}
+
+/// Independent check on the selected outbound. The request has no application data.
+pub(crate) async fn path_h3(
+    node: &dyn OutboundDialer,
+    name: &str,
+) -> Result<(), crate::family::Failure> {
+    use crate::family::{classify, Failure};
+    use futures_util::FutureExt;
+    let first = Arc::new(quic_relay::FirstExchange::default());
+    let target = TargetAddr::domain(name, 443);
+    let check = quic_to(node, target, name, Some(first.clone()));
+    match timeout(Duration::from_secs(5), check).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            let failure = classify(&e);
+            if failure == Failure::Other {
+                eprintln!("proxy h3 probe failed: {e}");
+            }
+            Err(failure)
+        }
+        Err(_) if first.replied.load(std::sync::atomic::Ordering::Acquire) => {
+            Err(Failure::TimedOut)
+        }
+        Err(_) if first.sent.notified().now_or_never().is_some() => Err(Failure::NoReply),
+        Err(_) => {
+            eprintln!("proxy h3 probe timed out before the first UDP send");
+            Err(Failure::Other)
+        }
+    }
+}
+
+pub(crate) async fn verify_h3(
+    endpoint: &quinn::Endpoint,
+    peer: SocketAddr,
+    name: &str,
+) -> io::Result<()> {
     let tls = client_config(&TlsConfig {
         alpn: vec![b"h3".to_vec()],
         ..Default::default()
@@ -70,7 +124,7 @@ async fn quic(node: &dyn OutboundDialer) -> io::Result<()> {
         quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let connection = endpoint
-        .connect_with(cfg, peer, "cloudflare-dns.com")
+        .connect_with(cfg, peer, name)
         .map_err(io::Error::other)?
         .await
         .map_err(io::Error::other)?;

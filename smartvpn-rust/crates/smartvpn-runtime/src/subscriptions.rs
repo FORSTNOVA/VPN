@@ -2,10 +2,7 @@ use crate::{http, node, store::Store};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
-};
+use std::{collections::HashSet, fs};
 
 use {http_uri, yaml_serde};
 #[path = "../../../../shared/subscription_catalog.rs"]
@@ -42,6 +39,14 @@ fn parse_subscription(text: &str) -> Result<Catalog> {
     })
 }
 
+#[cfg(feature = "smartvpn-engine")]
+fn parse_with(text: &str, validate: impl Fn(Value) -> Result<Value>) -> Result<Catalog> {
+    // Retain each original expression for the native preview, including its
+    // rejection reason. Configuration and preview use the same engine parser.
+    catalog::parse(text, true, validate)
+}
+
+#[cfg(not(feature = "smartvpn-engine"))]
 fn parse_with(text: &str, validate: impl Fn(Value) -> Result<Value>) -> Result<Catalog> {
     let mut catalog = catalog::parse(text, false, validate)?;
     catalog.rules = catalog.rules.into_iter().filter_map(|raw| {
@@ -510,12 +515,17 @@ impl Store {
                 n["name"] = Value::String(unique);
                 doc.proxies.push(n);
             }
-            let mut renamed = BTreeMap::new();
+            #[cfg(not(feature = "smartvpn-engine"))]
+            let mut renamed = std::collections::BTreeMap::new();
             for (name, provider) in cached.rule_providers {
                 let key = format!("source-{index}-{name}");
+                #[cfg(not(feature = "smartvpn-engine"))]
                 renamed.insert(name, key.clone());
                 doc.rule_providers.insert(key, provider);
             }
+            #[cfg(feature = "smartvpn-engine")]
+            doc.rules.extend(cached.rules);
+            #[cfg(not(feature = "smartvpn-engine"))]
             doc.rules.extend(cached.rules.iter().filter_map(|raw| {
                 crate::config::import_rule(raw, |name| renamed.get(name).cloned())
                     .map(|rule| rule.line)
@@ -782,10 +792,16 @@ mod tests {
         ] {
             rules.push(json!(bad));
         }
+        #[cfg(feature = "smartvpn-engine")]
+        assert!(parse(&json!({"proxies":nodes,"rules":[null]}).to_string()).is_err());
+        #[cfg(not(feature = "smartvpn-engine"))]
         rules.push(Value::Null);
         let doc = parse(&json!({"proxies":nodes,"rules":rules,"rule-providers":defs}).to_string())
             .unwrap();
+        #[cfg(not(feature = "smartvpn-engine"))]
         assert_eq!(doc.rules, valid.map(|(_, out)| out));
+        #[cfg(feature = "smartvpn-engine")]
+        assert_eq!(json!(doc.rules), json!(rules));
         assert_eq!(doc.rule_providers.len(), 4);
         for (name, provider) in &doc.rule_providers {
             assert_eq!(
@@ -832,16 +848,34 @@ mod tests {
                 }
                 assert_eq!(rules.last().unwrap(), "MATCH,SmartVPN");
                 assert_eq!(rules.contains(&json!("GEOIP,CN,DIRECT")), domestic);
-                assert_eq!(
-                    rules.contains(&json!(if android { "DOMAIN-SUFFIX,bilibili.com,DIRECT" } else { "AND,((NETWORK,TCP),(DOMAIN-SUFFIX,bilibili.com)),DIRECT" })),
-                    domestic
-                );
+                assert!(!rules.iter().any(|r| {
+                    let line = r.as_str().unwrap();
+                    line.starts_with("AND,((NETWORK,TCP),(DOMAIN-SUFFIX,")
+                        || line.contains("(DST-PORT,443),(RULE-SET,SmartVPNChina)")
+                }));
+                #[cfg(feature = "smartvpn-engine")]
+                {
+                    assert!(rules.contains(&json!("NETWORK,UDP,SmartVPN")));
+                    assert!(rules.contains(&json!("DST-PORT,42/80-85/100:200,REJECT")));
+                    let issues = cfg["smartvpn-policy-issues"].as_object().unwrap();
+                    for (i, line) in doc.rules.iter().enumerate() {
+                        if i >= valid.len() || line.contains("RULE-SET") {
+                            assert!(issues[&i.to_string()].is_string(), "no reason for {line}");
+                        }
+                    }
+                    assert!(!rules
+                        .iter()
+                        .any(|r| r.as_str().unwrap().contains("RULE-SET,")));
+                }
                 let china = if android {
                     "RULE-SET,SmartVPNChina,DIRECT,no-resolve"
                 } else {
-                    "AND,((NETWORK,TCP),(RULE-SET,SmartVPNChina)),DIRECT"
+                    "RULE-SET,SmartVPNChina,DIRECT"
                 };
-                assert_eq!(rules.contains(&json!(china)), domestic);
+                assert_eq!(
+                    rules.contains(&json!(china)),
+                    domestic && !cfg!(feature = "smartvpn-engine")
+                );
                 assert_eq!(
                     cfg["dns"]["default-nameserver"],
                     json!(["223.5.5.5", "119.29.29.29"])

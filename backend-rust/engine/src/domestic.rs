@@ -10,6 +10,24 @@ use hyper_util::rt::TokioIo;
 use std::{io, net::IpAddr, sync::Mutex, time::Duration};
 use tokio::time::timeout;
 
+const VIDEO_SUFFIXES: [&str; 3] = ["edge.mountaintoys.cn", "bilivideo.cn", "bilivideo.com"];
+
+pub(crate) fn video_origin(name: &str) -> bool {
+    VIDEO_SUFFIXES.iter().any(|suffix| {
+        name.strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    })
+}
+
+/// Append after site, application and subscription rules on both platforms.
+/// Bilibili hands playback off to independent hosts outside bilibili.com.
+pub fn direct_rules() -> impl Iterator<Item = String> {
+    VIDEO_SUFFIXES
+        .into_iter()
+        .map(|suffix| format!("DOMAIN-SUFFIX,{suffix},DIRECT"))
+        .chain(std::iter::once("GEOIP,CN,DIRECT".to_owned()))
+}
+
 pub fn prefix(line: &str) -> io::Result<(IpAddr, u8)> {
     let invalid = || {
         io::Error::new(
@@ -82,14 +100,18 @@ impl Ranges {
     }
 }
 
-fn domestic_dns(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    include_str!("../../../backend/domestic_dns_suffixes.txt")
-        .split_whitespace()
-        .any(|suffix| {
-            name.strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-        })
+/// The router normalizes the name once for both policy and cache lookup.
+pub(crate) fn domestic_dns(name: &str) -> bool {
+    use std::{collections::HashSet, sync::LazyLock};
+    static SUFFIXES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        include_str!("../../../backend/domestic_dns_suffixes.txt")
+            .split_whitespace()
+            .collect()
+    });
+    std::iter::successors(Some(name), |suffix| {
+        suffix.split_once('.').map(|(_, tail)| tail)
+    })
+    .any(|suffix| SUFFIXES.contains(suffix))
 }
 
 type Sender = SendRequest<Empty<Bytes>>;
@@ -134,6 +156,9 @@ struct Ranking {
     failures: u64,
     hedges: u64,
     elapsed_ms: u64,
+    direct_queries: u64,
+    direct_failures: u64,
+    direct_elapsed_ms: u64,
 }
 
 impl Ranking {
@@ -184,17 +209,18 @@ async fn race<T>(
 impl DohClient {
     pub(crate) fn report(&self) -> serde_json::Value {
         let r = self.ranking.lock().unwrap();
-        serde_json::json!({"queries":r.queries,"failures":r.failures,"hedges":r.hedges,
-            "latencyMs":r.elapsed_ms.checked_div(r.queries).unwrap_or(0),"upstreamMs":r.cost})
+        serde_json::json!({
+            "queries":r.queries, "failures":r.failures, "hedges":r.hedges,
+            "latencyMs":r.elapsed_ms.checked_div(r.queries).unwrap_or(0), "upstreamMs":r.cost,
+            "directQueries":r.direct_queries, "directFailures":r.direct_failures,
+            "directLatencyMs":r.direct_elapsed_ms.checked_div(r.direct_queries)
+        })
     }
 
-    pub(crate) async fn adaptive_address(
-        &self,
-        dialer: &dyn OutboundDialer,
-        name: &str,
-        delay: Duration,
-    ) -> io::Result<(IpAddr, u32)> {
-        self.resolve(dialer, name, delay, true).await
+    pub(crate) async fn direct_ipv6(&self, name: &str) -> io::Result<(IpAddr, u32)> {
+        self.domestic
+            .lookup_types(&DirectDialer, name, &self.tls, &[28])
+            .await
     }
 
     pub(crate) async fn resolve(
@@ -202,11 +228,11 @@ impl DohClient {
         dialer: &dyn OutboundDialer,
         name: &str,
         delay: Duration,
-        allow_domestic: bool,
+        direct: bool,
     ) -> io::Result<(IpAddr, u32)> {
         let start = std::time::Instant::now();
-        let result = if allow_domestic && domestic_dns(name) {
-            self.encrypted_address(dialer, name).await
+        let result = if direct {
+            self.domestic.lookup(&DirectDialer, name, &self.tls).await
         } else {
             let primary = self.ranking.lock().unwrap().first();
             let query = |index: usize| async move {
@@ -234,23 +260,26 @@ impl DohClient {
             })
             .await
         };
+        let elapsed = start.elapsed().as_millis() as u64;
         let mut rank = self.ranking.lock().unwrap();
         rank.queries += 1;
         rank.failures += u64::from(result.is_err());
-        rank.elapsed_ms += start.elapsed().as_millis() as u64;
+        rank.elapsed_ms += elapsed;
+        if direct {
+            rank.direct_queries += 1;
+            rank.direct_failures += u64::from(result.is_err());
+            rank.direct_elapsed_ms += elapsed;
+        }
         result
     }
 
-    pub(crate) async fn encrypted_address(
+    #[cfg(test)]
+    async fn encrypted_address(
         &self,
         dialer: &dyn OutboundDialer,
         name: &str,
     ) -> io::Result<(IpAddr, u32)> {
-        if domestic_dns(name) {
-            self.domestic.lookup(&DirectDialer, name, &self.tls).await
-        } else {
-            self.overseas.lookup(dialer, name, &self.tls).await
-        }
+        self.overseas.lookup(dialer, name, &self.tls).await
     }
 }
 
@@ -593,7 +622,7 @@ pub(crate) mod tests {
         let downstream = async {
             for name in ["hedge.test", "second.test"] {
                 let (ip, ttl) = client
-                    .adaptive_address(server.as_ref(), name, Duration::from_millis(200))
+                    .resolve(server.as_ref(), name, Duration::from_millis(200), false)
                     .await
                     .unwrap();
                 assert_eq!(ip.to_string(), "192.0.2.99");
@@ -853,7 +882,13 @@ pub(crate) mod tests {
 
     #[test]
     fn domestic_resolver_uses_whole_labels() {
-        for name in ["WWW.BAIDU.COM.", "example.cn", "baidu.com"] {
+        for name in [
+            "www.baidu.com",
+            "example.cn",
+            "baidu.com",
+            "edge.mountaintoys.cn",
+            "bilivideo.com",
+        ] {
             assert!(super::domestic_dns(name));
         }
         for name in ["notbaidu.com", "baidu.com.example.org"] {

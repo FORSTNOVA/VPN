@@ -303,7 +303,26 @@ pub(crate) fn uses_protected_dns() -> io::Result<bool> {
         })
 }
 
-pub(crate) async fn resolve_endpoint(endpoint: (&str, u16)) -> io::Result<std::vec::IntoIter<SocketAddr>> {
+/// Use the same protected egress for relayed data and independent direct probes.
+pub(crate) fn direct_udp_socket(peer: std::net::IpAddr) -> io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })?;
+    socket.set_nonblocking(true)?;
+    #[cfg(unix)]
+    protect_socket_fd(std::os::fd::AsRawFd::as_raw_fd(&socket))?;
+    #[cfg(windows)]
+    if !peer.is_loopback() {
+        bind_windows_egress(&socket, peer)?;
+    }
+    Ok(socket)
+}
+
+pub(crate) async fn resolve_endpoint(
+    endpoint: (&str, u16),
+) -> io::Result<std::vec::IntoIter<SocketAddr>> {
     resolve(endpoint, Endpoint::Destination).await
 }
 
