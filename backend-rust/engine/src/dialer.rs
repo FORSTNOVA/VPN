@@ -221,6 +221,85 @@ enum Endpoint {
     ProxyServer,
 }
 
+/// Only the socket owner knows whether the peer is the selected proxy or
+/// the application's resolved destination. Never infer that from a TUN IP.
+#[derive(Debug)]
+pub(crate) enum ConnectFailure {
+    LoopbackRefused(io::Error),
+    Proxy(io::Error),
+}
+
+impl ConnectFailure {
+    pub(crate) fn direct(peer: SocketAddr, error: io::Error) -> io::Error {
+        if error.kind() == io::ErrorKind::ConnectionRefused
+            && peer.ip().to_canonical().is_loopback()
+        {
+            io::Error::new(error.kind(), Self::LoopbackRefused(error))
+        } else {
+            error
+        }
+    }
+
+    pub(crate) fn get(error: &io::Error) -> Option<&Self> {
+        let inner = error.get_ref()?;
+        if let Some(detail) = inner.downcast_ref::<DialSummary>() {
+            Self::get(&detail.source)
+        } else if let Some(shared) = inner.downcast_ref::<Arc<io::Error>>() {
+            // A pooled handshake can deliver the same failure to several flows.
+            Self::get(shared)
+        } else {
+            inner.downcast_ref()
+        }
+    }
+
+    pub(crate) fn is_local(error: &io::Error) -> bool {
+        matches!(Self::get(error), Some(Self::LoopbackRefused(_)))
+    }
+
+    fn cause(&self) -> &io::Error {
+        match self {
+            Self::LoopbackRefused(e) | Self::Proxy(e) => e,
+        }
+    }
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.cause(), f)
+    }
+}
+
+impl std::error::Error for ConnectFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause())
+    }
+}
+
+/// Retain the final dial's typed cause when reporting multiple attempts.
+#[derive(Debug)]
+pub(crate) struct DialSummary {
+    message: String,
+    source: io::Error,
+}
+
+impl DialSummary {
+    pub(crate) fn wrap(message: String, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), Self { message, source })
+    }
+}
+
+impl fmt::Display for DialSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DialSummary {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 impl Uplink {
     pub const IDLE: Self = Self {
         protect: None,
@@ -366,13 +445,16 @@ async fn connect_with_timeout(
 
 // Prefer IPv4 while preserving resolver order within each family.
 // Socket setup errors are fatal. Only connection failures advance to the next address.
-async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::Result<TcpStream> {
+async fn connect_addresses(
+    addresses: impl Iterator<Item = SocketAddr>,
+    endpoint: Endpoint,
+) -> io::Result<TcpStream> {
     let mut addresses: Vec<_> = addresses.collect();
     addresses.sort_by_key(SocketAddr::is_ipv6);
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
-    let mut error = io::Error::new(io::ErrorKind::InvalidInput, "no TCP target addresses");
+    let mut failed = None;
     for addr in addresses {
         let socket = socket2::Socket::new(
             socket2::Domain::for_address(addr),
@@ -388,10 +470,16 @@ async fn connect_addresses(addresses: impl Iterator<Item = SocketAddr>) -> io::R
         let socket = TcpSocket::from_std_stream(socket.into());
         match connect_with_timeout(addr, socket.connect(addr)).await {
             Ok(stream) => return Ok(stream),
-            Err(err) => error = err,
+            Err(err) => failed = Some((addr, err)),
         }
     }
-    Err(error)
+    // Report one final failure per dial, never a losing address on a successful dial.
+    let (addr, error) = failed
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no TCP target addresses"))?;
+    Err(match endpoint {
+        Endpoint::Destination => ConnectFailure::direct(addr, error),
+        Endpoint::ProxyServer => io::Error::new(error.kind(), ConnectFailure::Proxy(error)),
+    })
 }
 
 /// Direct TCP dialer connecting straight to the target address.
@@ -419,9 +507,9 @@ impl OutboundDialer for ProxyConnector {
 
 async fn dial_socket(target: &TargetAddr, endpoint: Endpoint) -> io::Result<BoxedStream> {
     let stream = match target {
-        TargetAddr::Ip(addr) => connect_addresses(std::iter::once(*addr)).await?,
+        TargetAddr::Ip(addr) => connect_addresses(std::iter::once(*addr), endpoint).await?,
         TargetAddr::Domain(host, port) => {
-            connect_addresses(resolve((host, *port), endpoint).await?).await?
+            connect_addresses(resolve((host, *port), endpoint).await?, endpoint).await?
         }
     };
     stream.set_nodelay(true)?;
@@ -561,7 +649,9 @@ mod tests {
         let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addresses = [&ipv6, &first, &second].map(|s| s.local_addr().unwrap());
-        let stream = connect_addresses(addresses.into_iter()).await.unwrap();
+        let stream = connect_addresses(addresses.into_iter(), Endpoint::Destination)
+            .await
+            .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), addresses[1]);
         assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
     }

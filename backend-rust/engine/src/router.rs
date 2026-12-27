@@ -619,7 +619,7 @@ impl Router {
             if let RuleAction::Proxy(tag) = action {
                 if let Some(ticket) = self.adaptive.pin(tag)? {
                     let result = ticket.dialer.dial_tcp(&destination).await;
-                    self.adaptive.outcome(&ticket, result.is_ok());
+                    self.adaptive.outcome(&ticket, &result);
                     return Ok(RouteResult::Connected {
                         action: RuleAction::Proxy(ticket.label()),
                         stream: result?,
@@ -1125,6 +1125,92 @@ mod domestic_tests {
             .await
             .unwrap();
         assert_eq!(mixed.target, TargetAddr::domain("fixture.test", 443));
+    }
+
+    #[tokio::test]
+    async fn refused_fake_ip_and_proxy_on_the_same_socket_have_distinct_diagnostics() {
+        use crate::tun::TunnelHealth;
+        // Reserve an ephemeral port without listening, so no external service is contacted.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer = socket.local_addr().unwrap();
+        let pool = Arc::new(FakeIpPool::default());
+        let name = "local-service.test";
+        let direct = TargetAddr::Ip((pool.allocate(name), peer.port()).into());
+        let proxied = TargetAddr::domain("through-chain.test", 443);
+        let rules = RuleSet::from_clash_lines(
+            &[
+                "DOMAIN,through-chain.test,chain",
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+                "GEOIP,CN,DIRECT",
+                "MATCH,chain",
+            ],
+            crate::domestic::Ranges::new(&["192.0.2.0/24".into()]).unwrap(),
+        )
+        .unwrap();
+        // The second hop shares its setup result across flows. A failed SOCKS
+        // control socket must retain its OS code and role through that pool.
+        let chain = build_dialer(&NodeSpec::Chain(vec![
+            NodeSpec::Socks5(TargetAddr::Ip(peer), None),
+            NodeSpec::Hysteria2(Hysteria2Config {
+                server: TargetAddr::domain("second-hop.test", 443),
+                password: "fixture".into(),
+                sni: None,
+                insecure: false,
+                keepalive: true,
+                up_mbps: 0,
+                down_mbps: 0,
+                obfs_salamander: None,
+                hop_ports: vec![],
+            }),
+        ]))
+        .unwrap();
+        let mut router = Router::new(rules, HashMap::from([("chain".into(), chain)]));
+        router.fake_ip_pool = Some(pool);
+        router.classification_proxy = Some(Arc::new(crate::proxy_group::Reject));
+        let cache = router.classification_cache.lock().unwrap().clone();
+        cache.lock().unwrap().answers.insert(
+            DnsKey::new(name, false),
+            Answer {
+                ip: peer.ip(),
+                until: Instant::now() + Duration::from_secs(60),
+                refresh: Instant::now() + Duration::from_secs(45),
+                hits: 0,
+            },
+        );
+        let src = "198.18.0.1:44001".parse().unwrap();
+        let (local, proxy, concurrent) = tokio::join!(
+            router.dial_metered(src, &direct, None, None),
+            router.dial_metered(src, &proxied, None, None),
+            router.dial_metered(src, &proxied, None, None),
+        );
+        let health = TunnelHealth::default();
+        for result in [local, proxy, concurrent] {
+            let Err(error) = result else {
+                panic!("unexpected connection")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+            health.remote_error(&error);
+        }
+        let report = health.report();
+        assert_eq!(report["refusedConnections"], 3);
+        assert_eq!(report["localRefusedConnections"], 1);
+        assert_eq!(report["proxyRefusedConnections"], 2);
+        assert_eq!(report["proxyConnectFailures"], 2);
+        assert_eq!(report["remoteRefusedConnections"], 0);
+        assert_eq!(report["events"][0]["code"], "proxy_refused");
+        assert_eq!(report["events"][1]["code"], "local_refused");
+        for event in report["events"].as_array().unwrap() {
+            let os = event["os"].as_i64().unwrap() as i32;
+            assert_eq!(
+                io::Error::from_raw_os_error(os).kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        }
+        let replay = health.replay();
+        assert_eq!(replay["captures"].as_array().unwrap().len(), 1);
+        assert_eq!(replay["captures"][0]["cause"], "proxy");
+        assert_eq!(replay["captures"][0]["confidence"], "high");
     }
 
     #[tokio::test]

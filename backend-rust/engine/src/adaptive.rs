@@ -2,8 +2,8 @@
 //! A monitor owns no tunnel resources and never holds a control-plane lock over I/O.
 use crate::{
     dialer::{
-        BoxFuture, BoxedStream, ChainFault, ChainIssue, OutboundDialer, OutboundUdpDialer,
-        TargetAddr, UdpPacketSocket,
+        BoxFuture, BoxedStream, ChainFault, ChainIssue, ConnectFailure, OutboundDialer,
+        OutboundUdpDialer, TargetAddr, UdpPacketSocket,
     },
     hop_trace::{explicit_router, resolve_path},
     router::Router,
@@ -668,10 +668,18 @@ impl Optimizer {
             path: path.clone(),
         }))
     }
-    pub(crate) fn outcome(&self, ticket: &Ticket, ok: bool) {
+    pub(crate) fn outcome(&self, ticket: &Ticket, result: &io::Result<BoxedStream>) {
+        // A policy group may select DIRECT. A closed local application port
+        // provides no evidence about the quality of the pinned path.
+        if result.as_ref().is_err_and(ConnectFailure::is_local) {
+            return;
+        }
         let mut s = self.0.lock().unwrap();
         if s.running && ticket.generation == s.generation && ticket.epoch == s.network_epoch {
-            s.dials.entry(ticket.path.clone()).or_default().note(ok);
+            s.dials
+                .entry(ticket.path.clone())
+                .or_default()
+                .note(result.is_ok());
         }
     }
     /// The TUN worker may receive traffic before the control plane has loaded
@@ -1736,6 +1744,35 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn loopback_failures_do_not_enter_the_chain_dial_window() {
+        let optimizer = Optimizer(Mutex::new(State {
+            running: true,
+            base: Some(Arc::new(crate::dialer::DirectDialer)),
+            configured: vec!["policy".to_owned()],
+            ..Default::default()
+        }));
+        let ticket = optimizer.pin("SmartVPN").unwrap().unwrap();
+        let local = Err(ConnectFailure::direct(
+            "[::1]:14016".parse().unwrap(),
+            io::ErrorKind::ConnectionRefused.into(),
+        ));
+        for _ in 0..27 {
+            optimizer.outcome(&ticket, &local);
+        }
+        assert!(optimizer.0.lock().unwrap().dials.is_empty());
+
+        let proxy = Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            ConnectFailure::Proxy(io::ErrorKind::ConnectionRefused.into()),
+        ));
+        optimizer.outcome(&ticket, &proxy);
+        let state = optimizer.0.lock().unwrap();
+        assert_eq!(state.dials[&ticket.path].summary(), (0, 1));
+        assert_eq!(state.dials[&ticket.path].penalty(1000), 0.);
+    }
+
     fn plan(mode: Mode) -> Plan {
         Plan {
             policy: Policy {

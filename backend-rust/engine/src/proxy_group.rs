@@ -1,5 +1,5 @@
 use crate::{
-    dialer::{BoxFuture, BoxedStream, OutboundDialer, TargetAddr},
+    dialer::{BoxFuture, BoxedStream, ConnectFailure, DialSummary, OutboundDialer, TargetAddr},
     transport::tls::{connect_tls, TlsConfig},
 };
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
@@ -579,6 +579,7 @@ impl OrderedFailover {
         udp: bool,
     ) -> io::Result<T> {
         let mut errors = Vec::new();
+        let mut last_dial = None;
         let mut checks = FuturesUnordered::new();
         let mut ranked = BinaryHeap::new();
         for (i, member) in self
@@ -637,9 +638,9 @@ impl OrderedFailover {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
-            // Expire only this sample. A destination-specific failure does not
-            // prove the whole hop is down or invalidate a newer successful check.
-            {
+            // A closed loopback destination says nothing about this member.
+            // Keep both the cached probe and any newer successful check.
+            if !ConnectFailure::is_local(&error) {
                 let mut health = member.health.lock().unwrap();
                 if health.as_ref().is_some_and(|h| h.until == until) {
                     *health = None;
@@ -652,11 +653,13 @@ impl OrderedFailover {
                 i + 1
             ));
             errors.push(format!("member {}: {error}", i + 1));
+            last_dial = Some(error);
         }
-        Err(io::Error::other(format!(
-            "hop has no available member: {}",
-            errors.join(", ")
-        )))
+        let summary = format!("hop has no available member: {}", errors.join(", "));
+        Err(match last_dial {
+            Some(error) => DialSummary::wrap(summary, error),
+            None => io::Error::other(summary),
+        })
     }
 }
 
@@ -1239,30 +1242,32 @@ mod failover_test {
     }
 
     #[tokio::test]
-    async fn refused_destination_does_not_disable_the_member_for_other_targets() {
+    async fn loopback_refusal_preserves_the_member_probe_and_typed_cause() {
         let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", health.local_addr().unwrap())
             .parse()
             .unwrap();
         let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
         let respond = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut client, _) = health.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(client.read_u8().await.unwrap());
-                }
-                client
-                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
-                    .await
-                    .unwrap();
+            let (mut client, _) = health.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(client.read_u8().await.unwrap());
             }
+            client
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
         });
         let group = OrderedFailover::new(vec![Arc::new(DirectDialer)], url, Duration::from_secs(2));
-        assert!(group.dial_tcp(&TargetAddr::Ip(closed_addr)).await.is_err());
+        let Err(error) = group.dial_tcp(&TargetAddr::Ip(closed_addr)).await else {
+            panic!("connected to a closed port")
+        };
+        assert!(ConnectFailure::is_local(&error));
+        assert!(matches!(group.members[0].cached(), Some(Ok(_))));
         group
             .dial_tcp(&TargetAddr::Ip(target.local_addr().unwrap()))
             .await

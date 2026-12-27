@@ -26,6 +26,9 @@ pub enum Incident {
     TunnelStarted,
     FlowPanic,
     FlowCancelled,
+    LocalRefused,
+    ProxyRefused,
+    ProxyConnectFailed,
     RemoteRefused,
     SocksUdpClosed,
     OwnerDenied,
@@ -55,6 +58,26 @@ struct Entry {
 }
 
 #[derive(Default)]
+struct ConnectionErrors {
+    local_refused: u64,
+    remote_refused: u64,
+    proxy_refused: u64,
+    proxy_other: u64,
+}
+
+impl ConnectionErrors {
+    fn refused(&self) -> u64 {
+        self.local_refused
+            .saturating_add(self.remote_refused)
+            .saturating_add(self.proxy_refused)
+    }
+
+    fn proxy_failures(&self) -> u64 {
+        self.proxy_refused.saturating_add(self.proxy_other)
+    }
+}
+
+#[derive(Default)]
 struct State {
     replay: replay::Replay,
     path: Option<PathBuf>,
@@ -65,7 +88,8 @@ struct State {
     retrying: bool,
     exhausted: bool,
     isolated: u64,
-    refusals: u64,
+    connections: ConnectionErrors,
+    counts_pending: bool,
     write_failed: bool,
 }
 
@@ -109,8 +133,13 @@ impl TunnelHealth {
 
     pub fn report(&self) -> Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let errors = &state.connections;
         json!({"recovering":state.retrying,"failed":state.exhausted,
-            "isolatedFlows":state.isolated,"refusedConnections":state.refusals,
+            "isolatedFlows":state.isolated,"refusedConnections":errors.refused(),
+            "localRefusedConnections":errors.local_refused,
+            "remoteRefusedConnections":errors.remote_refused,
+            "proxyRefusedConnections":errors.proxy_refused,
+            "proxyConnectFailures":errors.proxy_failures(),
             "firstFault":state.first_fault,"writeFailed":state.write_failed,
             "events":state.events.iter().rev().take(12).collect::<Vec<_>>()})
     }
@@ -124,6 +153,7 @@ impl TunnelHealth {
     }
 
     pub fn remote_error(&self, e: &io::Error) {
+        use crate::dialer::ConnectFailure;
         #[cfg(windows)]
         {
             use crate::process_win::{lookup_failure, OwnerChange};
@@ -153,25 +183,51 @@ impl TunnelHealth {
             .and_then(|cause| cause.downcast_ref::<crate::socks5::ControlFailure>())
         {
             self.note(Incident::SocksUdpClosed, control.0.raw_os_error(), 0);
-        } else if e.kind() == io::ErrorKind::ConnectionRefused {
-            self.note(Incident::RemoteRefused, e.raw_os_error(), 0);
+        } else {
+            let (incident, source) = match ConnectFailure::get(e) {
+                Some(ConnectFailure::LoopbackRefused(source)) => (Incident::LocalRefused, source),
+                Some(ConnectFailure::Proxy(source)) => {
+                    let incident = if source.kind() == io::ErrorKind::ConnectionRefused {
+                        Incident::ProxyRefused
+                    } else {
+                        Incident::ProxyConnectFailed
+                    };
+                    (incident, source)
+                }
+                None if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    (Incident::RemoteRefused, e)
+                }
+                None => return,
+            };
+            self.note(incident, source.raw_os_error(), 0);
         }
     }
 
     pub fn note(&self, code: Incident, os: Option<i32>, attempt: u8) {
         use Incident::*;
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Count every outcome, including repeated failures within a journal interval.
+        let counter = match code {
+            FlowPanic | FlowCancelled => Some(&mut s.isolated),
+            LocalRefused => Some(&mut s.connections.local_refused),
+            RemoteRefused => Some(&mut s.connections.remote_refused),
+            ProxyRefused => Some(&mut s.connections.proxy_refused),
+            ProxyConnectFailed => Some(&mut s.connections.proxy_other),
+            _ => None,
+        };
+        let counted = counter.is_some();
+        if let Some(n) = counter {
+            *n = n.saturating_add(1);
+        }
         match code {
             TunnelStarted => {
                 s.first_fault = None;
                 s.isolated = 0;
-                s.refusals = 0;
+                s.connections = ConnectionErrors::default();
                 s.last_logged.clear();
                 s.exhausted = false;
                 s.retrying = false;
             }
-            FlowPanic | FlowCancelled => s.isolated = s.isolated.saturating_add(1),
-            RemoteRefused => s.refusals = s.refusals.saturating_add(1),
             Retrying => s.retrying = true,
             Recovered | Stopped => {
                 s.retrying = false;
@@ -184,28 +240,30 @@ impl TunnelHealth {
             _ => {}
         }
         // A broken upstream or a noisy flow must never flood disk or wake the UI per packet.
-        if matches!(
-            code,
-            RemoteRefused
-                | SocksUdpClosed
-                | OwnerDenied
-                | OwnerConflict
-                | OwnerExited
-                | OwnerLookupFailed
-                | ListenerError
-                | FlowPanic
-                | FlowCancelled
-                | MaintenanceError
-                | ControllerError
-        ) {
+        if counted
+            || matches!(
+                code,
+                SocksUdpClosed
+                    | OwnerDenied
+                    | OwnerConflict
+                    | OwnerExited
+                    | OwnerLookupFailed
+                    | ListenerError
+                    | MaintenanceError
+                    | ControllerError
+            )
+        {
             if s.last_logged
                 .get(&code)
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
             {
+                // The next sampler tick publishes the accumulated count in one update.
+                s.counts_pending |= counted;
                 return;
             }
             s.last_logged.insert(code, Instant::now());
         }
+        s.counts_pending = false;
         let event = Entry {
             at: chrono::Utc::now().timestamp_millis(),
             version: s.version.clone(),
@@ -270,6 +328,82 @@ fn append(path: &Path, events: &VecDeque<Entry>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialer::ConnectFailure;
+
+    #[test]
+    fn local_bursts_keep_counts_without_masking_node_failures_or_claiming_an_outage() {
+        let dir = std::env::temp_dir().join(format!("smartvpn-refused-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let health = TunnelHealth::persistent(&dir, "test");
+        health.note(Incident::TunnelStarted, None, 0);
+        let refused = || io::Error::new(io::ErrorKind::ConnectionRefused, "private endpoint");
+        for addr in ["127.0.0.2:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080"] {
+            let error = ConnectFailure::direct(addr.parse().unwrap(), refused());
+            for _ in 0..9 {
+                health.remote_error(&error);
+            }
+        }
+        assert_eq!(health.report()["localRefusedConnections"], 27);
+        assert_eq!(health.report()["refusedConnections"], 27);
+        assert_eq!(health.report()["proxyConnectFailures"], 0);
+        assert_eq!(health.replay()["captures"], json!([]));
+        assert!(!dir.join("outage-replay.json").exists());
+
+        let proxy =
+            |source: io::Error| io::Error::new(source.kind(), ConnectFailure::Proxy(source));
+        for _ in 0..2 {
+            health.remote_error(&proxy(refused()));
+        }
+        health.remote_error(&proxy(io::ErrorKind::TimedOut.into()));
+        for addr in ["192.168.1.8:8080", "198.18.0.4:8080", "[2001:db8::1]:80"] {
+            health.remote_error(&ConnectFailure::direct(addr.parse().unwrap(), refused()));
+        }
+        // A protocol refusal has no confirmed socket peer.
+        health.remote_error(&refused());
+        let report = health.report();
+        assert_eq!(report["localRefusedConnections"], 27);
+        assert_eq!(report["proxyRefusedConnections"], 2);
+        assert_eq!(report["proxyConnectFailures"], 3);
+        assert_eq!(report["remoteRefusedConnections"], 4);
+        assert_eq!(report["refusedConnections"], 33);
+        assert_eq!(report["firstFault"], Value::Null);
+        assert_eq!(report["isolatedFlows"], 0);
+        assert_eq!(report["recovering"], false);
+        assert_eq!(report["failed"], false);
+        let file = dir.join("tunnel-diagnostics.jsonl");
+        let log = fs::read_to_string(&file).unwrap();
+        for code in [
+            "local_refused",
+            "proxy_refused",
+            "proxy_connect_failed",
+            "remote_refused",
+        ] {
+            assert_eq!(log.matches(code).count(), 1, "{code}");
+        }
+        assert!(!log.contains("private endpoint"));
+        assert!(!log.contains("127.0.0.2"));
+        assert!(!log.contains("]:8080"));
+        assert!(!health.replay().to_string().contains("private endpoint"));
+        let restarted = TunnelHealth::persistent(&dir, "test");
+        assert_eq!(restarted.report()["events"][4]["code"], "local_refused");
+        assert_eq!(restarted.replay()["captures"].as_array().unwrap().len(), 3);
+
+        health.note(Incident::TunnelStarted, None, 0);
+        let reset = health.report();
+        for key in [
+            "localRefusedConnections",
+            "remoteRefusedConnections",
+            "proxyRefusedConnections",
+            "refusedConnections",
+            "proxyConnectFailures",
+        ] {
+            assert_eq!(reset[key], 0, "{key}");
+        }
+        fs::remove_file(dir.join("outage-replay.json")).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn diagnostics_survive_restart_without_remote_addresses_or_messages() {
         let dir = std::env::temp_dir().join(format!("smartvpn-health-{}", uuid::Uuid::new_v4()));
