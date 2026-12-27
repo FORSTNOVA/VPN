@@ -1,6 +1,6 @@
 use super::stack::Flow;
 use crate::{
-    dialer::{TargetAddr, UdpPacketSocket},
+    dialer::{ConnectFailure, TargetAddr, UdpPacketSocket},
     dns_server,
     router::{Route, Router},
     rule::RuleAction,
@@ -23,7 +23,11 @@ use tokio::{
 };
 
 enum Session {
-    Direct { socket: UdpSocket, block_stun: bool },
+    Direct {
+        socket: UdpSocket,
+        peer: SocketAddr,
+        block_stun: bool,
+    },
     Proxy(Box<dyn UdpPacketSocket>),
 }
 
@@ -40,14 +44,21 @@ fn is_stun(data: &[u8]) -> bool {
 impl Session {
     async fn send(&self, data: &[u8], target: &TargetAddr) -> io::Result<()> {
         let n = match self {
-            Self::Direct { socket, block_stun } => {
+            Self::Direct {
+                socket,
+                peer,
+                block_stun,
+            } => {
                 if *block_stun && is_stun(data) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "WebRTC protection blocked direct STUN",
                     ));
                 }
-                socket.send(data).await?
+                socket
+                    .send(data)
+                    .await
+                    .map_err(|e| ConnectFailure::direct(*peer, e))?
             }
             Self::Proxy(s) => s.send_to(data, target).await?,
         };
@@ -66,8 +77,10 @@ impl Session {
         proxy_buf: &mut Vec<u8>,
     ) -> io::Result<(Vec<u8>, usize)> {
         match self {
-            Self::Direct { socket, .. } => {
-                let (block, n) = crate::relay::ReadBlock::recv_udp(socket).await?;
+            Self::Direct { socket, peer, .. } => {
+                let (block, n) = crate::relay::ReadBlock::recv_udp(socket)
+                    .await
+                    .map_err(|e| ConnectFailure::direct(*peer, e))?;
                 Ok((encode_reply(flow, &block.bytes[..n])?, n))
             }
             Self::Proxy(s) => {
@@ -187,9 +200,13 @@ pub(super) async fn run(
                     })?,
             };
             let socket = UdpSocket::from_std(crate::dialer::direct_udp_socket(addr.ip())?)?;
-            socket.connect(addr).await?;
+            socket
+                .connect(addr)
+                .await
+                .map_err(|e| ConnectFailure::direct(addr, e))?;
             Session::Direct {
                 socket,
+                peer: addr,
                 block_stun: router.block_stun,
             }
         }
@@ -409,6 +426,7 @@ mod tests {
         socket.connect(peer.local_addr().unwrap()).await.unwrap();
         let mut direct = Session::Direct {
             socket,
+            peer: peer.local_addr().unwrap(),
             block_stun: true,
         };
         let stun = [
@@ -452,6 +470,7 @@ mod tests {
             (
                 Session::Direct {
                     socket,
+                    peer: dst,
                     block_stun: false,
                 },
                 flow,

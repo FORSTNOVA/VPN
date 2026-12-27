@@ -2,13 +2,16 @@ part of '../main.dart';
 
 /// Show only the typed fields produced by the local tunnel journal.
 String _incidentLabel(String code) => switch (code) {
-      'route_failure'=>'线路巡检未通过',
-      'exit_changed'=>'双源确认出口变化',
+      'route_failure' => '线路巡检未通过',
+      'exit_changed' => '双源确认出口变化',
       'service_started' => '本地服务已启动',
       'service_failed' => '本地服务异常退出',
       'tunnel_started' => '代理内核已启动',
       'flow_panic' => '已隔离异常连接',
       'flow_cancelled' => '已清理取消的连接',
+      'local_refused' => '本机端口未监听',
+      'proxy_refused' => '代理节点拒绝连接',
+      'proxy_connect_failed' => '代理节点连接失败',
       'remote_refused' => '远端拒绝连接',
       'socks_udp_closed' => 'SOCKS5 控制连接已关闭，已释放对应 UDP 会话',
       'owner_denied' => 'Windows 拒绝访问应用信息，无法判断连接归属',
@@ -59,8 +62,39 @@ class TunnelHealthCard extends StatelessWidget {
             .any((e) => e['at'] == first['at'] && e['code'] == first['code'])) {
       events.add(first);
     }
-    final isolated = report['isolatedFlows'] as int? ?? 0;
-    final refused = report['refusedConnections'] as int? ?? 0;
+    final Widget summary;
+    final details = <Widget>[];
+    if (report
+        case {
+          'isolatedFlows': int isolated,
+          'refusedConnections': int refused,
+          'localRefusedConnections': int local,
+          'remoteRefusedConnections': int remote,
+          'proxyRefusedConnections': int proxyRefused,
+          'proxyConnectFailures': int proxyFailures,
+        }) {
+      summary = Wrap(spacing: 12, children: [
+        Text('本机未监听 $local 次'),
+        Text('节点连接失败 $proxyFailures 次'),
+        if (remote > 0) Text('其他拒绝 $remote 次'),
+        if (isolated > 0) Text('隔离异常 $isolated 次'),
+      ]);
+      details.addAll([
+        Text(
+            '本次连接累计拒绝 $refused 次，其中本机 $local 次、代理节点 $proxyRefused 次、其他 $remote 次。'),
+        if (proxyFailures > proxyRefused)
+          Text(
+              '节点连接失败 $proxyFailures 次，包含 $proxyRefused 次拒绝和 ${proxyFailures - proxyRefused} 次其他建连错误。'),
+        if (local > 0) const Text('本机端口未监听不影响代理链评分。', style: Tokens.hint),
+        const Divider(height: 20),
+      ]);
+    } else {
+      summary =
+          const Text('服务未提供完整的分类计数', style: TextStyle(color: Tokens.warn));
+      if (report['refusedConnections'] case int refused) {
+        details.add(Text('本次连接累计拒绝 $refused 次。'));
+      }
+    }
     return _Panel(
       child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
@@ -70,13 +104,14 @@ class TunnelHealthCard extends StatelessWidget {
           childrenPadding: const EdgeInsets.only(bottom: 8),
           leading: const Icon(Icons.monitor_heart_outlined, color: Tokens.cyan),
           title: const Text('连接诊断记录'),
-          subtitle: Text(report['recovering'] == true
-              ? '正在恢复隧道'
+          subtitle: report['recovering'] == true
+              ? const Text('正在恢复隧道')
               : report['failed'] == true
-                  ? '隧道已停止，请重新连接'
-                  : '隔离异常 $isolated 次 · 远端拒绝 $refused 次'),
+                  ? const Text('隧道已停止，请重新连接')
+                  : summary,
           expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            ...details,
             if (report['writeFailed'] == true)
               const Text('记录写入失败，目前仅可查看内存中的事件。',
                   style: TextStyle(color: Tokens.warn)),
@@ -95,6 +130,8 @@ class TunnelHealthCard extends StatelessWidget {
                               'tunnel_panic' ||
                               'tunnel_io' =>
                                 Tokens.errorInk,
+                              'proxy_refused' ||
+                              'proxy_connect_failed' ||
                               'owner_denied' ||
                               'owner_conflict' ||
                               'owner_exited' ||

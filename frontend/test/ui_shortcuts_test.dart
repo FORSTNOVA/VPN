@@ -111,7 +111,9 @@ class _Service {
            'samples': [
              {'at':1773811197000,'up':2300,'down':710,'connections':12},
              {'at':1773811203000,'up':990,'down':88,'connections':18,'switched':true},
-           ]}
+           ]},
+          {'at': 1773811000000, 'incident': 'proxy_refused', 'cause': 'proxy',
+           'confidence': 'high', 'complete': true, 'os': 10061, 'samples': []}
         ]
       },
       ('GET', '/api/traffic/storage') => {'days':0, 'bytes':209715200, 'rows':800000},
@@ -1096,7 +1098,12 @@ void main() {
   testWidgets('fixed exit warning, browser test settings and outage replay at 360 px', (tester) async {
     await _pumpHome(tester, {
       'connected':true,'activeNode':'JP → RN2','mixedPort':17890,
-      'connectionMode':'tun','tunActive':true,'tunnelHealth':{'refusedConnections':1},
+      'connectionMode':'tun','tunActive':true,
+      'tunnelHealth':{
+        'isolatedFlows':0, 'refusedConnections':1,
+        'localRefusedConnections':0, 'remoteRefusedConnections':1,
+        'proxyRefusedConnections':0, 'proxyConnectFailures':0
+      },
       'adaptive':{'mode':'fixed','strategy':'economy'},
       'tuning':{'strictExit':true},
       'routing':{'active':['JP','RN2'],'network':'wifi',
@@ -1114,6 +1121,11 @@ void main() {
     expect(find.textContaining('目标服务   ·   置信度 低'), findsOneWidget);
     await tap(tester, find.text('逐点记录'));
     expect(find.textContaining('切换路径'), findsOneWidget);
+    await tap(tester, find.descendant(
+      of: find.byType(AlertDialog), matching: find.byType(ChoiceChip),
+    ).last);
+    expect(find.textContaining('代理节点拒绝连接'), findsOneWidget);
+    expect(find.textContaining('代理节点建连   ·   置信度 高'), findsOneWidget);
     await tap(tester, find.text('完成'));
     expect(tester.takeException(),isNull);
   });

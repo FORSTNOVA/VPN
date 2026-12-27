@@ -1,6 +1,7 @@
 //! Windows direct WSS peers. A TCP SYN-ACK alone cannot show that TLS or
 //! the WebSocket upgrade will work. Race through the upgrade, before user data.
 use super::{BoxedStream, ProxyTransport, TargetAddr, TlsClient};
+use crate::dialer::{ConnectFailure, DialSummary};
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -44,7 +45,13 @@ async fn staggered<T>(
     ipv4: impl Future<Output = io::Result<T>>,
 ) -> io::Result<T> {
     let both = |v6: io::Error, v4: io::Error| {
-        io::Error::new(v4.kind(), format!("WSS IPv6: {v6}; IPv4: {v4}"))
+        let message = format!("WSS IPv6: {v6}; IPv4: {v4}");
+        // A missing A record must not hide a failed connection to an IPv6 peer.
+        if v4.kind() == io::ErrorKind::NotFound && ConnectFailure::get(&v6).is_some() {
+            DialSummary::wrap(message, v6)
+        } else {
+            DialSummary::wrap(message, v4)
+        }
     };
     tokio::pin!(ipv6, ipv4);
     tokio::select! {
@@ -94,16 +101,18 @@ async fn system_family(
     for peer in peers {
         match upgrade(transport, tls, peer).await {
             Ok(stream) => return Ok(stream),
-            Err(e) => errors.push(e.to_string()),
+            Err(e) => errors.push(e),
         }
     }
-    if errors.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no DNS record for address family",
-        ));
-    }
-    Err(io::Error::other(errors.join(", ")))
+    let message = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let last = errors.pop().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no DNS record for address family")
+    })?;
+    Err(DialSummary::wrap(message, last))
 }
 
 pub(super) async fn open(
@@ -216,6 +225,24 @@ mod tests {
                 .unwrap(),
             6
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_v4_does_not_erase_a_v6_node_refusal() {
+        let refused = io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            ConnectFailure::Proxy(io::Error::from_raw_os_error(10061)),
+        );
+        let error = staggered(async { Err::<(), _>(refused) }, async {
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        let Some(ConnectFailure::Proxy(source)) = ConnectFailure::get(&error) else {
+            panic!("lost proxy peer");
+        };
+        assert_eq!(source.raw_os_error(), Some(10061));
     }
 
     #[tokio::test(start_paused = true)]

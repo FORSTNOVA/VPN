@@ -51,7 +51,10 @@ impl Capture {
                 .iter()
                 .filter(|p| p.at.abs_diff(self.at) <= 15000)
         };
-        let (cause, confidence) = if matches!(
+        let (cause, confidence) = if matches!(self.incident, ProxyRefused | ProxyConnectFailed) {
+            // The failure is tied to this dial. Concurrent flows cannot identify a different hop.
+            ("proxy", "high")
+        } else if matches!(
             self.incident,
             ServiceFailed
                 | ControllerError
@@ -133,10 +136,13 @@ impl Replay {
     }
     pub fn event(&mut self, incident: Incident, os: Option<i32>, at: i64) {
         use Incident::*;
+        // Local port probes stay in the journal and never evict a forwarding incident.
         if !matches!(
             incident,
             ServiceFailed
                 | FlowPanic
+                | ProxyRefused
+                | ProxyConnectFailed
                 | RemoteRefused
                 | ListenerError
                 | ControllerError
@@ -253,6 +259,19 @@ fn memory() -> Option<u64> {
         })
 }
 impl TunnelHealth {
+    fn record_sample(&self, sample: Sample) {
+        let (trigger, counts_pending) = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let trigger = state.replay.sample(sample);
+            (trigger, std::mem::take(&mut state.counts_pending))
+        };
+        if let Some(code) = trigger {
+            self.note(code, None, 0);
+        } else if counts_pending {
+            crate::adaptive::changed();
+        }
+    }
+
     pub fn replay(&self) -> Value {
         self.0
             .lock()
@@ -292,15 +311,7 @@ impl TunnelHealth {
                     p.switched = s != switch;
                 }
                 previous = Some((Instant::now(), up, down, epoch, switch));
-                let trigger = self
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .replay
-                    .sample(p);
-                if let Some(code) = trigger {
-                    self.note(code, None, 0);
-                }
+                self.record_sample(p);
                 match router.adaptive.energy() {
                     Energy::Saver => 5,
                     Energy::Balanced => 3,
@@ -314,6 +325,23 @@ impl TunnelHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn throttled_counts_are_published_without_creating_a_replay() {
+        let health = TunnelHealth::default();
+        health.note(Incident::LocalRefused, Some(10061), 0);
+        let updates = crate::adaptive::subscribe();
+        for _ in 0..26 {
+            health.note(Incident::LocalRefused, Some(10061), 0);
+        }
+        assert!(health.0.lock().unwrap().counts_pending);
+        health.record_sample(Sample::default());
+        assert!(!health.0.lock().unwrap().counts_pending);
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(health.report()["events"].as_array().unwrap().len(), 1);
+        assert_eq!(health.report()["localRefusedConnections"], 27);
+        assert_eq!(health.replay()["captures"], json!([]));
+    }
+
     #[test]
     fn windows_are_bounded_and_evidence_is_typed() {
         let mut r = Replay::default();

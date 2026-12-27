@@ -220,6 +220,7 @@ class _ReplayViewState extends State<_ReplayView> {
     final cause = const {
           'local': '本地服务或隧道',
           'network': '底层网络变化',
+          'proxy': '代理节点建连',
           'front': '前置路径',
           'exit': '出口或末跳',
           'target': '目标服务'
